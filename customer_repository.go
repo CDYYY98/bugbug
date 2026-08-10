@@ -35,15 +35,17 @@ type CustomerRepository struct {
 }
 
 type CustomerPrincipal struct {
-	UserID             string `json:"-"`
-	OrganizationID     string `json:"-"`
-	OrganizationPublic string `json:"organization_id"`
-	OrganizationName   string `json:"organization_name"`
-	Account            string `json:"account"`
-	Email              string `json:"email"`
-	EmailVerified      bool   `json:"email_verified,omitempty"`
-	DisplayName        string `json:"display_name"`
-	Role               string `json:"role"`
+	UserID             string  `json:"-"`
+	OrganizationID     string  `json:"-"`
+	OrganizationPublic string  `json:"organization_id"`
+	OrganizationName   string  `json:"organization_name"`
+	Account            string  `json:"account"`
+	Email              string  `json:"email"`
+	EmailVerified      bool    `json:"email_verified,omitempty"`
+	DisplayName        string  `json:"display_name"`
+	Role               string  `json:"role"`
+	Rate               float64 `json:"rate"`
+	IsTopAgent         bool    `json:"is_top_agent"`
 }
 
 type CustomerWalletSummary struct {
@@ -179,7 +181,8 @@ func (repository *CustomerRepository) Authenticate(ctx context.Context, account,
 	err = repository.database.pool.QueryRow(ctx, `
 		SELECT user_account.id, organization.id, organization.public_id, organization.display_name,
 			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code, user_account.password_hash,
-			user_account.email_verified_at IS NOT NULL
+			user_account.email_verified_at IS NOT NULL,
+			COALESCE(organization.rate::float8, 1), COALESCE(organization.is_top_agent, FALSE)
 		FROM customer_users AS user_account
 		JOIN customer_organizations AS organization ON organization.id = user_account.organization_id
 		WHERE (user_account.login_normalized = $1 OR user_account.email_normalized = $1)
@@ -189,6 +192,7 @@ func (repository *CustomerRepository) Authenticate(ctx context.Context, account,
 			AND user_account.email_normalized NOT LIKE '%@customer.invalid'`, normalized).Scan(
 		&principal.UserID, &principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,
 		&principal.Account, &principal.Email, &principal.DisplayName, &principal.Role, &passwordHash, &principal.EmailVerified,
+		&principal.Rate, &principal.IsTopAgent,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -234,7 +238,8 @@ func (repository *CustomerRepository) PrincipalFromSession(ctx context.Context, 
 	var sessionID string
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT session.id, user_account.id, organization.id, organization.public_id, organization.display_name,
-			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code
+			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code,
+			COALESCE(organization.rate::float8, 1), COALESCE(organization.is_top_agent, FALSE)
 		FROM customer_sessions AS session
 		JOIN customer_users AS user_account ON user_account.id = session.user_id
 		JOIN customer_organizations AS organization ON organization.id = user_account.organization_id
@@ -246,6 +251,7 @@ func (repository *CustomerRepository) PrincipalFromSession(ctx context.Context, 
 			AND organization.status = 'active'`, customerTokenDigest(token), now).Scan(
 		&sessionID, &principal.UserID, &principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,
 		&principal.Account, &principal.Email, &principal.DisplayName, &principal.Role,
+		&principal.Rate, &principal.IsTopAgent,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -285,6 +291,14 @@ func (repository *CustomerRepository) Dashboard(ctx context.Context, principal C
 		return CustomerDashboard{}, fmt.Errorf("load customer wallet: %w", err)
 	}
 	wallet.AvailableFen = wallet.BalanceFen - wallet.HeldFen
+	var orgRate float64 = 1
+	var isTop bool
+	_ = repository.database.pool.QueryRow(ctx, `SELECT COALESCE(rate::float8, 1), COALESCE(is_top_agent, FALSE) FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&orgRate, &isTop)
+	if orgRate <= 0 {
+		orgRate = 1
+	}
+	principal.Rate = orgRate
+	principal.IsTopAgent = isTop
 	rows, err := repository.database.pool.Query(ctx, `SELECT code, name, fulfillment_kind, price_fen, billing_base_seconds FROM customer_products WHERE enabled ORDER BY code`)
 	if err != nil {
 		return CustomerDashboard{}, fmt.Errorf("list customer products: %w", err)
@@ -296,6 +310,7 @@ func (repository *CustomerRepository) Dashboard(ctx context.Context, principal C
 		if err := rows.Scan(&product.Code, &product.Name, &product.FulfillmentKind, &product.PriceFen, &product.BillingBaseSeconds); err != nil {
 			return CustomerDashboard{}, fmt.Errorf("scan customer product: %w", err)
 		}
+		product.PriceFen = agentDealUnitPriceFen(product.PriceFen, orgRate)
 		products = append(products, product)
 	}
 	if err := rows.Err(); err != nil {

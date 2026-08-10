@@ -43,6 +43,7 @@
 | [team-auto-auth-old-package-integration-plan.md](./team-auto-auth-old-package-integration-plan.md) | **彻底开发计划**：旧包 auto-auth / Go Team OAuth / OTP / 授权 Seed 池合并到当前 barrier fire 后处理链 |
 | [gpt-register-reusable-engine-integration-plan.md](./gpt-register-reusable-engine-integration-plan.md) | **彻底开发计划**：GPT Register Go 引擎中可复用的 admission seat、Seed/SID、mailbox provider、Sentinel、fingerprint/transport 能力与代码位置 |
 | [knowledge/supply-identity-ttl/](./knowledge/supply-identity-ttl/) | **进行中**：成品号身份 `(workspace, email)`、WS TTL 首传锚定、售后按邮箱、与 teampro Live 联调门 |
+| [knowledge/agent-system/](./knowledge/agent-system/) | **进行中**：多级代理树、费率差充值、邀请开户、代理造码与客户台代理页 |
 
 ---
 
@@ -102,6 +103,7 @@
 内部齐射
   admin-operations-api.md
   → knowledge/supply-identity-ttl/（进行中：成品号身份 + TTL 锚点；权威）
+  → knowledge/agent-system/（进行中：多级代理与费率差；权威）
   → supply-upload-and-delivery.md（改造前手册，有漂移）
   → barrier-1000-concurrency.md
   → team-auto-auth-old-package-integration-plan.md

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base32"
 	"encoding/json"
 	"errors"
@@ -235,12 +236,13 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 	var codeID, batchPublicID, state string
 	var amountFen int64
 	var expiresAt *time.Time
+	var issuerOrganizationID sql.NullString
 	err = tx.QueryRow(ctx, `
-		SELECT code.id, batch.public_id, batch.amount_fen, batch.expires_at, code.state
+		SELECT code.id, batch.public_id, batch.amount_fen, batch.expires_at, code.state, batch.issuer_organization_id::text
 		FROM customer_redeem_codes AS code
 		JOIN customer_redeem_batches AS batch ON batch.id = code.batch_id
 		WHERE code.code_sha256 = $1
-		FOR UPDATE OF code`, customerTokenDigest(canonical)).Scan(&codeID, &batchPublicID, &amountFen, &expiresAt, &state)
+		FOR UPDATE OF code`, customerTokenDigest(canonical)).Scan(&codeID, &batchPublicID, &amountFen, &expiresAt, &state, &issuerOrganizationID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CustomerRedeemResult{}, ErrRedeemCodeInvalid
 	}
@@ -252,6 +254,16 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 	}
 	if expiresAt != nil && !expiresAt.After(now) {
 		return CustomerRedeemResult{}, ErrRedeemCodeExpired
+	}
+	platformCode := !issuerOrganizationID.Valid || issuerOrganizationID.String == ""
+	if platformCode {
+		var isTop bool
+		if err := tx.QueryRow(ctx, `SELECT is_top_agent FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&isTop); err != nil {
+			return CustomerRedeemResult{}, fmt.Errorf("load top agent flag: %w", err)
+		}
+		if !isTop {
+			return CustomerRedeemResult{}, ErrAgentNotTopAgent
+		}
 	}
 	var walletID, currency string
 	var balanceFen int64
@@ -360,6 +372,8 @@ func (s *Server) customerRedeemCode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("兑换码已使用"), http.StatusConflict)
 	case errors.Is(err, ErrRedeemCodeExpired):
 		writeError(w, errors.New("兑换码已过期"), http.StatusGone)
+	case errors.Is(err, ErrAgentNotTopAgent):
+		writeError(w, errors.New("仅顶级代理可兑换平台 CDK"), http.StatusForbidden)
 	case err != nil:
 		writeError(w, errors.New("兑换暂不可用，请稍后重试"), http.StatusServiceUnavailable)
 	default:

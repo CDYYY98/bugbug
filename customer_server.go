@@ -139,7 +139,8 @@ func (s *Server) customerProducts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) customerInventory(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireCustomerSession(w, r); !ok {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
 		return
 	}
 	quantity, err := strconv.Atoi(r.URL.Query().Get("quantity"))
@@ -160,7 +161,14 @@ func (s *Server) customerInventory(w http.ResponseWriter, r *http.Request) {
 		start, _ := bucketBounds(parsed)
 		bucket = &start
 	}
-	inventory, err := s.customers.PickupInventoryEx(r.Context(), r.URL.Query().Get("product"), quantity, bucket, time.Now())
+	rate := 1.0
+	if s.customers != nil && s.customers.database != nil && s.customers.database.pool != nil {
+		_ = s.customers.database.pool.QueryRow(r.Context(), `SELECT COALESCE(rate::float8, 1) FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&rate)
+	}
+	if rate <= 0 {
+		rate = 1.0
+	}
+	inventory, err := s.customers.PickupInventoryEx(r.Context(), r.URL.Query().Get("product"), quantity, bucket, rate, time.Now())
 	if err != nil {
 		writeError(w, errors.New("商品不可用"), http.StatusNotFound)
 		return

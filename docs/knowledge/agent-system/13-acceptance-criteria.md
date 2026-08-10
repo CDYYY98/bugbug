@@ -1,0 +1,46 @@
+# 13 — 验收标准
+
+## Phase 0
+
+- [x] 本目录文件齐（含 13/14）
+- [x] 决策 1A–7 与不变式、矩阵无矛盾
+- [x] M=下级到账 fen；代理码任意登录可兑；half-up 舍入写死
+- [ ] 产品方书面确认后开 Phase1（本实现轮次以「Implement the plan」视为确认）
+
+## Phase 1 出门
+
+- R-REG-01..05、07 L0/L1
+- 无码注册失败；有码注册 parent/rate/is_top_agent 正确
+- 等级表可配；倒挂开户拒绝
+- `go test ./... -short` 绿
+
+## Phase 2 出门
+
+- R-TOPUP-01..09、R-TREE-01..05 L0/L1
+- R-TOPUP-04 L2（有 `CODEXFLOW_TEST_DATABASE_URL` 时）
+- 手工：0.4/0.8 充 100 → 扣 50 / +100，双 ledger
+- 对账 SQL 一致
+
+## Phase 3 出门
+
+- R-PRICE-01..06
+- rate 比价；在途单不受改价影响
+- 货架原矩阵回归
+
+## Phase 4 出门
+
+- R-CDK-01..07；R-CDK-05 L2
+- 二级兑平台码失败；造码+第三人兑成功
+
+## Phase 5 / 总出门
+
+端到端：
+
+1. Admin 种子码 + 等级
+2. 顶级注册 → 兑平台 CDK
+3. 开二级 → 费率差充值
+4. 二级邀三级注册
+5. 二级造码 → 三级兑 → 三级提货（价=标价×三级费率）
+6. 二级兑平台码失败
+
+另：R-AUTH；`CODEXFLOW_AGENT_V1=0` 可关代理 API。

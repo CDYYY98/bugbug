@@ -57,20 +57,24 @@ type CustomerPickupOrder struct {
 }
 
 func (repository *CustomerRepository) PickupInventory(ctx context.Context, productCode string, quantity int, now time.Time) (CustomerPickupInventory, error) {
-	return repository.PickupInventoryEx(ctx, productCode, quantity, nil, now)
+	return repository.PickupInventoryEx(ctx, productCode, quantity, nil, 1.0, now)
 }
 
-func (repository *CustomerRepository) PickupInventoryEx(ctx context.Context, productCode string, quantity int, bucketStart *time.Time, now time.Time) (CustomerPickupInventory, error) {
+func (repository *CustomerRepository) PickupInventoryEx(ctx context.Context, productCode string, quantity int, bucketStart *time.Time, orgRate float64, now time.Time) (CustomerPickupInventory, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || quantity < 1 || quantity > 100 {
 		return CustomerPickupInventory{}, ErrPickupProduct
 	}
+	if orgRate <= 0 {
+		orgRate = 1.0
+	}
 	productCode = strings.ToLower(strings.TrimSpace(productCode))
 	var enabled bool
-	var unitPrice int64
+	var catalogPrice int64
 	var billingBaseSeconds int
-	if err := repository.database.pool.QueryRow(ctx, `SELECT enabled, price_fen, billing_base_seconds FROM customer_products WHERE code = $1`, productCode).Scan(&enabled, &unitPrice, &billingBaseSeconds); err != nil || !enabled {
+	if err := repository.database.pool.QueryRow(ctx, `SELECT enabled, price_fen, billing_base_seconds FROM customer_products WHERE code = $1`, productCode).Scan(&enabled, &catalogPrice, &billingBaseSeconds); err != nil || !enabled {
 		return CustomerPickupInventory{}, ErrPickupProduct
 	}
+	unitPrice := agentDealUnitPriceFen(catalogPrice, orgRate)
 	if unitPrice > (1<<63-1)/int64(quantity) {
 		return CustomerPickupInventory{}, ErrPickupProduct
 	}

@@ -45,7 +45,14 @@ func (repository *CustomerRepository) EvaluateAutoReplenishShadow(ctx context.Co
 		_ = repository.touchAutoReplenishEvaluation(ctx, principal.OrganizationID, result.Reason, now)
 		return result, nil
 	}
-	inventory, err := repository.PickupInventory(ctx, settings.ProductCode, 1, now)
+	inventory, err := repository.PickupInventoryEx(ctx, settings.ProductCode, 1, nil, func() float64 {
+		rate := 1.0
+		_ = repository.database.pool.QueryRow(ctx, `SELECT COALESCE(rate::float8, 1) FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&rate)
+		if rate <= 0 {
+			return 1.0
+		}
+		return rate
+	}(), now)
 	if err != nil {
 		result.Reason = "product_unavailable"
 		_ = repository.touchAutoReplenishEvaluation(ctx, principal.OrganizationID, result.Reason, now)

@@ -69,6 +69,43 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
 @media(max-width:560px){body:has(#workspace[hidden]) .top{padding:0 14px}.shell{padding-left:11px;padding-right:11px}.tabs{margin-left:-11px;margin-right:-11px}.hero .ghost{width:100%;margin-top:13px}.section-title h2{font-size:18px}.panel>.section-head{display:grid}.quote-metrics{grid-template-columns:1fr}.order-actions{grid-template-columns:1fr}.auth-card h1{font-size:26px}}
 .brand-copy{display:grid;line-height:1.14}.brand-word{white-space:nowrap}.theme-moon{display:none}:root.light .theme-sun{display:none}:root.light .theme-moon{display:inline-block}.tab .ui-icon{width:17px;height:17px}.button-label{white-space:nowrap}.recharge-title{display:flex;align-items:center;gap:8px}.recharge-title .ui-icon{color:var(--accent)}.empty-visual{display:grid;place-items:center;gap:8px;min-height:130px;color:var(--muted);text-align:center}.empty-visual .ui-icon,.order-empty>.ui-icon{width:30px;height:30px;color:var(--accent);stroke-width:1.5}.order-empty>.ui-icon{display:block;margin:0 auto 10px}.table-wrap{max-width:100%;overflow-x:auto;overscroll-behavior-inline:contain}.table-wrap>.table{min-width:720px}.table-wrap.compact>.table{min-width:540px}.tag button{display:inline-grid;place-items:center}.tag button .ui-icon{width:14px;height:14px}:where(button,a,input,select,textarea,summary,[tabindex]):focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 24%,transparent);outline-offset:2px}button:disabled{cursor:not-allowed;opacity:.52;box-shadow:none}body:has(#workspace[hidden]) .brand-copy{display:flex;align-items:baseline;gap:8px}
 @media(max-width:980px){.table-wrap>.table,.order-table-scroll>.table{display:table;max-width:none;overflow:visible;white-space:nowrap}.table-wrap{border-radius:10px}.section-head .hint{line-height:1.4}}
+/* agent console */
+.agent-shell{display:grid;gap:14px}
+.agent-meta{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:12px 16px;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);box-shadow:var(--shadow);font-size:13px}
+.agent-meta b{color:var(--accent-strong);font-weight:800}
+.agent-meta .sep{width:1px;height:14px;background:var(--line)}
+.agent-panel{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);box-shadow:var(--shadow);overflow:hidden}
+.agent-panel-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--soft) 70%,var(--panel))}
+.agent-panel-head h3{margin:0;font-size:15px;font-weight:800;letter-spacing:-.02em}
+.agent-toolbar{display:flex;flex-wrap:wrap;gap:8px}
+.agent-toolbar .primary,.agent-toolbar .ghost,.agent-toolbar .mini{min-height:34px;padding:6px 12px;border-radius:8px;font-size:12px;box-shadow:none}
+.agent-filter .primary{border-radius:8px;box-shadow:none}
+.agent-filter{display:flex;flex-wrap:wrap;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel2)}
+.agent-filter input,.agent-filter select{min-height:36px;padding:8px 10px;border:1px solid var(--line2);border-radius:8px;background:var(--panel);color:var(--ink)}
+.agent-filter input{min-width:min(220px,100%)}
+.agent-table-wrap{overflow-x:auto}
+.agent-table{width:100%;min-width:760px;border-collapse:collapse;font-size:13px}
+.agent-table th{padding:11px 10px;border-bottom:1px solid var(--line);color:var(--muted);font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;background:color-mix(in srgb,var(--soft) 55%,transparent);white-space:nowrap}
+.agent-table td{padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+.agent-table tbody tr:hover{background:color-mix(in srgb,var(--accent-soft) 50%,transparent)}
+.agent-table .empty{padding:42px 12px;text-align:center;color:var(--muted)}
+.agent-actions{display:flex;flex-wrap:wrap;gap:6px}
+.btn-ok,.btn-info,.btn-warn,.btn-danger-soft{border:1px solid transparent;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:700;min-height:30px}
+.btn-ok{background:color-mix(in srgb,var(--accent) 14%,var(--panel));border-color:color-mix(in srgb,var(--accent) 35%,var(--line));color:var(--accent-strong)}
+.btn-info{background:color-mix(in srgb,#4aa3ff 12%,var(--panel));border-color:color-mix(in srgb,#4aa3ff 30%,var(--line));color:#2f7fd0}
+.btn-warn{background:color-mix(in srgb,var(--amber) 12%,var(--panel));border-color:color-mix(in srgb,var(--amber) 32%,var(--line));color:#c77818}
+.btn-danger-soft{background:color-mix(in srgb,var(--red) 10%,var(--panel));border-color:color-mix(in srgb,var(--red) 28%,var(--line));color:var(--red)}
+.agent-subgrid{display:grid;grid-template-columns:1.1fr .9fr;gap:14px}
+.agent-form-grid{display:grid;gap:12px;padding:16px}
+.modal-layer{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:18px;background:rgba(12,16,14,.46);backdrop-filter:blur(4px)}
+.modal-layer[hidden]{display:none!important}
+.modal-card{width:min(460px,100%);border:1px solid var(--line);border-radius:14px;background:var(--panel);box-shadow:0 22px 60px rgba(0,0,0,.28);overflow:hidden}
+.modal-card header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--soft)}
+.modal-card header h4{margin:0;font-size:16px}
+.modal-card .modal-body{display:grid;gap:12px;padding:16px}
+.modal-card footer{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--line);background:var(--panel2)}
+.modal-close{border:0;background:transparent;color:var(--muted);font-size:20px;line-height:1;padding:4px 8px}
+@media(max-width:900px){.agent-subgrid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -109,13 +146,14 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
     <form id="register-form" hidden>
       <label class="field">用户名<input name="username" autocomplete="username" minlength="3" maxlength="64" pattern="[A-Za-z0-9._-]+" required></label>
       <label class="field">邮箱<input name="email" type="email" autocomplete="email" maxlength="254" required></label>
+      <label class="field">邀请码<input name="invite_code" autocomplete="off" minlength="3" maxlength="64" required placeholder="INV-…"></label>
       <div class="grid2"><label class="field">邮箱验证码<input name="verify_code" inputmode="numeric" minlength="6" maxlength="6" required></label><button type="button" class="ghost" id="send-otp">发送验证码</button></div>
       <label class="field">设置密码<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required></label>
       <label class="field">确认密码<input name="confirmation" type="password" autocomplete="new-password" minlength="8" maxlength="256" required></label>
-      <p class="hint">密码至少 8 位，需包含大小写字母和数字</p>
+      <p class="hint">需有效邀请码；密码至少 8 位，含大小写字母和数字</p>
       <p class="error" id="register-error" role="alert"></p>
       <button class="primary" type="submit">创建账户并登录</button>
-      <div class="auth-foot"><button type="button" class="ghost" id="show-login">返回登录</button><span>邮箱验证码注册</span></div>
+      <div class="auth-foot"><button type="button" class="ghost" id="show-login">返回登录</button><span>邀请码 + 邮箱验证码注册</span></div>
     </form>
   </div>
 </section>
@@ -132,11 +170,13 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
     <button class="tab" data-tab="api" role="tab" aria-selected="false"><svg class="ui-icon" aria-hidden="true"><use href="#i-link"></use></svg><span>API 接入</span></button>
     <button class="tab" data-tab="community" role="tab" aria-selected="false"><svg class="ui-icon" aria-hidden="true"><use href="#i-users"></use></svg><span>交流群</span></button>
     <button class="tab" data-tab="wallet" role="tab" aria-selected="false"><svg class="ui-icon" aria-hidden="true"><use href="#i-wallet"></use></svg><span>订单与余额</span><span class="badge" id="wallet-badge">0</span></button>
+    <button class="tab" data-tab="agent" role="tab" aria-selected="false"><svg class="ui-icon" aria-hidden="true"><use href="#i-users"></use></svg><span>代理</span></button>
   </nav>
 
   <section class="panel active" id="overview" role="tabpanel">
     <div class="kpis">
       <article class="kpi" style="--accent:var(--green)"><div class="caps">可用余额</div><div class="value" id="available">¥0.00</div><div class="hint" id="balance-note">账户 ¥0.00 · 冻结 ¥0.00</div></article>
+      <article class="kpi" style="--accent:var(--blue)"><div class="caps">我的费率</div><div class="value" id="overview-rate">—</div><div class="hint" id="overview-top">代理身份</div></article>
       <article class="kpi" style="--accent:var(--amber)"><div class="caps">OAuth 可调度</div><div class="value" id="oauth-schedulable">--</div><div class="hint">等待 Hub 首次采样</div></article>
       <article class="kpi" style="--accent:var(--blue)"><div class="caps">预计连续供给</div><div class="value" id="coverage-value">暂无预测</div><div class="hint">等待 OAuth 额度采样，需要先取得账号额度、时效和并发采样</div></article>
       <article class="kpi" style="--accent:var(--amber)"><div class="caps">并发容量</div><div class="value" id="concurrency-value">--</div><div class="hint">尚无并发采样</div></article>
@@ -252,8 +292,141 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
     <div class="recharge"><div><b class="recharge-title"><svg class="ui-icon" aria-hidden="true"><use href="#i-card"></use></svg>余额充值</b><div class="hint">CDK 兑换成功后立即入账，并写入账本流水。</div></div><input id="wallet-redeem-code" placeholder="CDK-XXXX-XXXX-…" autocomplete="off"><button class="primary redeem-action" data-redeem-input="wallet-redeem-code" type="button">立即兑换</button><button class="ghost buy-code-action" type="button">购买兑换码</button></div>
     <div class="grid2" style="margin-top:14px"><article class="card"><div class="section-head"><h3>最近订单</h3><div><button class="ghost" id="orders-more" type="button">加载更多</button><span class="hint" id="orders-page-hint"></span></div></div><div class="order-table-scroll" tabindex="0" aria-label="最近订单，可横向滚动查看完整信息"><table class="table order-table"><thead><tr><th>订单</th><th>商品</th><th>数量</th><th>时间与截止</th><th>状态</th><th>结算</th></tr></thead><tbody id="order-rows"><tr><td colspan="6" class="empty">暂无订单</td></tr></tbody></table></div></article><article class="card"><div class="section-head"><h3>账本流水</h3><div><button class="ghost" id="ledger-more" type="button">加载更多</button><span class="hint" id="ledger-page-hint"></span></div></div><div class="table-wrap compact" tabindex="0" aria-label="账本流水，可横向滚动查看完整信息"><table class="table"><thead><tr><th>类型</th><th>金额</th><th>备注</th><th>时间</th></tr></thead><tbody id="ledger-rows"><tr><td colspan="4" class="empty">暂无流水</td></tr></tbody></table></div></article></div>
   </section>
+
+  <section class="panel" id="agent" role="tabpanel">
+    <div class="section-head"><div class="section-title"><span class="ico"><svg class="ui-icon" aria-hidden="true"><use href="#i-users"></use></svg></span><div><h2>代理管理</h2><p class="sub">管理直属下级：添加用户、调整费率、余额充值。</p></div></div></div>
+    <div class="agent-shell">
+      <div class="agent-meta">
+        <span>我的费率 <b id="agent-rate">—</b></span><span class="sep" aria-hidden="true"></span>
+        <span>顶级代理 <b id="agent-top">否</b></span><span class="sep" aria-hidden="true"></span>
+        <span>可用余额 <b id="agent-available">¥0.00</b></span><span class="sep" aria-hidden="true"></span>
+        <span>直属下级 <b id="agent-child-count">0</b></span>
+      </div>
+      <div class="agent-panel">
+        <div class="agent-panel-head">
+          <h3>代理管理</h3>
+          <div class="agent-toolbar">
+            <button class="primary" id="agent-open-modal-btn" type="button">添加用户</button>
+            <button class="ghost" id="agent-rules-btn" type="button">用户规则</button>
+            <button class="ghost" id="agent-invite-modal-btn" type="button">邀请码</button>
+            <button class="ghost" id="agent-cdk-modal-btn" type="button">余额造码</button>
+            <button class="ghost" id="agent-refresh" type="button">刷新</button>
+          </div>
+        </div>
+        <div class="agent-filter">
+          <select id="agent-filter-type" aria-label="筛选字段">
+            <option value="account">账号</option>
+            <option value="rate">费率</option>
+            <option value="org">组织</option>
+          </select>
+          <input id="agent-filter-q" type="search" placeholder="请输入内容" autocomplete="off">
+          <button class="primary mini" id="agent-filter-btn" type="button">查询用户</button>
+        </div>
+        <div class="agent-table-wrap">
+          <table class="agent-table">
+            <thead><tr><th>账号</th><th>费率</th><th>可用余额</th><th>组织</th><th>操作</th></tr></thead>
+            <tbody id="agent-child-rows"><tr><td colspan="5" class="empty">暂无下级</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="agent-subgrid">
+        <article class="agent-panel">
+          <div class="agent-panel-head"><h3>我的邀请码</h3></div>
+          <div class="agent-form-grid">
+            <p class="hint" id="agent-invite-out">尚未生成。点击上方「邀请码」开通或轮换。</p>
+          </div>
+        </article>
+        <article class="agent-panel">
+          <div class="agent-panel-head"><h3>我发出的批次</h3></div>
+          <div class="table-wrap compact" style="border:0;border-radius:0;box-shadow:none">
+            <table class="table"><thead><tr><th>批次</th><th>面额</th><th>数量</th><th>可用</th><th></th></tr></thead>
+            <tbody id="agent-cdk-rows"><tr><td colspan="5" class="empty">暂无批次</td></tr></tbody></table>
+          </div>
+          <p class="hint" id="agent-cdk-out" style="padding:0 16px 14px"></p>
+        </article>
+      </div>
+    </div>
+  </section>
 </div>
 </div>
+
+<div class="modal-layer" id="modal-agent-add" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="modal-agent-add-title">
+    <header><h4 id="modal-agent-add-title">代理添加</h4><button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button></header>
+    <div class="modal-body">
+      <label class="field">用户名<input id="agent-open-user" autocomplete="off"></label>
+      <label class="field">邮箱<input id="agent-open-email" type="email" autocomplete="off"></label>
+      <label class="field">密码<input id="agent-open-pass" type="password" autocomplete="new-password"></label>
+      <label class="field">选择等级<select id="agent-open-rate"></select></label>
+      <label class="field">初值到账（分）<input id="agent-open-credit" type="number" min="0" value="0"></label>
+      <label class="check" style="display:flex;gap:8px;align-items:center"><input id="agent-open-invite" type="checkbox"> 同时开通邀请码</label>
+      <label class="field">邀请默认费率（开邀时）<input id="agent-open-invite-rate" type="number" step="0.01" min="0.01" placeholder="可等于或高于开户费率"></label>
+    </div>
+    <footer><button class="ghost" type="button" data-close-modal>取消</button><button class="primary" id="agent-open-btn" type="button">确定</button></footer>
+  </div>
+</div>
+<div class="modal-layer" id="modal-agent-topup" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="modal-agent-topup-title">
+    <header><h4 id="modal-agent-topup-title">余额充值</h4><button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button></header>
+    <div class="modal-body">
+      <input type="hidden" id="agent-topup-child">
+      <p class="hint" id="agent-topup-target">—</p>
+      <label class="field">到账金额（分）<input id="agent-topup-amount" type="number" min="1" placeholder="下级实际到账"></label>
+      <p class="hint" id="agent-topup-hint">实扣 = 到账 × 我费率 / 下级费率</p>
+    </div>
+    <footer>
+      <button class="ghost" type="button" data-close-modal>取消</button>
+      <button class="ghost" id="agent-topup-preview" type="button">预览实扣</button>
+      <button class="primary" id="agent-topup-btn" type="button">确定充值</button>
+    </footer>
+  </div>
+</div>
+<div class="modal-layer" id="modal-agent-rate" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="modal-agent-rate-title">
+    <header><h4 id="modal-agent-rate-title">费率修改</h4><button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button></header>
+    <div class="modal-body">
+      <input type="hidden" id="agent-rate-child">
+      <p class="hint" id="agent-rate-target">—</p>
+      <label class="field">选择等级<select id="agent-rate-value"></select></label>
+      <p class="hint" id="agent-rate-hint">新费率须不低于我、且不高于该下级的下级费率</p>
+    </div>
+    <footer><button class="ghost" type="button" data-close-modal>取消</button><button class="primary" id="agent-rate-btn" type="button">确定</button></footer>
+  </div>
+</div>
+<div class="modal-layer" id="modal-agent-rules" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="modal-agent-rules-title">
+    <header><h4 id="modal-agent-rules-title">充值规则</h4><button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button></header>
+    <div class="modal-body" style="line-height:1.7">
+      <p>充值扣费：实扣 = 到账金额 ×（我的费率 / 下级费率）</p>
+      <p>费率约束：新费率不能低于你的费率，且不能高于该下级已开出的下级费率（允许相等）。</p>
+      <p>重置密码：仅可操作直属下级，临时密码只展示一次，请立即告知对方。</p>
+      <p>平台充值码：仅顶级代理可在充值页兑换；普通代理可用余额自行造码。</p>
+    </div>
+    <footer><button class="primary" type="button" data-close-modal>知道了</button></footer>
+  </div>
+</div>
+<div class="modal-layer" id="modal-agent-invite" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="modal-agent-invite-title">
+    <header><h4 id="modal-agent-invite-title">邀请码</h4><button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button></header>
+    <div class="modal-body">
+      <label class="field">邀请默认费率<input id="agent-invite-rate" type="number" step="0.01" min="0.01"></label>
+      <p class="hint">默认费率不能低于你自己的费率。生成会轮换旧码。</p>
+    </div>
+    <footer><button class="ghost" type="button" data-close-modal>取消</button><button class="primary" id="agent-invite-btn" type="button">生成邀请码</button></footer>
+  </div>
+</div>
+<div class="modal-layer" id="modal-agent-cdk" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="modal-agent-cdk-title">
+    <header><h4 id="modal-agent-cdk-title">余额造码</h4><button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button></header>
+    <div class="modal-body">
+      <label class="field">面额（分）<input id="agent-cdk-amount" type="number" min="1"></label>
+      <label class="field">数量<input id="agent-cdk-qty" type="number" min="1" value="1"></label>
+      <p class="hint">将从可用余额扣款；明文码仅展示一次，请立即复制。</p>
+    </div>
+    <footer><button class="ghost" type="button" data-close-modal>取消</button><button class="primary" id="agent-cdk-btn" type="button">确定造码</button></footer>
+  </div>
+</div>
+
 <div id="toast" class="toast" hidden></div>
 <script>
 const $=s=>document.querySelector(s);const $$=s=>Array.from(document.querySelectorAll(s));
@@ -284,7 +457,7 @@ $('#pickup-product')&&($('#pickup-product').addEventListener('change',()=>{selec
 $('#pickup-slot-buy')&&($('#pickup-slot-buy').onclick=async()=>{try{const quantity=Number($('#pickup-quantity').value||1);if(!selectedShelfBucket)throw new Error('请先选择货架档位');await createPickupOrder({product:$('#pickup-product').value,quantity,expiry_bucket_start:selectedShelfBucket})}catch(err){toast(err.message)}});
 $('#pickup-fresh-reserve')&&($('#pickup-fresh-reserve').onclick=async()=>{try{const quantity=Number($('#pickup-quantity').value||1);selectedShelfBucket=null;await createPickupOrder({product:$('#pickup-product').value,quantity})}catch(err){toast(err.message)}});
 
-function showAuth(mode){const reg=mode==='register';$('#login-form').hidden=reg;$('#register-form').hidden=!reg;$('#auth-title').textContent=reg?'创建你的客户账号。':'进入爆炸车 Team 补货运营台。';$('#auth-description').textContent=reg?'创建后自动登录，并得到独立零余额组织钱包。':'登录后管理本组织的余额、补货策略、提货与 API 凭据。'}
+function showAuth(mode){const reg=mode==='register';$('#login-form').hidden=reg;$('#register-form').hidden=!reg;$('#auth-title').textContent=reg?'创建你的客户账号。':'进入爆炸车 Team 补货运营台。';$('#auth-description').textContent=reg?'需要邀请码与邮箱验证码；创建后自动登录。':'登录后管理本组织的余额、补货策略、提货与 API 凭据。'}
 function fillProducts(select,products,selected){select.replaceChildren();if(!products.length){select.add(new Option('暂无商品',''));return}for(const p of products){const opt=new Option(`${p.name} · ${billingLabel(p)}`,p.code);if(p.code===selected)opt.selected=true;select.add(opt)}}
 function productQuota(p){if(/30D|30天|30/i.test(p.name||p.code))return '220 USD';if(/7D|7天|普通/i.test(p.name||p.code))return '110 USD';return p.fulfillment_kind||p.code}
 function renderProductCards(products,selected){const wrap=$('#settings-product-cards');wrap.replaceChildren();if(!products.length){wrap.innerHTML='<div class="empty">暂无商品</div>';return}for(const p of products){const label=document.createElement('label');label.className='choice';label.innerHTML=`<input type="radio" name="product-choice" value="${p.code}"><span><b>${p.name}</b><br><span class="hint">${billingLabel(p)} · ${productQuota(p)}</span></span>`;label.querySelector('input').checked=p.code===selected;label.querySelector('input').onchange=()=>{$('#settings-product').value=p.code;$('#planned-product').textContent=p.name};wrap.append(label)}}
@@ -351,7 +524,7 @@ function renderOrders(orders){
 }
 function renderLedger(entries){const body=$('#ledger-rows');body.replaceChildren();if(!entries||!entries.length){body.innerHTML='<tr><td colspan="4" class="empty">暂无流水</td></tr>';return}for(const e of entries){const tr=document.createElement('tr');for(const v of [e.kind,money(e.amount_fen),e.note||e.order_id||'—',new Date(e.created_at).toLocaleString()]){const td=document.createElement('td');td.textContent=v;tr.append(td)}body.append(tr)}}
 function renderHubs(payload){hubs=payload.hubs||[];hubLivePushAllowed=!!payload.live_push_allowed;const body=$('#hub-rows'),form=$('#hub-form');body.replaceChildren();form.live_push_enabled.disabled=!hubLivePushAllowed;$('#hub-live-push-note').textContent=hubLivePushAllowed?'可由客户独立开启或关闭':'服务器全局出站开关未开启，暂不可启用';populateSettingsHubs(dashboard?.auto_replenish?.hub_id||'');if(!hubs.length){body.innerHTML='<tr><td colspan="8" class="empty">暂无 Hub 配置</td></tr>';form.live_push_enabled.checked=false;$('#hub-status').textContent='尚未配置 Hub';renderOrders(ordersAcc);return}const first=hubs[0];form.hub_type.value=first.hub_type||'sub2api';form.label.value=first.label||'default';form.base_url.value=first.base_url||'';form.account_concurrency.value=first.account_concurrency||30;form.admin_email.value=first.admin_email||'';form.group_ids.value=(first.group_ids||[]).join(', ');form.update_existing.checked=first.update_existing!==false;form.live_push_enabled.checked=!!first.live_push_enabled;for(const h of hubs){const tr=document.createElement('tr');for(const v of [h.hub_id,h.hub_type,h.label,h.base_url,h.api_key_configured?'已配置':'未配置',h.live_push_enabled?(h.live_push_allowed?'已开启':'已配置/全局关闭'):'已关闭',h.last_validation_status||'—']){const td=document.createElement('td');td.textContent=v;tr.append(td)}const td=document.createElement('td');const b=document.createElement('button');b.className='mini';b.textContent='本地校验';b.onclick=()=>validateHub(h.hub_id);td.append(b);tr.append(td);body.append(tr)}$('#hub-status').textContent=hubLivePushAllowed?'服务器允许 Hub 出站推送':'服务器全局出站推送已关闭';renderOrders(ordersAcc)}
-function render(data){dashboard=data;const w=data.wallet||{};$('#available').textContent=money(w.available_fen);$('#pickup-available').textContent=money(w.available_fen);$('#balance-note').textContent=`账户 ${money(w.balance_fen)} · 冻结 ${money(w.held_fen)}`;$('#wallet-balance').textContent=money(w.balance_fen);$('#wallet-held').textContent=money(w.held_fen);$('#wallet-available').textContent=money(w.available_fen);renderProducts(data.products||[]);renderSettings(data.auto_replenish||{});ordersAcc=data.orders||[];ledgerAcc=data.ledger||[];ordersCursor='';ledgerCursor='';renderOrders(ordersAcc);renderLedger(ledgerAcc);$('#orders-page-hint').textContent=`仪表盘预览 ${ordersAcc.length} 条`;$('#ledger-page-hint').textContent=`仪表盘预览 ${ledgerAcc.length} 条`;$('#updated-at').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});}
+function render(data){dashboard=data;const w=data.wallet||{};const cust=data.customer||{};$('#available').textContent=money(w.available_fen);$('#pickup-available').textContent=money(w.available_fen);$('#balance-note').textContent=`账户 ${money(w.balance_fen)} · 冻结 ${money(w.held_fen)}`;if($('#overview-rate'))$('#overview-rate').textContent=String(cust.rate??'—');if($('#overview-top'))$('#overview-top').textContent=cust.is_top_agent?'顶级代理':'普通代理';$('#wallet-balance').textContent=money(w.balance_fen);$('#wallet-held').textContent=money(w.held_fen);$('#wallet-available').textContent=money(w.available_fen);renderProducts(data.products||[]);renderSettings(data.auto_replenish||{});ordersAcc=data.orders||[];ledgerAcc=data.ledger||[];ordersCursor='';ledgerCursor='';renderOrders(ordersAcc);renderLedger(ledgerAcc);$('#orders-page-hint').textContent=`仪表盘预览 ${ordersAcc.length} 条`;$('#ledger-page-hint').textContent=`仪表盘预览 ${ledgerAcc.length} 条`;$('#updated-at').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});}
 async function loadCredentials(){try{const p=await api('/api/customer/api-credentials');renderCredentials(p.credentials||[])}catch(e){}}
 async function loadHubs(){try{renderHubs(await api('/api/customer/hubs'))}catch(e){$('#hub-status').textContent=e.message}}
 async function load(){render(await api('/api/customer/dashboard'));await loadCredentials();await loadHubs();$('#auth').hidden=true;$('#workspace').hidden=false;$('#online-status').hidden=false;$('#login-top').hidden=false;$('#login-top').onclick=logout;try{startShelfPoll()}catch(_){}}
@@ -437,8 +610,34 @@ let storedTheme='light';try{storedTheme=localStorage.customer_theme||'light'}cat
 $('#login-top').onclick=()=>$('#auth').scrollIntoView();$('#show-register').onclick=()=>showAuth('register');$('#show-login').onclick=()=>showAuth('login');
 $('#login-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget);$('#login-error').textContent='';try{await api('/api/customer/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account:f.get('account'),password:f.get('password')})});await load()}catch(err){$('#login-error').textContent=err.message}};
 $('#send-otp').onclick=async()=>{const f=new FormData($('#register-form'));const email=String(f.get('email')||'').trim();$('#register-error').textContent='';const btn=$('#send-otp');if(!email){$('#register-error').textContent='请先填写邮箱';return}btn.disabled=true;try{const res=await api('/api/customer/auth/send-verify-code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,scene:'register'})});let left=Number(res.retry_after_seconds||60);btn.textContent=left+'s';const t=setInterval(()=>{left-=1;if(left<=0){clearInterval(t);btn.disabled=false;btn.textContent='发送验证码'}else{btn.textContent=left+'s'}},1000)}catch(err){btn.disabled=false;$('#register-error').textContent=err.message}};
-$('#register-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget);$('#register-error').textContent='';if(f.get('password')!==f.get('confirmation')){$('#register-error').textContent='两次输入的密码不一致';return}try{await api('/api/customer/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:f.get('username'),email:f.get('email'),password:f.get('password'),password_confirmation:f.get('confirmation'),verify_code:f.get('verify_code')})});await load()}catch(err){$('#register-error').textContent=err.message}};
-$$('.tab').forEach(tab=>tab.onclick=()=>{$$('.tab,.panel').forEach(x=>x.classList.remove('active'));$$('.tab').forEach(x=>x.setAttribute('aria-selected',String(x===tab)));tab.classList.add('active');$('#'+tab.dataset.tab).classList.add('active')});
+$('#register-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget);$('#register-error').textContent='';if(f.get('password')!==f.get('confirmation')){$('#register-error').textContent='两次输入的密码不一致';return}try{await api('/api/customer/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:f.get('username'),email:f.get('email'),password:f.get('password'),password_confirmation:f.get('confirmation'),verify_code:f.get('verify_code'),invite_code:f.get('invite_code')})});await load()}catch(err){$('#register-error').textContent=err.message}};
+$$('.tab').forEach(tab=>tab.onclick=()=>{$$('.tab,.panel').forEach(x=>x.classList.remove('active'));$$('.tab').forEach(x=>x.setAttribute('aria-selected',String(x===tab)));tab.classList.add('active');$('#'+tab.dataset.tab).classList.add('active');if(tab.dataset.tab==='agent')loadAgent().catch(()=>{})});
+let agentKids=[], agentMyRate=0, agentTiers=[];
+function openAgentModal(id){const el=$(id);if(el)el.hidden=false}
+function closeAgentModal(node){const layer=node?.closest?.('.modal-layer')||node;if(layer)layer.hidden=true}
+document.addEventListener('click',e=>{if(e.target?.matches?.('[data-close-modal]')){closeAgentModal(e.target);return}if(e.target?.classList?.contains('modal-layer'))e.target.hidden=true});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')$$('.modal-layer:not([hidden])').forEach(m=>m.hidden=true)});
+function fillRateOptions(select,myRate){if(!select)return;select.replaceChildren();const ph=document.createElement('option');ph.value='';ph.textContent='选择等级';select.append(ph);for(const t of agentTiers){if(Number(t.rate)<Number(myRate))continue;const opt=document.createElement('option');opt.value=t.rate;opt.textContent=`${t.name} [费率:${t.rate}]`;select.append(opt)}}
+function childMatches(c,type,q){if(!q)return true;const qq=q.toLowerCase();if(type==='rate')return String(c.rate??'').includes(q);if(type==='org')return String(c.organization_id||'').toLowerCase().includes(qq);return String(c.account||'').toLowerCase().includes(qq)}
+function renderAgentChildren(kids){const rows=$('#agent-child-rows');if(!rows)return;const type=$('#agent-filter-type')?.value||'account';const q=($('#agent-filter-q')?.value||'').trim();const list=(kids||[]).filter(c=>childMatches(c,type,q));if(!list.length){rows.innerHTML='<tr><td colspan="5" class="empty">'+(kids?.length?'无匹配下级':'暂无下级')+'</td></tr>';return}rows.replaceChildren();for(const c of list){const tr=document.createElement('tr');const account=c.account||'—';const org=c.organization_id||'';tr.innerHTML=`<td>${account}</td><td>${c.rate}</td><td>${money(c.available_fen)}</td><td><code>${org}</code></td><td></td>`;const td=tr.lastElementChild;const actions=document.createElement('div');actions.className='agent-actions';const mk=(cls,label,fn)=>{const b=document.createElement('button');b.type='button';b.className=cls;b.textContent=label;b.onclick=fn;return b};actions.append(
+  mk('btn-ok','余额充值',()=>{ $('#agent-topup-child').value=org; $('#agent-topup-target').textContent=`下级：${account} · 费率 ${c.rate}`; $('#agent-topup-amount').value=''; $('#agent-topup-hint').textContent='实扣 = 到账 × 我费率 / 下级费率'; openAgentModal('#modal-agent-topup'); }),
+  mk('btn-info','修改费率',()=>{ $('#agent-rate-child').value=org; $('#agent-rate-target').textContent=`下级：${account} · 当前费率 ${c.rate}`; fillRateOptions($('#agent-rate-value'),agentMyRate); openAgentModal('#modal-agent-rate'); }),
+  mk('btn-danger-soft','重置密码',async()=>{ if(!confirm(`确认重置下级「${account}」登录密码？`))return; try{ const res=await api('/api/customer/agent/reset-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({child_organization_id:org})}); toast('临时密码：'+res.temporary_password+'（请立即告知下级）'); }catch(e){toast(e.message)} })
+); td.append(actions); rows.append(tr); }}
+async function loadAgent(){try{const data=await api('/api/customer/agent/children');const dash=dashboard||{};agentMyRate=Number(data.rate||0);agentKids=data.children||[];$('#agent-rate').textContent=String(data.rate??'—');$('#agent-top').textContent=data.is_top_agent?'是':'否';$('#agent-available').textContent=money((dash.wallet||{}).available_fen);$('#agent-child-count').textContent=String(agentKids.length);renderAgentChildren(agentKids);const tiers=await api('/api/customer/agent/tiers');agentTiers=tiers.tiers||[];fillRateOptions($('#agent-open-rate'),agentMyRate);const batches=await api('/api/customer/agent/cdk/batches');const brow=$('#agent-cdk-rows');if(brow){const list=batches.batches||[];if(!list.length){brow.innerHTML='<tr><td colspan="5" class="empty">暂无批次</td></tr>'}else{brow.replaceChildren();for(const b of list){const tr=document.createElement('tr');tr.innerHTML=`<td>${b.public_id}</td><td>${money(b.amount_fen)}</td><td>${b.quantity}</td><td>${b.available_count}</td><td></td>`;const td=tr.lastElementChild;const btn=document.createElement('button');btn.type='button';btn.className='btn-warn';btn.textContent='作废未用';btn.onclick=async()=>{try{const res=await api('/api/customer/agent/cdk/revoke',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({batch_id:b.public_id})});toast(`已作废 ${res.revoked}，退回 ${money(res.refunded_fen)}`);await loadAgent();await load()}catch(e){toast(e.message)}};td.append(btn);brow.append(tr)}}}}catch(err){if($('#agent-child-rows'))$('#agent-child-rows').innerHTML=`<tr><td colspan="5" class="empty">${err.message}</td></tr>`}}
+$('#agent-refresh')&&($('#agent-refresh').onclick=()=>loadAgent().catch(e=>toast(e.message)));
+$('#agent-filter-btn')&&($('#agent-filter-btn').onclick=()=>renderAgentChildren(agentKids));
+$('#agent-filter-q')&&($('#agent-filter-q').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();renderAgentChildren(agentKids)}});
+$('#agent-open-modal-btn')&&($('#agent-open-modal-btn').onclick=()=>{fillRateOptions($('#agent-open-rate'),agentMyRate);openAgentModal('#modal-agent-add')});
+$('#agent-rules-btn')&&($('#agent-rules-btn').onclick=()=>openAgentModal('#modal-agent-rules'));
+$('#agent-invite-modal-btn')&&($('#agent-invite-modal-btn').onclick=()=>openAgentModal('#modal-agent-invite'));
+$('#agent-cdk-modal-btn')&&($('#agent-cdk-modal-btn').onclick=()=>openAgentModal('#modal-agent-cdk'));
+$('#agent-topup-preview')&&($('#agent-topup-preview').onclick=async()=>{try{const credit=Number($('#agent-topup-amount').value||0);const child=$('#agent-topup-child').value.trim();const res=await api('/api/customer/agent/topup/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({child_organization_id:child,credit_fen:credit})});$('#agent-topup-hint').textContent=`预览：到账 ${res.credit_fen} 分，实扣 ${res.debit_fen} 分`}catch(e){toast(e.message)}});
+$('#agent-topup-btn')&&($('#agent-topup-btn').onclick=async()=>{try{const credit=Number($('#agent-topup-amount').value||0);const child=$('#agent-topup-child').value.trim();const key='topup-'+Date.now()+'-'+Math.random().toString(16).slice(2);const res=await api('/api/customer/agent/topup',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({child_organization_id:child,credit_fen:credit,idempotency_key:key})});$('#agent-topup-hint').textContent=`已到账 ${res.credit_fen} 分，实扣 ${res.debit_fen} 分`;toast('充值成功');closeAgentModal($('#modal-agent-topup'));await loadAgent();await load()}catch(e){toast(e.message)}});
+$('#agent-rate-btn')&&($('#agent-rate-btn').onclick=async()=>{try{const child=$('#agent-rate-child').value.trim();const rate=Number($('#agent-rate-value').value);await api('/api/customer/agent/rate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({child_organization_id:child,rate})});toast('改价成功');closeAgentModal($('#modal-agent-rate'));await loadAgent()}catch(e){toast(e.message)}});
+$('#agent-open-btn')&&($('#agent-open-btn').onclick=async()=>{try{await api('/api/customer/agent/children',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#agent-open-user').value,email:$('#agent-open-email').value,password:$('#agent-open-pass').value,rate:Number($('#agent-open-rate').value),initial_credit_fen:Number($('#agent-open-credit').value||0),enable_invite:!!$('#agent-open-invite')?.checked,invite_default_rate:Number($('#agent-open-invite-rate').value||0)})});toast('开户成功');closeAgentModal($('#modal-agent-add'));await loadAgent()}catch(e){toast(e.message)}});
+$('#agent-invite-btn')&&($('#agent-invite-btn').onclick=async()=>{try{const res=await api('/api/customer/agent/invite',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({default_rate:Number($('#agent-invite-rate').value),rotate:true})});$('#agent-invite-out').textContent=`邀请码 ${res.invite_code} · 默认费率 ${res.invite_default_rate}`;toast('邀请码已生成');closeAgentModal($('#modal-agent-invite'))}catch(e){toast(e.message)}});
+$('#agent-cdk-btn')&&($('#agent-cdk-btn').onclick=async()=>{try{const res=await api('/api/customer/agent/cdk/mint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({amount_fen:Number($('#agent-cdk-amount').value),quantity:Number($('#agent-cdk-qty').value||1),label:'agent-mint'})});$('#agent-cdk-out').textContent=(res.codes||[]).join('\n');toast('造码成功，请立即复制');closeAgentModal($('#modal-agent-cdk'));await load();await loadAgent()}catch(e){toast(e.message)}});
 $$('.seg').forEach(b=>b.onclick=()=>{$$('.seg').forEach(x=>x.classList.remove('active'));b.classList.add('active');$('#hub-type').value=b.dataset.hub});
 $('#refresh').onclick=()=>load().catch(e=>toast(e.message));
 $('#read-groups').onclick=async()=>{try{if(!hubs[0]){toast('请先保存 Hub 配置，再读取分组。');return}$('#hub-status').textContent='读取分组中…';const res=await api(`/api/customer/hubs/${hubs[0].hub_id}/groups`);if(Array.isArray(res.groups)&&res.groups.length){$('#hub-form').group_ids.value=res.groups.map(g=>g.id).filter(Boolean).join(', ');$('#hub-status').textContent=`读取到 ${res.groups.length} 个分组`;toast($('#hub-status').textContent)}else{$('#hub-status').textContent=res.note||'未读取到分组';toast($('#hub-status').textContent)}}catch(e){$('#hub-status').textContent=e.message;toast(e.message)}};

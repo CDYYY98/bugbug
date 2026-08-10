@@ -127,7 +127,9 @@ func (repository *CustomerRepository) attachPickupDownload(ctx context.Context, 
 		SELECT take.storage_state, pickup.public_id
 		FROM customer_pickup_takes take
 		JOIN customer_pickup_orders pickup ON pickup.id = take.pickup_order_id
-		WHERE take.pickup_order_id = $1`, orderID).Scan(&storageState, &publicID)
+		WHERE take.pickup_order_id = $1
+		ORDER BY take.wave_ordinal DESC, take.taken_at DESC
+		LIMIT 1`, orderID).Scan(&storageState, &publicID)
 	if err != nil {
 		return err
 	}

@@ -25,7 +25,8 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		       settings.auto_push_enabled, settings.target_watermark, settings.cooldown_minutes,
 		       settings.max_budget_fen, settings.last_hub_available,
 		       COALESCE(settings.last_order_public_id, ''), settings.last_execution_at,
-		       settings.next_evaluation_at, settings.last_error
+		       settings.next_evaluation_at, settings.last_error,
+		       COALESCE(settings.prefer_fresh_queue, TRUE), COALESCE(settings.fresh_window_minutes, 20)
 		FROM customer_auto_replenish_settings settings
 		LEFT JOIN customer_hub_connections hub ON hub.id = settings.hub_connection_id
 		WHERE settings.organization_id = $1`, principal.OrganizationID).Scan(
@@ -38,6 +39,7 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		&settings.LivePush, &settings.TargetWatermark, &settings.CooldownMinutes,
 		&settings.MaxBudgetFen, &settings.LastHubAvailable, &settings.LastOrderID,
 		&settings.LastExecutionAt, &settings.NextEvaluationAt, &settings.LastError,
+		&settings.PreferFreshQueue, &settings.FreshWindowMinutes,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		settings.ExecutionNote = autoReplenishExecutionNote(settings)
@@ -93,10 +95,11 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			schedule_interval_minutes, schedule_quantity, poll_interval_seconds,
 			policy_state, last_trigger_reason, last_evaluated_at, updated_at, version,
 			execution_mode, hub_connection_id, auto_push_enabled, target_watermark,
-			cooldown_minutes, max_budget_fen, next_evaluation_at, last_error
+			cooldown_minutes, max_budget_fen, next_evaluation_at, last_error,
+			prefer_fresh_queue, fresh_window_minutes
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,1,
-			$16,$17,$18,$19,$20,$21,$22,''
+			$16,$17,$18,$19,$20,$21,$22,'',$23,$24
 		)
 		ON CONFLICT (organization_id) DO UPDATE SET
 			enabled = EXCLUDED.enabled,
@@ -120,6 +123,8 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			max_budget_fen = EXCLUDED.max_budget_fen,
 			next_evaluation_at = EXCLUDED.next_evaluation_at,
 			last_error = '',
+			prefer_fresh_queue = EXCLUDED.prefer_fresh_queue,
+			fresh_window_minutes = EXCLUDED.fresh_window_minutes,
 			updated_at = EXCLUDED.updated_at,
 			version = customer_auto_replenish_settings.version + 1`,
 		principal.OrganizationID, settings.Enabled, settings.ProductCode,
@@ -131,6 +136,7 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 		settings.ExecutionMode, hubConnectionID, settings.LivePush,
 		settings.TargetWatermark, settings.CooldownMinutes,
 		settings.MaxBudgetFen, settings.NextEvaluationAt,
+		settings.PreferFreshQueue, settings.FreshWindowMinutes,
 	); err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("save auto replenish settings: %w", err)
 	}
@@ -158,6 +164,11 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	settings.TargetWatermark = input.TargetWatermark
 	settings.CooldownMinutes = input.CooldownMinutes
 	settings.MaxBudgetFen = input.MaxBudgetFen
+	settings.PreferFreshQueue = input.PreferFreshQueue
+	settings.FreshWindowMinutes = input.FreshWindowMinutes
+	if settings.FreshWindowMinutes == 0 {
+		settings.FreshWindowMinutes = 20
+	}
 	if settings.TargetWatermark == 0 {
 		settings.TargetWatermark = max(settings.LowWatermark+1, 5)
 	}
@@ -173,6 +184,7 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 		settings.TargetWatermark <= settings.LowWatermark || settings.TargetWatermark > 1000 ||
 		settings.CooldownMinutes < 1 || settings.CooldownMinutes > 10080 ||
 		settings.MaxBudgetFen < 0 ||
+		settings.FreshWindowMinutes < 1 || settings.FreshWindowMinutes > 60 ||
 		(settings.ExecutionMode != "shadow" && settings.ExecutionMode != "live") {
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}

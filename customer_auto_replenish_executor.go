@@ -516,7 +516,12 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, now time.Time, client *http.Client) error {
 	switch run.State {
 	case "ordering":
-		order, err := repository.CreatePickupOrder(ctx, run.Principal, run.ProductCode, run.RequestedQuantity, "auto-replenish:"+run.PublicID, now)
+		order, err := repository.CreatePickupOrderEx(ctx, run.Principal, CreatePickupOrderInput{
+			ProductCode:    run.ProductCode,
+			Quantity:       run.RequestedQuantity,
+			IdempotencyKey: "auto-replenish:" + run.PublicID,
+			Source:         pickupSourceAutoReplenish,
+		}, now)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrPickupBalance):
@@ -566,6 +571,12 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			return err
 		case "cancelled":
 			return repository.finishAutoReplenishRun(ctx, run, "cancelled", "订单保留期已结束，锁款已释放", now)
+		case "partial", "waiting_inventory", "ready":
+			_, err := repository.database.pool.Exec(ctx, `
+				UPDATE customer_auto_replenish_runs
+				SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
+				WHERE id=$1`, run.InternalID, now.Add(pickupFulfillmentScanInterval), now)
+			return err
 		default:
 			_, err := repository.database.pool.Exec(ctx, `
 				UPDATE customer_auto_replenish_runs

@@ -1,0 +1,222 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+var ErrPickupShelfStock = errors.New("selected shelf bucket lacks enough sellable inventory")
+
+type CreatePickupOrderInput struct {
+	ProductCode       string
+	Quantity          int
+	IdempotencyKey    string
+	ExpiryBucketStart *time.Time
+	Source            string
+	ImmediateSlotBuy  bool
+}
+
+func pickupOrderRequestHashEx(productCode string, quantity int, bucket *time.Time, source string) string {
+	normalized := strings.ToLower(strings.TrimSpace(productCode))
+	bucketKey := ""
+	if bucket != nil {
+		bucketKey = expiryBucketStart(*bucket).UTC().Format(time.RFC3339)
+	}
+	sum := sha256.Sum256([]byte(normalized + "\x00" + fmt.Sprintf("%d", quantity) + "\x00" + bucketKey + "\x00" + source))
+	return fmt.Sprintf("%x", sum)
+}
+
+func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, principal CustomerPrincipal, input CreatePickupOrderInput, now time.Time) (CustomerPickupOrder, error) {
+	productCode := strings.ToLower(strings.TrimSpace(input.ProductCode))
+	source := input.Source
+	if source == "" {
+		source = pickupSourceManual
+	}
+	priority := pickupPriorityManual
+	if source == pickupSourceAutoReplenish {
+		priority = pickupPriorityAuto
+	}
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || principal.UserID == "" || productCode == "" || input.Quantity < 1 || input.Quantity > 100 || len(input.IdempotencyKey) < 8 || len(input.IdempotencyKey) > 256 {
+		return CustomerPickupOrder{}, ErrPickupProduct
+	}
+	var bucket *time.Time
+	if input.ExpiryBucketStart != nil && !input.ExpiryBucketStart.IsZero() {
+		start, _ := bucketBounds(*input.ExpiryBucketStart)
+		bucket = &start
+	}
+	immediate := input.ImmediateSlotBuy && bucket != nil
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(input.IdempotencyKey)))
+	requestHash := pickupOrderRequestHashEx(productCode, input.Quantity, bucket, source)
+	tx, err := repository.database.pool.Begin(ctx)
+	if err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("begin pickup order: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var existing CustomerPickupOrder
+	var existingHash string
+	var existingBucket *time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT pickup.public_id, product.code, product.name, pickup.quantity, pickup.quoted_total_fen, pickup.state,
+			pickup.requested_by_user_id, pickup.created_at, pickup.reservation_expires_at,
+			COALESCE(pickup.request_hash_sha256, ''), COALESCE(pickup.charged_fen, 0), COALESCE(pickup.released_fen, 0),
+			COALESCE(pickup.delivered_quantity, 0), COALESCE(pickup.outstanding_quantity, pickup.quantity),
+			COALESCE(pickup.source, 'manual'), pickup.expiry_bucket_start
+		FROM customer_pickup_orders pickup
+		JOIN customer_products product ON product.id = pickup.product_id
+		WHERE pickup.organization_id = $1 AND pickup.idempotency_key_sha256 = $2`,
+		principal.OrganizationID, digest,
+	).Scan(&existing.PublicID, &existing.ProductCode, &existing.ProductName, &existing.Quantity, &existing.QuotedTotalFen, &existing.State,
+		&existing.RequestedBy, &existing.CreatedAt, &existing.ReservationExpiresAt, &existingHash, &existing.ChargedFen, &existing.ReleasedFen,
+		&existing.DeliveredQuantity, &existing.OutstandingQuantity, &existing.Source, &existingBucket)
+	if err == nil {
+		samePayload := existingHash == requestHash
+		if existingHash == "" {
+			samePayload = strings.EqualFold(existing.ProductCode, productCode) && existing.Quantity == input.Quantity &&
+				strings.EqualFold(existing.Source, source) &&
+				((bucket == nil && existingBucket == nil) || (bucket != nil && existingBucket != nil && expiryBucketStart(*bucket).Equal(expiryBucketStart(*existingBucket))))
+		}
+		if !samePayload {
+			return CustomerPickupOrder{}, ErrPickupIdempotencyConflict
+		}
+		existing.ExpiryBucketStart = existingBucket
+		return existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return CustomerPickupOrder{}, fmt.Errorf("load idempotent pickup: %w", err)
+	}
+
+	var productID, productName string
+	var unitPrice int64
+	var billingBaseSeconds int
+	if err := tx.QueryRow(ctx, `SELECT id, name, price_fen, billing_base_seconds FROM customer_products WHERE code = $1 AND enabled FOR SHARE`, productCode).Scan(&productID, &productName, &unitPrice, &billingBaseSeconds); err != nil {
+		return CustomerPickupOrder{}, ErrPickupProduct
+	}
+
+	if immediate {
+		var autoNeed int
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(SUM(pickup.outstanding_quantity), 0)
+			FROM customer_pickup_orders pickup
+			WHERE pickup.product_id = $1
+			  AND pickup.source = $2
+			  AND pickup.state IN ('waiting_inventory', 'partial')
+			  AND pickup.outstanding_quantity > 0`, productID, pickupSourceAutoReplenish).Scan(&autoNeed); err != nil {
+			return CustomerPickupOrder{}, fmt.Errorf("load auto outstanding: %w", err)
+		}
+		need := input.Quantity + autoNeed
+		units, lockErr := lockSellableUnits(ctx, tx, productCode, need, now, bucket, nil, true)
+		if lockErr != nil {
+			return CustomerPickupOrder{}, fmt.Errorf("lock shelf units: %w", lockErr)
+		}
+		if len(units) < need {
+			return CustomerPickupOrder{}, ErrPickupShelfStock
+		}
+	}
+
+	total := unitPrice * int64(input.Quantity)
+	var walletID string
+	var balance, held int64
+	if err := tx.QueryRow(ctx, `SELECT id, posted_balance_fen FROM customer_wallets WHERE organization_id = $1 FOR UPDATE`, principal.OrganizationID).Scan(&walletID, &balance); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("lock pickup wallet: %w", err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(CASE WHEN state IN ('held', 'uncertain') AND expires_at > $2 THEN original_fen-captured_fen-released_fen ELSE 0 END),0) FROM customer_wallet_holds WHERE wallet_id=$1`, walletID, now.UTC()).Scan(&held); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("load pickup holds: %w", err)
+	}
+	if balance-held < total {
+		return CustomerPickupOrder{}, ErrPickupBalance
+	}
+
+	orderID, err := newSupplyID()
+	if err != nil {
+		return CustomerPickupOrder{}, err
+	}
+	holdID, err := newSupplyID()
+	if err != nil {
+		return CustomerPickupOrder{}, err
+	}
+	publicID, err := newCustomerPublicID()
+	if err != nil {
+		return CustomerPickupOrder{}, err
+	}
+	deadline := now.UTC().Add(pickupReservationLifetime)
+	if _, err = tx.Exec(ctx, `INSERT INTO customer_wallet_holds(id,wallet_id,commerce_order_id,original_fen,state,expires_at,created_at,updated_at) VALUES($1,$2,$3,$4,'held',$5,$6,$6)`, holdID, walletID, orderID, total, deadline, now.UTC()); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("create pickup hold: %w", err)
+	}
+	var bucketArg any
+	if bucket != nil {
+		bucketArg = bucket.UTC()
+	}
+	if _, err = tx.Exec(ctx, `
+		INSERT INTO customer_pickup_orders(
+			id, public_id, organization_id, product_id, quantity, unit_price_fen, billing_base_seconds, quoted_total_fen,
+			state, hold_id, idempotency_key_sha256, request_hash_sha256, requested_by_user_id, reservation_expires_at,
+			source, priority_class, expiry_bucket_start, delivered_quantity, outstanding_quantity, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'waiting_inventory',$9,$10,$11,$12,$13,$14,$15,$16,0,$17,$18,$18)`,
+		orderID, publicID, principal.OrganizationID, productID, input.Quantity, unitPrice, billingBaseSeconds, total,
+		holdID, digest, requestHash, principal.UserID, deadline,
+		source, priority, bucketArg, input.Quantity, now.UTC()); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("create pickup order: %w", err)
+	}
+	ledgerID, err := newSupplyID()
+	if err != nil {
+		return CustomerPickupOrder{}, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,pickup_order_id,kind,amount_fen,created_at) VALUES($1,$2,$3,'hold',$4,$5)`, ledgerID, walletID, orderID, -total, now.UTC()); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("write pickup ledger: %w", err)
+	}
+
+	order := CustomerPickupOrder{
+		PublicID: publicID, ProductCode: productCode, ProductName: productName, Quantity: input.Quantity,
+		QuotedTotalFen: total, State: "waiting_inventory", RequestedBy: principal.UserID, CreatedAt: now.UTC(),
+		ReservationExpiresAt: deadline, DeliveredQuantity: 0, OutstandingQuantity: input.Quantity, Source: source,
+		ExpiryBucketStart: bucket,
+	}
+	if immediate {
+		takeResult, commit, takeErr := repository.takePickupOrderTx(ctx, tx, principal, publicID, now)
+		if takeErr != nil {
+			if commit {
+				if cerr := tx.Commit(ctx); cerr != nil {
+					return CustomerPickupOrder{}, fmt.Errorf("commit failed pickup cleanup: %w", cerr)
+				}
+			}
+			if errors.Is(takeErr, ErrPickupNotReady) || errors.Is(takeErr, ErrPickupShelfStock) || errors.Is(takeErr, ErrPickupReservationExpired) {
+				return CustomerPickupOrder{}, ErrPickupShelfStock
+			}
+			return CustomerPickupOrder{}, takeErr
+		}
+		if !commit || takeResult.Status != "completed" {
+			return CustomerPickupOrder{}, ErrPickupShelfStock
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return CustomerPickupOrder{}, fmt.Errorf("commit slot pickup: %w", err)
+		}
+		if takeResult.StorageState == "pending" {
+			_, _ = repository.ProcessCommerceOutboxOnce(ctx, now)
+		}
+		if takeResult.internalOrderID != "" {
+			_ = repository.attachPickupDownload(ctx, &takeResult, takeResult.internalOrderID, now)
+		}
+		order = takeResult.Order
+		order.Source = source
+		order.ExpiryBucketStart = bucket
+		return order, nil
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("commit pickup order: %w", err)
+	}
+	return order, nil
+}
+
+func (repository *CustomerRepository) CreatePickupOrder(ctx context.Context, principal CustomerPrincipal, productCode string, quantity int, idempotencyKey string, now time.Time) (CustomerPickupOrder, error) {
+	return repository.CreatePickupOrderEx(ctx, principal, CreatePickupOrderInput{
+		ProductCode: productCode, Quantity: quantity, IdempotencyKey: idempotencyKey, Source: pickupSourceManual,
+	}, now)
+}

@@ -1,8 +1,8 @@
 # 客户 API 与订单状态机（已部署契约）
 
-> 日期：2026-07-31  
-> 状态：**描述当前生产部署的真实行为**；机器可读草案见 `docs/openapi-customer-v0.yaml`（非签字对外 `/api/v1` 合同）。  
-> 证据：`server.go` 路由、`customer_*.go` 实现、生产 E2E、浏览器 390px 验收。  
+> 日期：2026-08-10  
+> 状态：**货架分桶 + 新鲜预定制**；详见 `docs/shelf-bucket-fresh-reserve.md`；机器可读草案见 `docs/openapi-customer-v0.yaml`。  
+> 证据：`server.go` 路由、`customer_*.go` / `shelf_commerce.go` 实现。  
 > 相关：`docs/customer-portal-gap-audit.md`、`docs/openapi-customer-v0.yaml`、`docs/state-machine-test-vectors.md`、`docs/glossary.md`、`docs/authorization-scope-register.md`、`docs/platform-boundary-and-decision-register.md`、`docs/operations-deployment-boundaries.md`、`docs/postgresql-schema-and-migrations.md`、`docs/environment-and-configuration.md`、`docs/admin-operations-api.md`、`docs/README.md`。
 
 ---

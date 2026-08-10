@@ -14,6 +14,7 @@ const customerSessionCookie = "codexflow_customer_session"
 
 type customerLoginRequest struct {
 	Account  string `json:"account"`
+	Login    string `json:"login"`
 	Email    string `json:"email"`
 	Password string `json:"password"`
 }
@@ -26,8 +27,9 @@ type adminCreateCustomerRequest struct {
 }
 
 type customerPickupOrderRequest struct {
-	Product  string `json:"product"`
-	Quantity int    `json:"quantity"`
+	Product           string     `json:"product"`
+	Quantity          int        `json:"quantity"`
+	ExpiryBucketStart *time.Time `json:"expiry_bucket_start"`
 }
 
 type customerAPICredentialRequest struct {
@@ -51,6 +53,8 @@ type customerSettingsRequest struct {
 	TargetWatermark         *int    `json:"target_watermark"`
 	CooldownMinutes         *int    `json:"cooldown_minutes"`
 	MaxBudgetFen            *int64  `json:"max_budget_fen"`
+	PreferFreshQueue        *bool   `json:"prefer_fresh_queue"`
+	FreshWindowMinutes      *int    `json:"fresh_window_minutes"`
 }
 
 func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
@@ -63,12 +67,15 @@ func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	account := request.Account
 	if account == "" {
+		account = request.Login
+	}
+	if account == "" {
 		account = request.Email
 	}
 	principal, err := s.customers.Authenticate(r.Context(), account, request.Password)
 	if err != nil {
 		if errors.Is(err, ErrCustomerCredentials) {
-			writeError(w, errors.New("邮箱或密码错误"), http.StatusUnauthorized)
+			writeError(w, errors.New("邮箱/用户名或密码错误"), http.StatusUnauthorized)
 			return
 		}
 		writeError(w, errors.New("登录服务暂不可用"), http.StatusServiceUnavailable)
@@ -140,12 +147,37 @@ func (s *Server) customerInventory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("数量无效"), http.StatusBadRequest)
 		return
 	}
-	inventory, err := s.customers.PickupInventory(r.Context(), r.URL.Query().Get("product"), quantity, time.Now())
+	var bucket *time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("expiry_bucket_start")); raw != "" {
+		parsed, parseErr := time.Parse(time.RFC3339, raw)
+		if parseErr != nil {
+			parsed, parseErr = time.Parse(time.RFC3339Nano, raw)
+		}
+		if parseErr != nil {
+			writeError(w, errors.New("expiry_bucket_start 无效"), http.StatusBadRequest)
+			return
+		}
+		start, _ := bucketBounds(parsed)
+		bucket = &start
+	}
+	inventory, err := s.customers.PickupInventoryEx(r.Context(), r.URL.Query().Get("product"), quantity, bucket, time.Now())
 	if err != nil {
 		writeError(w, errors.New("商品不可用"), http.StatusNotFound)
 		return
 	}
 	writeJSON(w, inventory, http.StatusOK)
+}
+
+func (s *Server) customerInventoryShelves(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCustomerSession(w, r); !ok {
+		return
+	}
+	snapshot, err := s.customers.ListInventoryShelves(r.Context(), r.URL.Query().Get("product"), time.Now())
+	if err != nil {
+		writeError(w, errors.New("商品不可用"), http.StatusNotFound)
+		return
+	}
+	writeJSON(w, snapshot, http.StatusOK)
 }
 
 func (s *Server) customerCreatePickupOrder(w http.ResponseWriter, r *http.Request) {
@@ -157,13 +189,25 @@ func (s *Server) customerCreatePickupOrder(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	order, err := s.customers.CreatePickupOrder(r.Context(), principal, request.Product, request.Quantity, r.Header.Get("Idempotency-Key"), time.Now())
+	input := CreatePickupOrderInput{
+		ProductCode:       request.Product,
+		Quantity:          request.Quantity,
+		IdempotencyKey:    r.Header.Get("Idempotency-Key"),
+		ExpiryBucketStart: request.ExpiryBucketStart,
+		Source:            pickupSourceManual,
+		ImmediateSlotBuy:  request.ExpiryBucketStart != nil && !request.ExpiryBucketStart.IsZero(),
+	}
+	order, err := s.customers.CreatePickupOrderEx(r.Context(), principal, input, time.Now())
 	if errors.Is(err, ErrPickupBalance) {
 		writeError(w, errors.New("可用余额不足"), http.StatusPaymentRequired)
 		return
 	}
 	if errors.Is(err, ErrPickupIdempotencyConflict) {
 		writeError(w, errors.New("幂等键已用于不同订单内容"), http.StatusConflict)
+		return
+	}
+	if errors.Is(err, ErrPickupShelfStock) || errors.Is(err, ErrPickupNotReady) {
+		writeError(w, errors.New("所选档位库存不足，请刷新货架后重试"), http.StatusConflict)
 		return
 	}
 	if errors.Is(err, ErrPickupProduct) {
@@ -174,7 +218,11 @@ func (s *Server) customerCreatePickupOrder(w http.ResponseWriter, r *http.Reques
 		writeError(w, errors.New("无法创建提货订单"), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, order, http.StatusCreated)
+	status := http.StatusCreated
+	if order.State == "completed" {
+		status = http.StatusOK
+	}
+	writeJSON(w, order, status)
 }
 
 func (s *Server) customerPickupOrder(w http.ResponseWriter, r *http.Request) {
@@ -216,7 +264,7 @@ func (s *Server) customerTakePickupOrder(w http.ResponseWriter, r *http.Request)
 		writeError(w, err, http.StatusBadRequest)
 		return
 	}
-	if result.Status == "waiting_inventory" || result.Status == "ready" && result.Artifact == nil && result.RetryAfterSeconds > 0 {
+	if result.Status == "waiting_inventory" || (result.Status == "ready" && result.Artifact == nil && result.RetryAfterSeconds > 0) {
 		writeJSON(w, result, http.StatusAccepted)
 		return
 	}
@@ -256,11 +304,15 @@ func (s *Server) customerDownloadPickupOrder(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if errors.Is(err, ErrPickupNotReady) {
-		writeError(w, errors.New("订单尚未完成，暂不可下载"), http.StatusConflict)
+		writeError(w, errors.New("订单尚未交付，暂不可下载"), http.StatusConflict)
 		return
 	}
 	if errors.Is(err, ErrPickupArtifact) || errors.Is(err, ErrPickupPushUnsupported) {
 		writeError(w, errors.New("该订单没有可用的下载文件"), http.StatusUnprocessableEntity)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("下载文件暂不可用"), http.StatusServiceUnavailable)
 		return
 	}
 	if err != nil {
@@ -278,6 +330,19 @@ func (s *Server) customerDownloadPickupOrder(w http.ResponseWriter, r *http.Requ
 func (s *Server) customerPushPickupOrder(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireCustomerSession(w, r)
 	if !ok {
+		return
+	}
+	order, err := s.customers.PickupOrder(r.Context(), principal, r.PathValue("id"))
+	if errors.Is(err, ErrPickupNotFound) {
+		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("订单数据暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	if order.Source != pickupSourceAutoReplenish {
+		writeError(w, errors.New("手动订单仅支持下载，不自动推送 Hub"), http.StatusForbidden)
 		return
 	}
 	var request struct {
@@ -789,6 +854,12 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.MaxBudgetFen != nil {
 		current.MaxBudgetFen = *request.MaxBudgetFen
+	}
+	if request.PreferFreshQueue != nil {
+		current.PreferFreshQueue = *request.PreferFreshQueue
+	}
+	if request.FreshWindowMinutes != nil {
+		current.FreshWindowMinutes = *request.FreshWindowMinutes
 	}
 	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
 	if errors.Is(err, ErrCustomerSettings) {

@@ -30,6 +30,7 @@ type Server struct {
 	customers           *CustomerRepository
 	registrationLimiter *customerRegistrationLimiter
 	apiLimiter          *customerAPILimiter
+	mailer              *SMTPMailer
 }
 
 type requestConfigPatch struct {
@@ -70,11 +71,12 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 			auth.bootstrapOperator(context.Background(), customers)
 		}
 	}
-	server := &Server{store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers, registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter()}
+	server := &Server{store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers, registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv()}
 	if customers != nil {
 		go server.runCommerceOutboxWorker()
 		go server.runShadowAutoReplenishWorker()
 		go server.runPickupFulfillmentWorker()
+		go server.runArrivalMailWorker()
 		if deliveryWarrantyEnabled() {
 			go server.runDeliveryWarrantyWorker()
 		}
@@ -146,6 +148,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	admin.HandleFunc("POST /api/supply/accounts/scan", server.adminScanSupplyAccounts)
 	admin.HandleFunc("PUT /api/supply/accounts/{id}/credentials", server.adminUpdateSupplyAccountCredentials)
 	admin.HandleFunc("POST /api/supply/accounts/propagate", server.adminPropagateSupplyAccountCredentials)
+	admin.HandleFunc("GET /api/supply/ingress-waves", server.adminListIngressWaves)
 	server.mux.Handle("/admin/", http.StripPrefix("/admin", admin))
 	server.mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/", http.StatusMovedPermanently)
@@ -153,7 +156,9 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("GET /api/public/status", server.publicStatus)
 	server.mux.HandleFunc("POST /api/customer/login", server.customerLogin)
 	server.mux.HandleFunc("POST /api/customer/register", server.customerRegister)
+	server.mux.HandleFunc("POST /api/customer/auth/send-verify-code", server.customerSendVerifyCode)
 	server.mux.HandleFunc("GET /api/customer/inventory", server.customerInventory)
+	server.mux.HandleFunc("GET /api/customer/inventory/shelves", server.customerInventoryShelves)
 	server.mux.HandleFunc("POST /api/customer/pickup/orders", server.customerCreatePickupOrder)
 	server.mux.HandleFunc("GET /api/customer/pickup/orders/{id}", server.customerPickupOrder)
 	server.mux.HandleFunc("POST /api/customer/pickup/orders/{id}/take", server.customerTakePickupOrder)

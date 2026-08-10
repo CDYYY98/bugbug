@@ -26,6 +26,22 @@
 | `CODEXFLOW_ARTIFACT_KEY_ID` | R2 加解密 | 无 | 密钥版本 id |
 | `CODEXFLOW_ARTIFACT_KEY` | R2 加解密 | 无 | 32-byte key 的 base64/编码材料 |
 | `CODEXFLOW_TEST_DATABASE_URL` | 仅测试 | 无 | 集成测试；生产勿设 |
+| `CODEXFLOW_SMTP_ENABLED` | 邮箱 OTP/到货信 | 空 | `1` 启用发信 |
+| `CODEXFLOW_SMTP_HOST` | SMTP | 空 | 如 `smtp.resend.com` |
+| `CODEXFLOW_SMTP_PORT` | SMTP | `465` | 端口 |
+| `CODEXFLOW_SMTP_USERNAME` | SMTP | 空 | 如 `resend` |
+| `CODEXFLOW_SMTP_PASSWORD` | SMTP | 空 | **仅部署机**；勿入库 |
+| `CODEXFLOW_SMTP_FROM` | SMTP | `noreply@akkkkk.top` | From 地址 |
+| `CODEXFLOW_SMTP_FROM_NAME` | SMTP | `Shop` | From 显示名 |
+| `CODEXFLOW_SMTP_SSL` | SMTP | `1` | 隐式 TLS（465） |
+| `CODEXFLOW_SMTP_STARTTLS` | SMTP | `0` | STARTTLS |
+| `CODEXFLOW_EMAIL_OTP_EXPIRE_MIN` | OTP | `10` | 验证码有效分钟 |
+| `CODEXFLOW_EMAIL_OTP_INTERVAL_SEC` | OTP | `60` | 发码间隔 |
+| `CODEXFLOW_EMAIL_OTP_MAX_ATTEMPTS` | OTP | `5` | 错码上限 |
+| `CODEXFLOW_EMAIL_OTP_LENGTH` | OTP | `6` | 验证码长度 |
+| `CODEXFLOW_EMAIL_OTP_DEV_CAPTURE` | 仅开发 | 空 | `1` 时 OTP 可本地捕获（无 SMTP） |
+| `CODEXFLOW_EMAIL_OTP_PEPPER` | 生产 OTP | 建议 | HMAC pepper；缺省回落 `CODEXFLOW_MASTER_KEY`；SMTP 启用时二者必有其一 |
+| `CODEXFLOW_TRUST_PROXY` | 反代 | 空 | `1` 时才信任 `X-Real-IP` 做限流 |
 
 \* 多实例必须显式同一 `CODEXFLOW_MASTER_KEY`。
 

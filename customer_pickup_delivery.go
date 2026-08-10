@@ -79,19 +79,17 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 		return pickupSub2Delivery{}, ErrPickupNotFound
 	}
 	var delivery pickupSub2Delivery
-	var raw json.RawMessage
-	var takenAt *time.Time
+	var deliveredQuantity int
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT pickup.id, pickup.public_id, COALESCE(pickup.delivery_batch_id::text, ''), pickup.state,
 		       product.fulfillment_kind,
-		       COALESCE(NULLIF(take.product_name_snapshot, ''), NULLIF(product.name, ''), product.code),
-		       take.taken_at, take.artifact_json
+		       COALESCE(NULLIF(product.name, ''), product.code),
+		       COALESCE(pickup.delivered_quantity, 0)
 		FROM customer_pickup_orders pickup
 		JOIN customer_products product ON product.id = pickup.product_id
-		LEFT JOIN customer_pickup_takes take ON take.pickup_order_id = pickup.id
 		WHERE pickup.public_id = $1 AND pickup.organization_id = $2`, publicID, principal.OrganizationID).Scan(
 		&delivery.InternalOrderID, &delivery.PublicOrderID, &delivery.BatchID, &delivery.State,
-		&delivery.FulfillmentKind, &delivery.ProductName, &takenAt, &raw,
+		&delivery.FulfillmentKind, &delivery.ProductName, &deliveredQuantity,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pickupSub2Delivery{}, ErrPickupNotFound
@@ -99,40 +97,80 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 	if err != nil {
 		return pickupSub2Delivery{}, fmt.Errorf("load pickup delivery: %w", err)
 	}
-	if delivery.State != "completed" {
+	downloadable := delivery.State == "completed" || delivery.State == "partial" ||
+		(delivery.State == "cancelled" && deliveredQuantity > 0)
+	if !downloadable {
 		return pickupSub2Delivery{}, ErrPickupNotReady
 	}
-	if takenAt == nil {
-		return pickupSub2Delivery{}, ErrPickupArtifact
-	}
-	delivery.TakenAt = takenAt.UTC()
-	if delivery.FulfillmentKind != supplyFormatSub2 || delivery.BatchID == "" {
+	if delivery.FulfillmentKind != supplyFormatSub2 {
 		return pickupSub2Delivery{}, ErrPickupPushUnsupported
 	}
-	delivery.Document, delivery.Payload, err = normalizePickupSub2Artifact(raw, delivery.TakenAt)
+
+	rows, err := repository.database.pool.Query(ctx, `
+		SELECT take.taken_at, take.artifact_json, COALESCE(NULLIF(take.product_name_snapshot, ''), $2)
+		FROM customer_pickup_takes take
+		WHERE take.pickup_order_id = $1
+		ORDER BY take.wave_ordinal ASC, take.taken_at ASC`, delivery.InternalOrderID, delivery.ProductName)
 	if err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("load pickup take waves: %w", err)
+	}
+	defer rows.Close()
+	merged := Sub2Document{Proxies: []any{}}
+	var latestTaken time.Time
+	for rows.Next() {
+		var raw json.RawMessage
+		var takenAt time.Time
+		var name string
+		if err := rows.Scan(&takenAt, &raw, &name); err != nil {
+			return pickupSub2Delivery{}, fmt.Errorf("scan pickup take wave: %w", err)
+		}
+		doc, _, err := normalizePickupSub2Artifact(raw, takenAt)
+		if err != nil {
+			return pickupSub2Delivery{}, err
+		}
+		if strings.TrimSpace(name) != "" {
+			delivery.ProductName = name
+		}
+		merged.Accounts = append(merged.Accounts, doc.Accounts...)
+		latestTaken = takenAt
+	}
+	if err := rows.Err(); err != nil {
 		return pickupSub2Delivery{}, err
 	}
+	if len(merged.Accounts) == 0 {
+		return pickupSub2Delivery{}, ErrPickupArtifact
+	}
+	delivery.TakenAt = latestTaken.UTC()
+	merged.ExportedAt = delivery.TakenAt.Format(time.RFC3339)
+	payload, err := json.Marshal(merged)
+	if err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("encode merged Sub2 artifact: %w", err)
+	}
+	delivery.Document = merged
+	delivery.Payload = payload
+
 	if !includeItems {
 		return delivery, nil
 	}
 
-	rows, err := repository.database.pool.Query(ctx, `
-		SELECT item.id, item.ordinal, identity.id, identity.workspace_external_id,
+	itemRows, err := repository.database.pool.Query(ctx, `
+		SELECT item.id, row_number() OVER (ORDER BY batch.created_at, item.ordinal, item.id),
+		       identity.id, identity.workspace_external_id,
 		       COALESCE(identity.canonical_email_normalized, ''), unit.expires_at,
 		       item.effective_seconds
-		FROM supply_delivery_items item
+		FROM supply_delivery_batches batch
+		JOIN supply_delivery_items item ON item.batch_id = batch.id
 		JOIN supply_units unit ON unit.id = item.supply_unit_id
 		JOIN supply_identities identity ON identity.id = unit.identity_id
-		WHERE item.batch_id = $1 AND item.state = 'delivered'
-		ORDER BY item.ordinal`, delivery.BatchID)
+		WHERE batch.commerce_order_id = $1 AND item.state = 'delivered'
+		ORDER BY batch.created_at, item.ordinal, item.id`, delivery.InternalOrderID)
 	if err != nil {
 		return pickupSub2Delivery{}, fmt.Errorf("load pickup push items: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
+	defer itemRows.Close()
+	for itemRows.Next() {
 		var item SupplyDeliveryItem
-		if err := rows.Scan(&item.ID, &item.Ordinal, &item.IdentityID, &item.WorkspaceID, &item.Email, &item.ExpiresAt, &item.EffectiveSeconds); err != nil {
+		if err := itemRows.Scan(&item.ID, &item.Ordinal, &item.IdentityID, &item.WorkspaceID, &item.Email, &item.ExpiresAt, &item.EffectiveSeconds); err != nil {
 			return pickupSub2Delivery{}, fmt.Errorf("scan pickup push item: %w", err)
 		}
 		if item.Ordinal < 1 || item.Ordinal > len(delivery.Document.Accounts) {
@@ -145,7 +183,7 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 		item.Sub2Account = append(json.RawMessage(nil), delivery.Document.Accounts[item.Ordinal-1]...)
 		delivery.Items = append(delivery.Items, item)
 	}
-	if err := rows.Err(); err != nil {
+	if err := itemRows.Err(); err != nil {
 		return pickupSub2Delivery{}, err
 	}
 	if len(delivery.Items) != len(delivery.Document.Accounts) {
@@ -437,7 +475,10 @@ func (repository *CustomerRepository) pickupPushResult(ctx context.Context, deli
 			count(*) FILTER (WHERE operation.state IN ('running','queued'))
 		FROM supply_adapter_operations operation
 		JOIN supply_delivery_items item ON item.id = operation.delivery_item_id
-		WHERE operation.hub_id = $1 AND operation.operation = 'import' AND item.batch_id = $2`, config.InternalID, delivery.BatchID).Scan(
+		JOIN supply_delivery_batches batch ON batch.id = item.batch_id
+		WHERE operation.hub_id = $1
+		  AND operation.operation = 'import'
+		  AND batch.commerce_order_id = $2`, config.InternalID, delivery.InternalOrderID).Scan(
 		&result.Succeeded, &result.Retryable, &result.Uncertain, &result.Running,
 	)
 	if err != nil {

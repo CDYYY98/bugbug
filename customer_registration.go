@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,9 +17,17 @@ const (
 )
 
 type customerRegistrationRequest struct {
+	Email                string `json:"email"`
+	Username             string `json:"username"`
 	Account              string `json:"account"`
 	Password             string `json:"password"`
 	PasswordConfirmation string `json:"password_confirmation"`
+	VerifyCode           string `json:"verify_code"`
+}
+
+type customerSendVerifyCodeRequest struct {
+	Email string `json:"email"`
+	Scene string `json:"scene"`
 }
 
 type customerRegistrationLimiter struct {
@@ -60,14 +70,53 @@ func (limiter *customerRegistrationLimiter) allow(client string, now time.Time) 
 }
 
 func customerRegistrationClient(r *http.Request) string {
-	if value := strings.TrimSpace(r.Header.Get("X-Real-IP")); value != "" {
-		return value
+	if trustProxyHeaders() {
+		if value := strings.TrimSpace(r.Header.Get("X-Real-IP")); value != "" {
+			return value
+		}
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err == nil && host != "" {
 		return host
 	}
 	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func trustProxyHeaders() bool {
+	value := strings.TrimSpace(os.Getenv("CODEXFLOW_TRUST_PROXY"))
+	return value == "1" || strings.EqualFold(value, "true")
+}
+
+func (s *Server) customerSendVerifyCode(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCustomerRepository(w) {
+		return
+	}
+	if s.apiLimiter != nil {
+		if ok, retry := s.apiLimiter.allowOTPSend(customerRegistrationClient(r), time.Now()); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+			writeError(w, errors.New("发送过于频繁，请稍后再试"), http.StatusTooManyRequests)
+			return
+		}
+	}
+	request, ok := decodeCustomerJSON[customerSendVerifyCodeRequest](w, r)
+	if !ok {
+		return
+	}
+	scene := strings.TrimSpace(request.Scene)
+	if scene == "" {
+		scene = "register"
+	}
+	retryAfter, err := s.customers.SendEmailOTP(r.Context(), request.Email, scene, time.Now(), s.mailer)
+	if errors.Is(err, ErrEmailOTPRateLimited) {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, errors.New("发送过于频繁，请稍后再试"), http.StatusTooManyRequests)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法发送验证码"), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "retry_after_seconds": retryAfter}, http.StatusOK)
 }
 
 func (s *Server) customerRegister(w http.ResponseWriter, r *http.Request) {
@@ -87,21 +136,22 @@ func (s *Server) customerRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("两次输入的密码不一致"), http.StatusBadRequest)
 		return
 	}
-	account, err := normalizeCustomerLogin(request.Account)
-	if err != nil {
-		writeError(w, errors.New("账号格式无效"), http.StatusBadRequest)
+	username := strings.TrimSpace(request.Username)
+	if username == "" {
+		username = strings.TrimSpace(request.Account)
+	}
+	principal, err := s.customers.RegisterWithEmailOTP(r.Context(), request.Email, username, request.Password, request.VerifyCode, time.Now())
+	if errors.Is(err, ErrEmailOTPInvalid) || errors.Is(err, ErrEmailOTPExhausted) {
+		writeError(w, errors.New("验证码无效或已失效"), http.StatusBadRequest)
 		return
 	}
-	principal, err := s.customers.CreateCustomer(r.Context(), CreateCustomerInput{
-		OrganizationName: account + " 的组织",
-		Login:            account,
-		Email:            account + "@customer.invalid",
-		DisplayName:      account,
-		Password:         request.Password,
-	}, time.Now())
+	if errors.Is(err, ErrWeakPassword) {
+		writeError(w, errors.New("密码至少 8 位，需包含大小写字母和数字"), http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "duplicate key") {
-			writeError(w, errors.New("该账号已注册，请直接登录"), http.StatusConflict)
+			writeError(w, errors.New("该邮箱或用户名已注册，请直接登录"), http.StatusConflict)
 			return
 		}
 		writeError(w, errors.New("注册信息无效"), http.StatusBadRequest)

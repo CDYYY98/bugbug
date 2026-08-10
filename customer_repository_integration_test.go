@@ -251,7 +251,7 @@ func TestAdminAPICredentialsPersistAndRotate(t *testing.T) {
 
 func resetCustomerTestData(t *testing.T, database *SupplyPostgres) {
 	t.Helper()
-	if _, err := database.pool.Exec(context.Background(), `TRUNCATE customer_redeem_codes, customer_redeem_batches, admin_api_credentials, admin_operators, customer_sessions, customer_wallet_holds, customer_wallets, customer_users, customer_organizations, customer_products CASCADE`); err != nil {
+	if _, err := database.pool.Exec(context.Background(), `TRUNCATE agent_topup_idempotency, customer_invite_redemptions, agent_platform_invite_codes, agent_rate_tiers, customer_redeem_codes, customer_redeem_batches, admin_api_credentials, admin_operators, customer_sessions, customer_wallet_holds, customer_wallets, customer_users, customer_organizations, customer_products CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 }

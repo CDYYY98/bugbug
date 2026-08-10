@@ -178,7 +178,8 @@ func (repository *CustomerRepository) PrincipalFromAPIToken(ctx context.Context,
 	var credentialID string
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT credential.id, user_account.id, organization.id, organization.public_id, organization.display_name,
-			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code
+			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code,
+			COALESCE(organization.rate::float8, 1), COALESCE(organization.is_top_agent, FALSE)
 		FROM customer_api_credentials AS credential
 		JOIN customer_organizations AS organization ON organization.id = credential.organization_id
 		JOIN customer_users AS user_account ON user_account.id = credential.created_by_user_id
@@ -189,6 +190,7 @@ func (repository *CustomerRepository) PrincipalFromAPIToken(ctx context.Context,
 			AND user_account.status = 'active'`, customerTokenDigest(token), now).Scan(
 		&credentialID, &principal.UserID, &principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,
 		&principal.Account, &principal.Email, &principal.DisplayName, &principal.Role,
+		&principal.Rate, &principal.IsTopAgent,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

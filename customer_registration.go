@@ -24,6 +24,7 @@ type customerRegistrationRequest struct {
 	Password             string `json:"password"`
 	PasswordConfirmation string `json:"password_confirmation"`
 	VerifyCode           string `json:"verify_code"`
+	InviteCode           string `json:"invite_code"`
 }
 
 type customerSendVerifyCodeRequest struct {
@@ -141,9 +142,13 @@ func (s *Server) customerRegister(w http.ResponseWriter, r *http.Request) {
 	if username == "" {
 		username = strings.TrimSpace(request.Account)
 	}
-	principal, err := s.customers.RegisterWithEmailOTP(r.Context(), request.Email, username, request.Password, request.VerifyCode, time.Now())
+	principal, err := s.customers.RegisterWithEmailOTP(r.Context(), request.Email, username, request.Password, request.VerifyCode, request.InviteCode, customerRegistrationClient(r), time.Now())
 	if errors.Is(err, ErrEmailOTPInvalid) || errors.Is(err, ErrEmailOTPExhausted) {
 		writeError(w, errors.New("验证码无效或已失效"), http.StatusBadRequest)
+		return
+	}
+	if errors.Is(err, ErrAgentInviteRequired) || errors.Is(err, ErrAgentInviteInvalid) || errors.Is(err, ErrAgentInviteRateUnset) || errors.Is(err, ErrAgentRateInvalid) || errors.Is(err, ErrAgentTierInvalid) || errors.Is(err, ErrAgentInviteExhausted) || errors.Is(err, ErrAgentForbidden) {
+		writeError(w, errors.New("邀请码无效、已用尽、上级不可开户或未配置合法费率档"), http.StatusBadRequest)
 		return
 	}
 	if errors.Is(err, ErrWeakPassword) {

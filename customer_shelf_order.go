@@ -93,11 +93,19 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 	}
 
 	var productID, productName string
-	var unitPrice int64
+	var catalogPrice int64
 	var billingBaseSeconds int
-	if err := tx.QueryRow(ctx, `SELECT id, name, price_fen, billing_base_seconds FROM customer_products WHERE code = $1 AND enabled FOR SHARE`, productCode).Scan(&productID, &productName, &unitPrice, &billingBaseSeconds); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT id, name, price_fen, billing_base_seconds FROM customer_products WHERE code = $1 AND enabled FOR SHARE`, productCode).Scan(&productID, &productName, &catalogPrice, &billingBaseSeconds); err != nil {
 		return CustomerPickupOrder{}, ErrPickupProduct
 	}
+	var orgRate float64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(rate::float8, 1) FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&orgRate); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("load organization rate: %w", err)
+	}
+	if orgRate <= 0 {
+		orgRate = 1.0
+	}
+	unitPrice := agentDealUnitPriceFen(catalogPrice, orgRate)
 
 	if immediate {
 		var autoNeed int
@@ -157,11 +165,12 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		INSERT INTO customer_pickup_orders(
 			id, public_id, organization_id, product_id, quantity, unit_price_fen, billing_base_seconds, quoted_total_fen,
 			state, hold_id, idempotency_key_sha256, request_hash_sha256, requested_by_user_id, reservation_expires_at,
-			source, priority_class, expiry_bucket_start, delivered_quantity, outstanding_quantity, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'waiting_inventory',$9,$10,$11,$12,$13,$14,$15,$16,0,$17,$18,$18)`,
+			source, priority_class, expiry_bucket_start, delivered_quantity, outstanding_quantity,
+			catalog_unit_price_fen, rate_snapshot, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'waiting_inventory',$9,$10,$11,$12,$13,$14,$15,$16,0,$17,$18,$19,$20,$20)`,
 		orderID, publicID, principal.OrganizationID, productID, input.Quantity, unitPrice, billingBaseSeconds, total,
 		holdID, digest, requestHash, principal.UserID, deadline,
-		source, priority, bucketArg, input.Quantity, now.UTC()); err != nil {
+		source, priority, bucketArg, input.Quantity, catalogPrice, orgRate, now.UTC()); err != nil {
 		return CustomerPickupOrder{}, fmt.Errorf("create pickup order: %w", err)
 	}
 	ledgerID, err := newSupplyID()

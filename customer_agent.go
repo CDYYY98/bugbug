@@ -1,0 +1,250 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+var (
+	ErrAgentInviteRequired      = errors.New("invite code is required")
+	ErrAgentInviteInvalid       = errors.New("invite code is invalid")
+	ErrAgentInviteRateUnset     = errors.New("invite default rate is not set")
+	ErrAgentInviteExhausted     = errors.New("invite code redemptions exhausted")
+	ErrAgentRateInvalid         = errors.New("agent rate is invalid")
+	ErrAgentNotDirectChild      = errors.New("target is not a direct child organization")
+	ErrAgentInsufficientBalance = errors.New("insufficient available balance")
+	ErrAgentForbidden           = errors.New("agent operation forbidden")
+	ErrAgentDisabled            = errors.New("agent system is disabled")
+	ErrAgentSelfTopup           = errors.New("cannot top up self")
+	ErrAgentIdempotencyConflict = errors.New("agent topup idempotency conflict")
+	ErrAgentNotTopAgent         = errors.New("only top agents may redeem platform codes")
+	ErrAgentTierInvalid         = errors.New("rate tier is invalid")
+)
+
+type AgentRateTier struct {
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	Rate            float64 `json:"rate"`
+	OpenFeeFen      int64   `json:"open_fee_fen"`
+	AllowOpenChild  bool    `json:"allow_open_child"`
+	AllowChangeRate bool    `json:"allow_change_rate"`
+	Status          string  `json:"status"`
+	SortOrder       int     `json:"sort_order"`
+}
+
+type AgentChildSummary struct {
+	OrganizationPublic string  `json:"organization_id"`
+	OrganizationName   string  `json:"organization_name"`
+	Account            string  `json:"account"`
+	Rate               float64 `json:"rate"`
+	BalanceFen         int64   `json:"balance_fen"`
+	AvailableFen       int64   `json:"available_fen"`
+	IsTopAgent         bool    `json:"is_top_agent"`
+}
+
+type AgentTopupResult struct {
+	ChildOrganizationPublic string `json:"child_organization_id"`
+	CreditFen               int64  `json:"credit_fen"`
+	DebitFen                int64  `json:"debit_fen"`
+	ParentAvailableFen      int64  `json:"parent_available_fen"`
+	ChildAvailableFen       int64  `json:"child_available_fen"`
+}
+
+type AgentOpenChildInput struct {
+	Email            string
+	Username         string
+	Password         string
+	Rate             float64
+	InitialCreditFen int64
+	EnableInvite     bool
+	InviteDefaultRate float64
+}
+
+type inviteResolution struct {
+	SourceKind            string
+	PlatformInviteID      string
+	InviterOrganizationID string
+	ParentOrganizationID  string
+	Rate                  float64
+	IsTopAgent            bool
+	InviteCode            string
+	ParentRate            float64
+}
+
+func newAgentInviteCode() (string, error) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return "INV-" + strings.ToUpper(hex.EncodeToString(buf)), nil
+}
+
+func assertActiveTierRate(ctx context.Context, tx pgx.Tx, rate float64) error {
+	var ok bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM agent_rate_tiers
+			WHERE status='active' AND abs(rate - $1::numeric) < 0.0000005
+		)`, rate).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return ErrAgentTierInvalid
+	}
+	if err := assertRateMeetsFloor(rate); err != nil {
+		return err
+	}
+	return nil
+}
+
+func assertParentMayOpenChildren(ctx context.Context, tx pgx.Tx, parentOrganizationID string) (parentRate float64, err error) {
+	if err = tx.QueryRow(ctx, `SELECT rate::float8 FROM customer_organizations WHERE id=$1`, parentOrganizationID).Scan(&parentRate); err != nil {
+		return 0, err
+	}
+	var allowOpen bool
+	var status string
+	err = tx.QueryRow(ctx, `
+		SELECT allow_open_child, status FROM agent_rate_tiers
+		WHERE abs(rate - $1::numeric) < 0.0000005
+		ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END
+		LIMIT 1`, parentRate).Scan(&allowOpen, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return parentRate, ErrAgentForbidden
+	}
+	if err != nil {
+		return parentRate, err
+	}
+	if status != "active" || !allowOpen {
+		return parentRate, ErrAgentForbidden
+	}
+	return parentRate, nil
+}
+
+func debitWalletPosted(ctx context.Context, tx pgx.Tx, walletID string, amount int64, now time.Time) error {
+	if amount <= 0 {
+		return nil
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE customer_wallets
+		SET posted_balance_fen = posted_balance_fen - $2, version = version + 1, updated_at = $3
+		WHERE id = $1 AND posted_balance_fen >= $2`, walletID, amount, now.UTC())
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrAgentInsufficientBalance
+	}
+	return nil
+}
+
+func (repository *CustomerRepository) resolveInviteCode(ctx context.Context, tx pgx.Tx, inviteCode string) (inviteResolution, error) {
+	code := strings.ToUpper(strings.TrimSpace(inviteCode))
+	if code == "" {
+		return inviteResolution{}, ErrAgentInviteRequired
+	}
+	var platformID string
+	var defaultRate float64
+	var maxRedemptions, redemptionCount int
+	err := tx.QueryRow(ctx, `
+		SELECT id::text, default_rate::float8, max_redemptions, redemption_count
+		FROM agent_platform_invite_codes
+		WHERE upper(code) = $1 AND active AND revoked_at IS NULL
+		FOR UPDATE`, code).Scan(&platformID, &defaultRate, &maxRedemptions, &redemptionCount)
+	if err == nil {
+		if defaultRate <= 0 {
+			return inviteResolution{}, ErrAgentInviteRateUnset
+		}
+		if redemptionCount >= maxRedemptions {
+			return inviteResolution{}, ErrAgentInviteExhausted
+		}
+		if err := assertActiveTierRate(ctx, tx, defaultRate); err != nil {
+			return inviteResolution{}, err
+		}
+		return inviteResolution{
+			SourceKind:       "platform",
+			PlatformInviteID: platformID,
+			Rate:             defaultRate,
+			IsTopAgent:       true,
+			InviteCode:       code,
+			ParentRate:       0,
+		}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return inviteResolution{}, fmt.Errorf("lookup platform invite: %w", err)
+	}
+	var inviterID string
+	var inviterRate, inviteRate float64
+	var rateSet bool
+	err = tx.QueryRow(ctx, `
+		SELECT id::text, rate::float8, invite_default_rate IS NOT NULL, COALESCE(invite_default_rate::float8, 0)
+		FROM customer_organizations
+		WHERE invite_code_active AND invite_code IS NOT NULL AND upper(invite_code) = $1 AND status = 'active'`, code).Scan(
+		&inviterID, &inviterRate, &rateSet, &inviteRate)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return inviteResolution{}, ErrAgentInviteInvalid
+	}
+	if err != nil {
+		return inviteResolution{}, fmt.Errorf("lookup org invite: %w", err)
+	}
+	if !rateSet || inviteRate <= 0 {
+		return inviteResolution{}, ErrAgentInviteRateUnset
+	}
+	if inviteRate < inviterRate {
+		return inviteResolution{}, ErrAgentRateInvalid
+	}
+	if err := assertActiveTierRate(ctx, tx, inviteRate); err != nil {
+		return inviteResolution{}, err
+	}
+	if _, err := assertParentMayOpenChildren(ctx, tx, inviterID); err != nil {
+		return inviteResolution{}, err
+	}
+	return inviteResolution{
+		SourceKind:            "organization",
+		InviterOrganizationID: inviterID,
+		ParentOrganizationID:  inviterID,
+		Rate:                  inviteRate,
+		IsTopAgent:            false,
+		InviteCode:            code,
+		ParentRate:            inviterRate,
+	}, nil
+}
+
+func lockWalletAvailable(ctx context.Context, tx pgx.Tx, organizationID string, now time.Time) (walletID string, posted, held int64, err error) {
+	if err = tx.QueryRow(ctx, `SELECT id, posted_balance_fen FROM customer_wallets WHERE organization_id = $1 FOR UPDATE`, organizationID).Scan(&walletID, &posted); err != nil {
+		return "", 0, 0, err
+	}
+	if err = tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(CASE WHEN state IN ('held','uncertain') AND expires_at > $2
+			THEN original_fen - captured_fen - released_fen ELSE 0 END), 0)
+		FROM customer_wallet_holds WHERE wallet_id = $1`, walletID, now.UTC()).Scan(&held); err != nil {
+		return "", 0, 0, err
+	}
+	return walletID, posted, held, nil
+}
+
+func lockWalletsOrdered(ctx context.Context, tx pgx.Tx, orgA, orgB string, now time.Time) (walletA, walletB string, postedA, heldA, postedB, heldB int64, err error) {
+	first, second := orgA, orgB
+	swap := orgA > orgB
+	if swap {
+		first, second = orgB, orgA
+	}
+	w1, p1, h1, err := lockWalletAvailable(ctx, tx, first, now)
+	if err != nil {
+		return "", "", 0, 0, 0, 0, err
+	}
+	w2, p2, h2, err := lockWalletAvailable(ctx, tx, second, now)
+	if err != nil {
+		return "", "", 0, 0, 0, 0, err
+	}
+	if swap {
+		return w2, w1, p2, h2, p1, h1, nil
+	}
+	return w1, w2, p1, h1, p2, h2, nil
+}

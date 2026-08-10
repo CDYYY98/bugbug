@@ -282,7 +282,7 @@ func (repository *CustomerRepository) ConsumeEmailOTP(ctx context.Context, email
 	return tx.Commit(ctx)
 }
 
-func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, email, username, password, verifyCode string, now time.Time) (CustomerPrincipal, error) {
+func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, email, username, password, verifyCode, inviteCode, clientIP string, now time.Time) (CustomerPrincipal, error) {
 	if err := validateCustomerPassword(password); err != nil {
 		return CustomerPrincipal{}, err
 	}
@@ -296,6 +296,9 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 	}
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return CustomerPrincipal{}, errors.New("customer repository is not initialized")
+	}
+	if agentInviteRequired() && strings.TrimSpace(inviteCode) == "" {
+		return CustomerPrincipal{}, ErrAgentInviteRequired
 	}
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -317,7 +320,37 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 		_ = tx.Commit(ctx)
 		return CustomerPrincipal{}, err
 	}
-	// Inline create in same TX so OTP burn and user insert are atomic on success.
+
+	var invite inviteResolution
+	rate := 1.0
+	isTop := false
+	var parentID any
+	if agentInviteRequired() || strings.TrimSpace(inviteCode) != "" {
+		invite, err = repository.resolveInviteCode(ctx, tx, inviteCode)
+		if err != nil {
+			return CustomerPrincipal{}, err
+		}
+		rate = invite.Rate
+		isTop = invite.IsTopAgent
+		if invite.ParentOrganizationID != "" {
+			parentID = invite.ParentOrganizationID
+		}
+		if invite.SourceKind == "platform" {
+			tag, bumpErr := tx.Exec(ctx, `
+				UPDATE agent_platform_invite_codes
+				SET redemption_count = redemption_count + 1
+				WHERE id = $1 AND active AND redemption_count < max_redemptions`, invite.PlatformInviteID)
+			if bumpErr != nil {
+				return CustomerPrincipal{}, bumpErr
+			}
+			if tag.RowsAffected() != 1 {
+				return CustomerPrincipal{}, ErrAgentInviteExhausted
+			}
+		}
+	} else if agentInviteRequired() {
+		return CustomerPrincipal{}, ErrAgentInviteRequired
+	}
+
 	organizationName := login + " 的组织"
 	passwordHash, err := hashPasswordForCustomer(password)
 	if err != nil {
@@ -339,7 +372,10 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 	if err != nil {
 		return CustomerPrincipal{}, err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_organizations(id, public_id, display_name, status, created_at, updated_at) VALUES ($1, $2, $3, 'active', $4, $4)`, organizationID, publicID, organizationName, now.UTC()); err != nil {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO customer_organizations(id, public_id, display_name, status, parent_organization_id, rate, is_top_agent, created_at, updated_at)
+		VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $7)`,
+		organizationID, publicID, organizationName, parentID, rate, isTop, now.UTC()); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("create customer organization: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_users(id, organization_id, email_normalized, login_normalized, display_name, password_hash, role_code, status, email_verified_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'customer_owner', 'active', $7, $7, $7)`, userID, organizationID, normalizedEmail, login, login, passwordHash, now.UTC()); err != nil {
@@ -348,10 +384,33 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallets(id, organization_id, currency, created_at, updated_at) VALUES ($1, $2, 'CNY', $3, $3)`, walletID, organizationID, now.UTC()); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("create customer wallet: %w", err)
 	}
+	if invite.InviteCode != "" {
+		redemptionID, idErr := newSupplyID()
+		if idErr != nil {
+			return CustomerPrincipal{}, idErr
+		}
+		var platformInvite any
+		var inviterOrg any
+		if invite.SourceKind == "platform" {
+			platformInvite = invite.PlatformInviteID
+		} else if invite.SourceKind == "organization" {
+			inviterOrg = invite.InviterOrganizationID
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO customer_invite_redemptions(id, source_kind, platform_invite_id, inviter_organization_id, new_organization_id, new_user_id, invite_code, rate, client_ip, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+			redemptionID, invite.SourceKind, platformInvite, inviterOrg, organizationID, userID, invite.InviteCode, rate, strings.TrimSpace(clientIP), now.UTC()); err != nil {
+			return CustomerPrincipal{}, fmt.Errorf("write invite redemption: %w", err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("commit customer registration: %w", err)
 	}
-	return CustomerPrincipal{UserID: userID, OrganizationID: organizationID, OrganizationPublic: publicID, OrganizationName: organizationName, Account: login, Email: normalizedEmail, DisplayName: login, Role: "customer_owner", EmailVerified: true}, nil
+	return CustomerPrincipal{
+		UserID: userID, OrganizationID: organizationID, OrganizationPublic: publicID, OrganizationName: organizationName,
+		Account: login, Email: normalizedEmail, DisplayName: login, Role: "customer_owner", EmailVerified: true,
+		Rate: rate, IsTopAgent: isTop,
+	}, nil
 }
 
 func hashPasswordForCustomer(password string) (string, error) {

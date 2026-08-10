@@ -1,0 +1,98 @@
+# 14 — 竞态 / 正确性矩阵
+
+## 测试分层
+
+| 层 | 含义 |
+|----|------|
+| L0 | 静态/单测：公式、校验、权限 |
+| L1 | 单连接串行 PG |
+| L2 | 并发 PG（`CODEXFLOW_TEST_DATABASE_URL`） |
+| L3 | 提链人工烟测 |
+
+测试文件：`customer_agent_matrix_test.go`、`customer_agent_*_test.go`；用例名含矩阵 ID。
+
+## R-REG
+
+| ID | 场景 | 期望 |
+|----|------|------|
+| R-REG-01 | 无邀请码注册 | 4xx；无新 org/user/wallet |
+| R-REG-02 | 码不存在 | 4xx；无副作用 |
+| R-REG-03 | 码在但无 invite_default_rate | 4xx |
+| R-REG-04 | OTP 错 + 码对 | OTP 失败；码仍可用 |
+| R-REG-05 | OTP+码对 | 一事务建树；admin 码 → is_top_agent |
+| R-REG-06 | 同码并发 50 注册 | 成功或限流；无孤儿 |
+| R-REG-07 | 非 admin 码 | is_top_agent=false |
+| R-REG-08 | 注册后登录 | 可登录；费率只读 |
+
+## R-TREE
+
+| ID | 场景 | 期望 |
+|----|------|------|
+| R-TREE-01 | child.rate ≤ parent.rate | 拒绝 |
+| R-TREE-02 | rate 不在等级表 | 拒绝 |
+| R-TREE-03 | open_fee 余额不足 | 全滚 |
+| R-TREE-04 | 开户+初值 | fee+差价原子；child 余额=初值 |
+| R-TREE-05 | 非直属开户/充值 | 拒绝 |
+| R-TREE-06 | 改价倒挂 | 拒绝 |
+| R-TREE-07 | 改价重算余额（若启用） | 购买力公式；与提货互斥 |
+
+## R-TOPUP
+
+| ID | 场景 | 期望 |
+|----|------|------|
+| R-TOPUP-01 | 公式 | debit=halfUp(M*rp/rc)；credit=M |
+| R-TOPUP-02 | available < debit | 拒绝 |
+| R-TOPUP-03 | posted 足但 hold 占满 | 拒绝 |
+| R-TOPUP-04 | 并发打干 | 至多一成功；不负 |
+| R-TOPUP-05 | 充值∥capture | 可对账 |
+| R-TOPUP-06 | 自充 | 拒绝 |
+| R-TOPUP-07 | 非下级 | 拒绝 |
+| R-TOPUP-08 | 购买力 | \|debit/rp − M/rc\|≤ε |
+| R-TOPUP-09 | Idempotency-Key | 不重复入账 |
+| R-TOPUP-ROUND | 舍入样例表 | 钉死 |
+
+## R-PRICE
+
+| ID | 场景 | 期望 |
+|----|------|------|
+| R-PRICE-01 | 报价 | unit=catalog*rate |
+| R-PRICE-02 | hold | 快照 rate+catalog |
+| R-PRICE-03 | capture | 用快照 |
+| R-PRICE-04 | 下单后改 rate | 在途不受影响 |
+| R-PRICE-05 | 0.4 vs 1.0 | 扣款比≈0.4 |
+| R-PRICE-06 | 货架矩阵 | 不破坏 bucket/FIFO |
+
+## R-CDK
+
+| ID | 场景 | 期望 |
+|----|------|------|
+| R-CDK-01 | 非顶级兑平台码 | 拒绝；码 unused |
+| R-CDK-02 | 顶级兑平台码 | 成功 |
+| R-CDK-03 | 造码余额不足 | 拒绝 |
+| R-CDK-04 | 造码成功 | 扣 issuer；任意登录可兑 |
+| R-CDK-05 | 并发兑同码 | 单胜 |
+| R-CDK-06 | mint∥hold | available 不负 |
+| R-CDK-07 | 二级持有平台码字符串 | 仍拒 |
+
+## R-WAL
+
+| ID | 期望 |
+|----|------|
+| R-WAL-01 | 有 hold 时 topup 只动 available |
+| R-WAL-02 | 入账后可立即 pickup |
+| R-WAL-03 | cancel∥topup 无双花 |
+| R-WAL-04 | posted=Σledger；available=posted−holds |
+
+## R-AUTH
+
+| ID | 期望 |
+|----|------|
+| R-AUTH-01 | 二级兑平台码 API → 4xx |
+| R-AUTH-02 | 二级无平台自助加款 |
+| R-AUTH-03 | 列表仅直属 |
+| R-AUTH-04 | 种子码轮换；已顶级保留 |
+
+## 合并门禁
+
+- Phase2：L0+L1 全绿；R-TOPUP-04 L2 在 staging/CI（有库时）绿
+- Phase4：R-CDK-01/05 L2 绿

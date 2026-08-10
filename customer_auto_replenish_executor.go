@@ -369,7 +369,12 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	if snapshot.Approximate {
 		reason += "_approximate"
 	}
-	quote, err := repository.PickupInventory(ctx, policy.ProductCode, quantity, now)
+	orgRate := 1.0
+	_ = repository.database.pool.QueryRow(ctx, `SELECT COALESCE(rate::float8, 1) FROM customer_organizations WHERE id=$1`, policy.Principal.OrganizationID).Scan(&orgRate)
+	if orgRate <= 0 {
+		orgRate = 1.0
+	}
+	quote, err := repository.PickupInventoryEx(ctx, policy.ProductCode, quantity, nil, orgRate, now)
 	if err != nil {
 		repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "blocked_inventory", "quote_failed", redactedAutoReplenishError(err, "商品报价不可用"), &available, now)
 		return false, nil

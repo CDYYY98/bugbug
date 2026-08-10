@@ -148,6 +148,8 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	admin.HandleFunc("POST /api/supply/accounts/scan", server.adminScanSupplyAccounts)
 	admin.HandleFunc("PUT /api/supply/accounts/{id}/credentials", server.adminUpdateSupplyAccountCredentials)
 	admin.HandleFunc("POST /api/supply/accounts/propagate", server.adminPropagateSupplyAccountCredentials)
+	admin.HandleFunc("GET /api/supply/accounts/exists", server.adminSupplyAccountExists)
+	admin.HandleFunc("POST /api/supply/accounts/exists", server.adminSupplyAccountExists)
 	admin.HandleFunc("GET /api/supply/ingress-waves", server.adminListIngressWaves)
 	server.mux.Handle("/admin/", http.StripPrefix("/admin", admin))
 	server.mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {

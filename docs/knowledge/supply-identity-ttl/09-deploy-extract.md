@@ -1,0 +1,44 @@
+# 09 — 提链部署回传（extract / bugteam.team）
+
+> 日期：2026-08-11  
+> 主机：extract `/www/wwwroot/codexflow`  
+> 分支：`feat/supply-identity-email-ttl`
+
+## 已执行
+
+1. PG 备份：`backups/codexflow-pre-026-*.dump`
+2. 二进制备份：`codex-flow-linux.bak.identity-ttl-*`
+3. `codex-flow-linux -migrate-only` 应用 `026_supply_identity_email_ttl.sql`
+4. 带 `.env` 重启：`127.0.0.1:8000`；确认未泄漏 `CODEXFLOW_APPLY_MIGRATIONS=1` 进常驻进程
+
+## 冒烟
+
+| 检查 | 结果 |
+|------|------|
+| `GET /` | 200 |
+| `GET /api/customer/dashboard` | 401（门户已初始化） |
+| `GET /admin/api/supply/accounts/exists` 无鉴权 | 401 |
+| `supply_schema_migrations` 含 026 | 是 |
+| `supply_workspace_ttl_anchors` | 存在 |
+| `supply_identities_workspace_email_uq` | 存在 |
+| 旧 `supply_identities_workspace_global_uq` | 已删除 |
+
+部署时点库存约：35 identities / 9 anchors（历史 unit 回填）。
+
+## 对 teampro 的契约摘要
+
+| 项 | 行为 |
+|----|------|
+| 身份 | `(workspace_id, email)` → 一成品一库存 |
+| Redis `secret_ref` | `redis:sub2:workspace:<ws>:email:<email>`（读路径可回落旧纯 WS 键） |
+| TTL | 该 WS 首次 `inserted` 用表单 `service_expires_at` 定锚；补号继承；`updated`/PUT pinned |
+| uploads | 支持 `dry_run=1` / form `dry_run=true` |
+| exists | `GET|POST /admin/api/supply/accounts/exists` |
+| 售后 PUT | `PUT /admin/api/supply/accounts/{workspace_id}/credentials?email=` |
+| scan/propagate | body 可 `targets:[{workspace_id,email}]`；仅 `workspace_ids` = 该 WS 下全部账号；批上限按账号数 ≤50 |
+
+## 联调门
+
+- Ops：Base URL + Admin Key → Probe（`GET /admin/api/products`）
+- 小车：Auto + Live；验收 ready 增量 = 本地首供成功数
+- 生产 Auto/Live 仍建议默认关、按需开

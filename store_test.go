@@ -76,12 +76,32 @@ func TestAuthorizedSub2AccountsBySecretRefs(t *testing.T) {
 	if err := store.UpsertAuthorizedSub2Account(ctx, workspaceID, "delivery@example.test", raw, nowISO()); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2WorkspaceSecretRefPrefix + workspaceID})
+	loaded, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef(workspaceID, "delivery@example.test")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded) != 1 || loaded[0].WorkspaceID != workspaceID || string(loaded[0].Account) != string(raw) {
+	if len(loaded) != 1 || loaded[0].WorkspaceID != workspaceID || loaded[0].Email != "delivery@example.test" || string(loaded[0].Account) != string(raw) {
 		t.Fatalf("loaded secret = %#v", loaded)
+	}
+	// Dual-read: legacy workspace-only key still readable when person key missing.
+	if err := store.client.Del(ctx, store.key("sub2:workspace:"+workspaceID+sub2PersonEmailMarker+"delivery@example.test")).Err(); err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := store.encrypt(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.client.HSet(ctx, store.key("sub2:workspace:"+workspaceID),
+		"workspace_id", workspaceID,
+		"email", "delivery@example.test",
+		"account_cipher", ciphertext,
+		"updated_at", nowISO(),
+	).Err(); err != nil {
+		t.Fatal(err)
+	}
+	legacyLoaded, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef(workspaceID, "delivery@example.test")})
+	if err != nil || len(legacyLoaded) != 1 {
+		t.Fatalf("legacy dual-read failed: %#v err=%v", legacyLoaded, err)
 	}
 	for _, invalid := range []string{
 		"sub2:workspace:" + workspaceID,
@@ -93,7 +113,7 @@ func TestAuthorizedSub2AccountsBySecretRefs(t *testing.T) {
 			t.Fatalf("invalid secret_ref %q was accepted", invalid)
 		}
 	}
-	if _, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2WorkspaceSecretRefPrefix + "workspace-missing"}); err == nil {
+	if _, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef("workspace-missing", "x@y.z")}); err == nil {
 		t.Fatal("missing sub2 credential was accepted")
 	} else if strings.Contains(err.Error(), "workspace-missing") {
 		t.Fatalf("missing credential error leaked workspace_id: %v", err)
@@ -190,7 +210,7 @@ func TestStoreMigratesLegacyEmailIndexToWorkspace(t *testing.T) {
 	if _, err := store.client.HGet(ctx, store.key("account:email_ids"), "legacy@example.com").Result(); err != redis.Nil {
 		t.Fatalf("legacy email index still exists: %v", err)
 	}
-	if exists, err := store.client.Exists(ctx, store.key("sub2:workspace:workspace-legacy")).Result(); err != nil || exists != 1 {
+	if exists, err := store.client.Exists(ctx, store.key("sub2:workspace:workspace-legacy"+sub2PersonEmailMarker+"legacy@example.com")).Result(); err != nil || exists != 1 {
 		t.Fatalf("legacy sub2 was not migrated: exists=%d err=%v", exists, err)
 	}
 	if exists, err := store.client.Exists(ctx, store.key("sub2:legacy@example.com")).Result(); err != nil || exists != 0 {

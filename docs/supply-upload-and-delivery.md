@@ -1,7 +1,8 @@
 # Sub2 账号供货、去重与真实交付
 
 > 日期：2026-07-31  
-> 状态：对应 `supply_upload.go`、`supply_upload_server.go`、`supplier_api.go`、`customer_pickup_fulfillment.go`、`customer_pickup_artifact.go`、migrations `012_supply_uploads.sql`、`014_admin_api_operator_binding.sql` 与 `015_admin_api_credential_scope.sql` 的当前实现。  
+> 状态：对应 `supply_upload.go`、`supply_upload_server.go`、`supplier_api.go`、`customer_pickup_fulfillment.go`、`customer_pickup_artifact.go`、migrations `012_supply_uploads.sql`、`014_admin_api_operator_binding.sql` 与 `015_admin_api_credential_scope.sql` 的**改造前**实现。  
+> **权威迁移中**：身份键 / TTL 锚定 / 售后按邮箱 → 以 [knowledge/supply-identity-ttl/](./knowledge/supply-identity-ttl/) 为准。本文若干处（尤其「`expires_at = service_expires_at`」、纯 WS 去重）与现行代码及目标契约存在漂移，实现完成前勿当施工规格。  
 > 安全边界：运营上传的 access/refresh/id token 只保存到 Redis AES-GCM 密文；PostgreSQL、运营响应、审计和日志不得保存或回显 Token 原文。
 
 ---

@@ -63,12 +63,12 @@ func TestSupplyUploadRepositoryWorkspaceDedupAndOperatorStats(t *testing.T) {
 	if count, err := store.AccountCount(ctx); err != nil || count != 0 {
 		t.Fatalf("legacy operations pool count = %d, err = %v; supply uploads must not populate it", count, err)
 	}
-	secrets, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2WorkspaceSecretRefPrefix + "workspace-upload-one"})
+	secrets, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef("workspace-upload-one", "same@example.com")})
 	if err != nil || len(secrets) != 1 {
 		t.Fatalf("stored secret count = %d, err = %v", len(secrets), err)
 	}
 
-	if err := store.client.Del(ctx, store.key("sub2:workspace:workspace-upload-one")).Err(); err != nil {
+	if err := store.client.Del(ctx, store.key("sub2:workspace:workspace-upload-one"+sub2PersonEmailMarker+"same@example.com")).Err(); err != nil {
 		t.Fatal(err)
 	}
 	duplicate, err := repository.ImportSupplyUpload(ctx, store, bob, SupplyUploadInput{
@@ -83,7 +83,7 @@ func TestSupplyUploadRepositoryWorkspaceDedupAndOperatorStats(t *testing.T) {
 	if duplicate.Duplicates != 1 || duplicate.Inserted != 0 {
 		t.Fatalf("duplicate batch = %#v", duplicate)
 	}
-	if _, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2WorkspaceSecretRefPrefix + "workspace-upload-one"}); err != nil {
+	if _, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef("workspace-upload-one", "same@example.com")}); err != nil {
 		t.Fatalf("duplicate import did not repair missing Redis secret: %v", err)
 	}
 
@@ -277,7 +277,7 @@ func resetSupplyUploadIntegrationData(t *testing.T, database *SupplyPostgres) {
 		t.Fatal(err)
 	}
 	resetSupplyTestData(t, database)
-	if _, err := database.pool.Exec(ctx, `DELETE FROM customer_products WHERE code = 'test-upload-sub2'`); err != nil {
+	if _, err := database.pool.Exec(ctx, `DELETE FROM customer_products WHERE code LIKE 'test-upload-sub2' OR code LIKE 'test-identity-%' OR code LIKE 'test-ttl-%' OR code LIKE 'test-dry-run'`); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -169,7 +169,7 @@ func TestDeliveryWarrantyRepairsDeliveredSub2AccountEndToEnd(t *testing.T) {
 		t.Fatalf("repair credential payload type=%q access=%v refresh=%v id=%v email=%q workspace=%q", state.repairCredentialType, state.repairAccessToken == newAccess, state.repairRefreshToken == newRefresh, state.repairIDToken == newIDToken, state.repairEmail, state.repairWorkspaceID)
 	}
 
-	secrets, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2WorkspaceSecretRefPrefix + workspaceID})
+	secrets, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef(workspaceID, email)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,12 +459,13 @@ func seedWarrantySub2Inventory(t *testing.T, database *SupplyPostgres, store *St
 	if _, err := database.pool.Exec(ctx, `
 		INSERT INTO supply_identities(id, provider_code, provider_subject_id, provider_account_id, status,
 			canonical_email_normalized, plan_type, workspace_external_id, created_at, updated_at)
-		VALUES ($1,'openai',$2,$2,'ready',$3,'team',$2,$4,$4)`, identityID, workspaceID, normalizedEmail(email), now.UTC()); err != nil {
+		VALUES ($1,'openai',$2,$2,'ready',$3,'team',$4,$5,$5)`,
+		identityID, supplyIdentityProviderSubject(workspaceID, email), normalizedEmail(email), workspaceID, now.UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `
 		INSERT INTO supply_credential_revisions(id, identity_id, kind, secret_ref, fingerprint, expires_at, observed_at, created_at)
-		VALUES ($1,$2,'session',$3,$4,$5,$6,$6)`, credentialID, identityID, sub2WorkspaceSecretRefPrefix+workspaceID, strings.ToLower(fingerprint), now.Add(time.Hour).UTC(), now.UTC()); err != nil {
+		VALUES ($1,$2,'session',$3,$4,$5,$6,$6)`, credentialID, identityID, sub2PersonSecretRef(workspaceID, email), strings.ToLower(fingerprint), now.Add(time.Hour).UTC(), now.UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `

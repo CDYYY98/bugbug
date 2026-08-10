@@ -20,8 +20,8 @@ import (
 
 const (
 	manualSupplyAccountBatchLimit       = 500
-	manualSupplyAccountScanLimit        = 20
-	manualSupplyAccountPropagationLimit = 100
+	manualSupplyAccountScanLimit        = 50 // accounts, not workspaces
+	manualSupplyAccountPropagationLimit = 50 // accounts
 )
 
 var (
@@ -179,11 +179,53 @@ func (repository *CustomerRepository) loadCentralSupplyAccounts(ctx context.Cont
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(workspaceIDs) > 0 && len(accounts) != len(workspaceIDs) {
+	if len(workspaceIDs) > 0 && len(accounts) == 0 {
 		if all {
 			return nil, ErrSupplyAccountNotFound
 		}
 		return nil, ErrAdminForbidden
+	}
+	return accounts, nil
+}
+
+func (repository *CustomerRepository) loadCentralSupplyAccountsByTargets(ctx context.Context, actor AdminActor, targets []supplyAccountTarget, mutate bool) ([]centralSupplyAccount, error) {
+	if len(targets) == 0 {
+		return nil, errors.New("targets is required")
+	}
+	if len(targets) > manualSupplyAccountBatchLimit {
+		return nil, fmt.Errorf("targets cannot exceed %d items", manualSupplyAccountBatchLimit)
+	}
+	accounts := make([]centralSupplyAccount, 0, len(targets))
+	seen := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		workspaceID := strings.TrimSpace(target.WorkspaceID)
+		email := strings.ToLower(strings.TrimSpace(target.Email))
+		if workspaceID == "" || !validSupplyWorkspaceID(workspaceID) || email == "" {
+			return nil, errors.New("targets contain an invalid workspace_id or email")
+		}
+		key := workspaceID + "|" + email
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		loaded, err := repository.loadCentralSupplyAccounts(ctx, actor, []string{workspaceID}, mutate)
+		if err != nil {
+			return nil, err
+		}
+		var match *centralSupplyAccount
+		for index := range loaded {
+			if strings.EqualFold(loaded[index].Email, email) {
+				match = &loaded[index]
+				break
+			}
+		}
+		if match == nil {
+			if _, _, scopeErr := manualSupplyAccountScope(actor, mutate); scopeErr != nil {
+				return nil, scopeErr
+			}
+			return nil, ErrSupplyAccountNotFound
+		}
+		accounts = append(accounts, *match)
 	}
 	return accounts, nil
 }
@@ -217,20 +259,30 @@ func (repository *CustomerRepository) ListSupplyAccountHealth(ctx context.Contex
 	return result, nil
 }
 
+func (repository *CustomerRepository) resolveManualSupplyAccounts(ctx context.Context, actor AdminActor, request supplyAccountWorkspaceRequest, mutate bool) ([]centralSupplyAccount, error) {
+	if len(request.Targets) > 0 {
+		return repository.loadCentralSupplyAccountsByTargets(ctx, actor, request.Targets, mutate)
+	}
+	if len(request.WorkspaceIDs) == 0 {
+		return nil, errors.New("workspace_ids or targets is required")
+	}
+	return repository.loadCentralSupplyAccounts(ctx, actor, request.WorkspaceIDs, mutate)
+}
+
 func (repository *CustomerRepository) ScanSupplyAccounts(ctx context.Context, actor AdminActor, workspaceIDs []string, now time.Time, client *http.Client, baseURL string) ([]SupplyAccountScanResult, error) {
-	selected, err := normalizeManualWorkspaceIDs(workspaceIDs)
-	if err != nil {
-		return nil, err
-	}
-	if len(selected) > manualSupplyAccountScanLimit {
-		return nil, fmt.Errorf("one account scan cannot exceed %d workspaces", manualSupplyAccountScanLimit)
-	}
-	if len(selected) == 0 {
-		return nil, errors.New("workspace_ids is required for a manual account scan")
-	}
 	accounts, err := repository.loadCentralSupplyAccounts(ctx, actor, workspaceIDs, true)
 	if err != nil {
 		return nil, err
+	}
+	if len(accounts) > manualSupplyAccountScanLimit {
+		return nil, fmt.Errorf("one account scan cannot exceed %d accounts", manualSupplyAccountScanLimit)
+	}
+	return repository.ScanSupplyAccountsLoaded(ctx, actor, accounts, now, client, baseURL)
+}
+
+func (repository *CustomerRepository) ScanSupplyAccountsLoaded(ctx context.Context, actor AdminActor, accounts []centralSupplyAccount, now time.Time, client *http.Client, baseURL string) ([]SupplyAccountScanResult, error) {
+	if len(accounts) == 0 {
+		return nil, errors.New("workspace_ids or targets is required for a manual account scan")
 	}
 	if repository.store == nil {
 		return nil, errors.New("credential store is not initialized")
@@ -579,7 +631,7 @@ func parseManualSub2Credential(raw json.RawMessage, expectedEmail, expectedWorks
 	return json.RawMessage(compacted.Bytes()), fingerprint, parseSupplyCredentialExpiry(envelope.Credentials.ExpiresAt), nil
 }
 
-func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context.Context, actor AdminActor, workspaceID string, raw json.RawMessage, now time.Time) (SupplyCredentialUpdateReceipt, error) {
+func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context.Context, actor AdminActor, workspaceID, email string, raw json.RawMessage, now time.Time) (SupplyCredentialUpdateReceipt, error) {
 	receipt := SupplyCredentialUpdateReceipt{}
 	if repository == nil || repository.database == nil || repository.database.pool == nil || repository.store == nil {
 		return receipt, errors.New("supply account credential stores are not initialized")
@@ -588,6 +640,7 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 	if err != nil {
 		return receipt, err
 	}
+	email = strings.ToLower(strings.TrimSpace(email))
 	operator, all, err := manualSupplyAccountScope(actor, true)
 	if err != nil {
 		return receipt, err
@@ -597,7 +650,20 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		return receipt, err
 	}
 	defer connection.Release()
-	lockKey := "supply-account:" + workspaceIDs[0]
+
+	// Compatibility: if email omitted and exactly one identity under WS, use it.
+	if email == "" {
+		loaded, loadErr := repository.loadCentralSupplyAccounts(ctx, actor, workspaceIDs, true)
+		if loadErr != nil {
+			return receipt, loadErr
+		}
+		if len(loaded) != 1 {
+			return receipt, errors.New("email is required when the workspace has multiple finished accounts")
+		}
+		email = strings.ToLower(strings.TrimSpace(loaded[0].Email))
+	}
+
+	lockKey := "supply-account:" + supplyIdentityLockKey(workspaceIDs[0], email)
 	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, lockKey); err != nil {
 		return receipt, err
 	}
@@ -633,7 +699,9 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		) ownership ON TRUE
 		JOIN supply_account_health health ON health.identity_id=identity.id
 		WHERE identity.workspace_external_id=$1
-		FOR UPDATE OF health`, workspaceIDs[0]).Scan(
+		  AND identity.canonical_email_normalized=$2
+		  AND identity.status <> 'retired'
+		FOR UPDATE OF health`, workspaceIDs[0], email).Scan(
 		&account.IdentityID, &account.WorkspaceID, &account.Email, &account.SecretRef,
 		&account.Fingerprint, &account.Owner, &healthState)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -680,6 +748,7 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 	if err != nil {
 		return receipt, err
 	}
+	secretRef := sub2PersonSecretRef(account.WorkspaceID, account.Email)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_credential_revisions(
 			id, identity_id, kind, secret_ref, fingerprint, expires_at, observed_at, revoked_at, created_at)
@@ -687,7 +756,7 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		ON CONFLICT (identity_id,kind,fingerprint) DO UPDATE
 		SET secret_ref=EXCLUDED.secret_ref, expires_at=EXCLUDED.expires_at,
 		    observed_at=EXCLUDED.observed_at, revoked_at=NULL`,
-		revisionID, account.IdentityID, account.SecretRef, fingerprint, expiresAt, now.UTC()); err != nil {
+		revisionID, account.IdentityID, secretRef, fingerprint, expiresAt, now.UTC()); err != nil {
 		return receipt, err
 	}
 	command, err := tx.Exec(ctx, `

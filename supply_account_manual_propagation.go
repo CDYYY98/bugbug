@@ -37,22 +37,22 @@ type supplyAccountPropagationTarget struct {
 }
 
 func (repository *CustomerRepository) PropagateSupplyAccountCredentials(ctx context.Context, actor AdminActor, workspaceIDs []string, now time.Time, client *http.Client) ([]SupplyAccountPropagationResult, error) {
-	if !customerHubLiveAllowed() {
-		return nil, ErrCustomerHubLivePushDisabled
-	}
-	workspaceIDs, err := normalizeManualWorkspaceIDs(workspaceIDs)
-	if err != nil {
-		return nil, err
-	}
-	if len(workspaceIDs) == 0 {
-		return nil, errors.New("workspace_ids is required")
-	}
-	if len(workspaceIDs) > manualSupplyAccountPropagationLimit {
-		return nil, fmt.Errorf("one propagation batch cannot exceed %d workspaces", manualSupplyAccountPropagationLimit)
-	}
 	accounts, err := repository.loadCentralSupplyAccounts(ctx, actor, workspaceIDs, true)
 	if err != nil {
 		return nil, err
+	}
+	if len(accounts) > manualSupplyAccountPropagationLimit {
+		return nil, fmt.Errorf("one propagation batch cannot exceed %d accounts", manualSupplyAccountPropagationLimit)
+	}
+	return repository.PropagateSupplyAccountCredentialsLoaded(ctx, actor, accounts, now, client)
+}
+
+func (repository *CustomerRepository) PropagateSupplyAccountCredentialsLoaded(ctx context.Context, actor AdminActor, accounts []centralSupplyAccount, now time.Time, client *http.Client) ([]SupplyAccountPropagationResult, error) {
+	if !customerHubLiveAllowed() {
+		return nil, ErrCustomerHubLivePushDisabled
+	}
+	if len(accounts) == 0 {
+		return nil, errors.New("workspace_ids or targets is required")
 	}
 	if repository.store == nil {
 		return nil, errors.New("credential store is not initialized")
@@ -69,7 +69,7 @@ func (repository *CustomerRepository) PropagateSupplyAccountCredentials(ctx cont
 		result, propagateErr := repository.propagateSupplyAccount(ctx, actor, account, now, client)
 		results = append(results, result)
 		if propagateErr != nil {
-			propagationErrors = append(propagationErrors, fmt.Errorf("workspace %s: %w", account.WorkspaceID, propagateErr))
+			propagationErrors = append(propagationErrors, fmt.Errorf("workspace %s email %s: %w", account.WorkspaceID, account.Email, propagateErr))
 		}
 	}
 	return results, errors.Join(propagationErrors...)

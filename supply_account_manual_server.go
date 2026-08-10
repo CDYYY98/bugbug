@@ -3,24 +3,30 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 )
 
+type supplyAccountTarget struct {
+	WorkspaceID string `json:"workspace_id"`
+	Email       string `json:"email"`
+}
+
 type supplyAccountWorkspaceRequest struct {
-	WorkspaceIDs []string `json:"workspace_ids"`
+	WorkspaceIDs []string              `json:"workspace_ids"`
+	Targets      []supplyAccountTarget `json:"targets"`
 }
 
 type supplyAccountCredentialRequest struct {
 	Account json.RawMessage `json:"account"`
 }
 
-// Suggested routes for server.go wiring:
-//   GET  /admin/api/supply/accounts/health
-//   POST /admin/api/supply/accounts/scan
-//   PUT  /admin/api/supply/accounts/{id}/credentials
-//   POST /admin/api/supply/accounts/propagate
+type supplyAccountExistsRequest struct {
+	WorkspaceID string `json:"workspace_id"`
+	Email       string `json:"email"`
+}
 
 func (s *Server) adminListSupplyAccountHealth(w http.ResponseWriter, r *http.Request) {
 	actor, ok := s.adminActor(w, r)
@@ -45,7 +51,16 @@ func (s *Server) adminScanSupplyAccounts(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	items, err := s.customers.ScanSupplyAccounts(r.Context(), actor, request.WorkspaceIDs, time.Now().UTC(), nil, "")
+	accounts, err := s.customers.resolveManualSupplyAccounts(r.Context(), actor, request, true)
+	if err != nil {
+		writeSupplyAccountHTTPError(w, err)
+		return
+	}
+	if len(accounts) > manualSupplyAccountScanLimit {
+		writeError(w, fmt.Errorf("one account scan cannot exceed %d accounts", manualSupplyAccountScanLimit), http.StatusBadRequest)
+		return
+	}
+	items, err := s.customers.ScanSupplyAccountsLoaded(r.Context(), actor, accounts, time.Now().UTC(), nil, "")
 	if err != nil && len(items) == 0 {
 		writeSupplyAccountHTTPError(w, err)
 		return
@@ -65,6 +80,7 @@ func (s *Server) adminUpdateSupplyAccountCredentials(w http.ResponseWriter, r *h
 		return
 	}
 	workspaceID := strings.TrimSpace(r.PathValue("id"))
+	email := strings.TrimSpace(r.URL.Query().Get("email"))
 	request, ok := decodeCustomerJSON[supplyAccountCredentialRequest](w, r)
 	if !ok {
 		return
@@ -74,7 +90,7 @@ func (s *Server) adminUpdateSupplyAccountCredentials(w http.ResponseWriter, r *h
 		writeError(w, errors.New("workspace_id and account are required"), http.StatusBadRequest)
 		return
 	}
-	receipt, err := s.customers.UpdateSupplyAccountCredentials(r.Context(), actor, workspaceID, request.Account, time.Now().UTC())
+	receipt, err := s.customers.UpdateSupplyAccountCredentials(r.Context(), actor, workspaceID, email, request.Account, time.Now().UTC())
 	if err != nil {
 		writeSupplyAccountHTTPError(w, err)
 		return
@@ -91,12 +107,42 @@ func (s *Server) adminPropagateSupplyAccountCredentials(w http.ResponseWriter, r
 	if !ok {
 		return
 	}
-	items, err := s.customers.PropagateSupplyAccountCredentials(r.Context(), actor, request.WorkspaceIDs, time.Now().UTC(), nil)
-	if err != nil && len(items) == 0 {
+	accounts, err := s.customers.resolveManualSupplyAccounts(r.Context(), actor, request, true)
+	if err != nil {
 		writeSupplyAccountHTTPError(w, err)
 		return
 	}
+	if len(accounts) > manualSupplyAccountPropagationLimit {
+		writeError(w, fmt.Errorf("one propagation batch cannot exceed %d accounts", manualSupplyAccountPropagationLimit), http.StatusBadRequest)
+		return
+	}
+	items, err := s.customers.PropagateSupplyAccountCredentialsLoaded(r.Context(), actor, accounts, time.Now().UTC(), nil)
 	writeSupplyAccountPropagationResponse(w, items, err)
+}
+
+func (s *Server) adminSupplyAccountExists(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	var workspaceID, email string
+	if r.Method == http.MethodGet {
+		workspaceID = strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+		email = strings.TrimSpace(r.URL.Query().Get("email"))
+	} else {
+		request, ok := decodeCustomerJSON[supplyAccountExistsRequest](w, r)
+		if !ok {
+			return
+		}
+		workspaceID = strings.TrimSpace(request.WorkspaceID)
+		email = strings.TrimSpace(request.Email)
+	}
+	result, err := s.customers.SupplyAccountExists(r.Context(), actor, workspaceID, email)
+	if err != nil {
+		writeSupplyAccountHTTPError(w, err)
+		return
+	}
+	writeJSON(w, result, http.StatusOK)
 }
 
 func writeSupplyAccountPropagationResponse(w http.ResponseWriter, items []SupplyAccountPropagationResult, err error) {
@@ -121,10 +167,13 @@ func writeSupplyAccountHTTPError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrCustomerHubLivePushDisabled):
 		status = http.StatusConflict
 	case strings.Contains(strings.ToLower(err.Error()), "workspace_ids"),
+		strings.Contains(strings.ToLower(err.Error()), "targets"),
 		strings.Contains(strings.ToLower(err.Error()), "workspace_id and account"),
+		strings.Contains(strings.ToLower(err.Error()), "email is required"),
 		strings.Contains(strings.ToLower(err.Error()), "credential email"),
 		strings.Contains(strings.ToLower(err.Error()), "credential workspace"),
-		strings.Contains(strings.ToLower(err.Error()), "sub2 json"):
+		strings.Contains(strings.ToLower(err.Error()), "sub2 json"),
+		strings.Contains(strings.ToLower(err.Error()), "cannot exceed"):
 		status = http.StatusBadRequest
 	}
 	writeError(w, err, status)

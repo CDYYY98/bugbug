@@ -11,6 +11,23 @@ import (
 	"time"
 )
 
+func TestMissingRequestedWorkspacesRejectsPartialTypo(t *testing.T) {
+	accounts := []centralSupplyAccount{
+		{WorkspaceID: "ws-good", Email: "a@example.com"},
+		{WorkspaceID: "ws-good", Email: "b@example.com"},
+	}
+	missing := missingRequestedWorkspaces([]string{"ws-good", "ws-typo"}, accounts)
+	if len(missing) != 1 || missing[0] != "ws-typo" {
+		t.Fatalf("missing=%v", missing)
+	}
+	if got := missingRequestedWorkspaces([]string{"ws-good"}, accounts); len(got) != 0 {
+		t.Fatalf("expected no missing, got %v", got)
+	}
+	if got := missingRequestedWorkspaces([]string{"ws-a", "ws-b"}, nil); len(got) != 2 {
+		t.Fatalf("expected both missing, got %v", got)
+	}
+}
+
 func TestProbeCentralSupplyAccountUsesCodexResponsesSSE(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/backend-api/codex/responses" {

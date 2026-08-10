@@ -9,7 +9,7 @@
 | S-RACE-03 | 一路首插定锚，一路几乎同时补号（新 email） | 补号继承锚点；不出现第二锚点 | 同上 |
 | S-RACE-04 | 同 email 并发：一路 insert、一路 fingerprint 变更 update | 最终 1 unit；TTL pinned；1 活跃 session revision | identity 锁 |
 | S-RACE-05 | person secret_ref 读路径遇 legacy WS 键且 email 不符 | **拒绝**回落（不串号） | `pickAuthorizedSub2Fields` |
-| S-RACE-06 | person secret_ref 读路径遇 legacy WS 键且 email 相符 | 允许双读 | 同上 |
+| **S-RACE-07** | `workspace_ids=[good, typo]` scan/propagate | **拒绝**整批；提示 typo，不静默只扫 good | `missingRequestedWorkspaces` |
 
 ## 已知非目标（不在本矩阵）
 

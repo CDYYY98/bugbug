@@ -179,13 +179,46 @@ func (repository *CustomerRepository) loadCentralSupplyAccounts(ctx context.Cont
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(workspaceIDs) > 0 && len(accounts) == 0 {
-		if all {
-			return nil, ErrSupplyAccountNotFound
+	if len(workspaceIDs) > 0 {
+		missing := missingRequestedWorkspaces(workspaceIDs, accounts)
+		if len(missing) == len(workspaceIDs) {
+			if all {
+				return nil, ErrSupplyAccountNotFound
+			}
+			return nil, ErrAdminForbidden
 		}
-		return nil, ErrAdminForbidden
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("workspace_ids contain unknown or inaccessible workspace_id: %s", strings.Join(missing, ", "))
+		}
 	}
 	return accounts, nil
+}
+
+func missingRequestedWorkspaces(requested []string, accounts []centralSupplyAccount) []string {
+	if len(requested) == 0 {
+		return nil
+	}
+	found := make(map[string]struct{}, len(accounts))
+	for _, account := range accounts {
+		found[strings.TrimSpace(account.WorkspaceID)] = struct{}{}
+	}
+	missing := make([]string, 0)
+	seenMissing := make(map[string]struct{}, len(requested))
+	for _, workspaceID := range requested {
+		workspaceID = strings.TrimSpace(workspaceID)
+		if workspaceID == "" {
+			continue
+		}
+		if _, ok := found[workspaceID]; ok {
+			continue
+		}
+		if _, dup := seenMissing[workspaceID]; dup {
+			continue
+		}
+		seenMissing[workspaceID] = struct{}{}
+		missing = append(missing, workspaceID)
+	}
+	return missing
 }
 
 func supplyAccountMutationLockKey(workspaceID, email string) string {

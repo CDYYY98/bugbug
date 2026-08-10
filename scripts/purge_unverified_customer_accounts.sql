@@ -53,9 +53,15 @@ WHERE pickup_order_id IN (
   WHERE organization_id IN (SELECT id FROM doomed_orgs)
 );
 
-UPDATE customer_redeem_codes
-SET redeemed_by_organization_id = NULL,
-    redeemed_by_user_id = NULL
+UPDATE customer_wallet_ledger
+SET redeem_code_id = NULL
+WHERE redeem_code_id IN (
+  SELECT id FROM customer_redeem_codes
+  WHERE redeemed_by_organization_id IN (SELECT id FROM doomed_orgs)
+     OR redeemed_by_user_id IN (SELECT id FROM doomed_users)
+);
+
+DELETE FROM customer_redeem_codes
 WHERE redeemed_by_organization_id IN (SELECT id FROM doomed_orgs)
    OR redeemed_by_user_id IN (SELECT id FROM doomed_users);
 

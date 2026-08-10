@@ -1,0 +1,376 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestConcurrentAutoReplenishRoundsCreateOneRunOrderAndHold(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "concurrent", 5000)
+	ctx := context.Background()
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, liveAutoReplenishTestSettings("auto-replenish-concurrent", hub.PublicID, 500), now); err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	var workers sync.WaitGroup
+	for range 2 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			_, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client())
+			errs <- err
+		}()
+	}
+	close(start)
+	workers.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var runCount, orderCount, holdCount, holdLedgerCount int
+	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_auto_replenish_runs WHERE organization_id=$1`, principal.OrganizationID).Scan(&runCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_pickup_orders WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM customer_wallet_holds hold
+		JOIN customer_wallets wallet ON wallet.id=hold.wallet_id
+		WHERE wallet.organization_id=$1`, principal.OrganizationID).Scan(&holdCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM customer_wallet_ledger ledger
+		JOIN customer_wallets wallet ON wallet.id=ledger.wallet_id
+		WHERE wallet.organization_id=$1 AND ledger.kind='hold'`, principal.OrganizationID).Scan(&holdLedgerCount); err != nil {
+		t.Fatal(err)
+	}
+	if runCount != 1 || orderCount != 1 || holdCount != 1 || holdLedgerCount != 1 {
+		t.Fatalf("concurrent auto-replenish persisted runs=%d orders=%d holds=%d hold_ledgers=%d, want 1/1/1/1", runCount, orderCount, holdCount, holdLedgerCount)
+	}
+
+	var runState, orderState string
+	if err := database.pool.QueryRow(ctx, `SELECT state FROM customer_auto_replenish_runs WHERE organization_id=$1`, principal.OrganizationID).Scan(&runState); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `SELECT state FROM customer_pickup_orders WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderState); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "waiting_inventory" || orderState != "waiting_inventory" {
+		t.Fatalf("concurrent auto-replenish states run=%q order=%q, want waiting_inventory/waiting_inventory", runState, orderState)
+	}
+}
+
+func TestAutoReplenishBudgetBlockCreatesNoOrderOrWalletMutation(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "budget", 5000)
+	ctx := context.Background()
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, liveAutoReplenishTestSettings("auto-replenish-budget", hub.PublicID, 499), now); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := repository.Dashboard(ctx, principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ledgerBefore int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM customer_wallet_ledger ledger
+		JOIN customer_wallets wallet ON wallet.id=ledger.wallet_id
+		WHERE wallet.organization_id=$1`, principal.OrganizationID).Scan(&ledgerBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	progressed, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progressed != 0 {
+		t.Fatalf("budget-blocked round progressed=%d, want 0", progressed)
+	}
+
+	after, err := repository.Dashboard(ctx, principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runCount, orderCount, holdCount, ledgerAfter int
+	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_auto_replenish_runs WHERE organization_id=$1`, principal.OrganizationID).Scan(&runCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_pickup_orders WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM customer_wallet_holds hold
+		JOIN customer_wallets wallet ON wallet.id=hold.wallet_id
+		WHERE wallet.organization_id=$1`, principal.OrganizationID).Scan(&holdCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM customer_wallet_ledger ledger
+		JOIN customer_wallets wallet ON wallet.id=ledger.wallet_id
+		WHERE wallet.organization_id=$1`, principal.OrganizationID).Scan(&ledgerAfter); err != nil {
+		t.Fatal(err)
+	}
+	if runCount != 0 || orderCount != 0 || holdCount != 0 {
+		t.Fatalf("budget block persisted runs=%d orders=%d holds=%d, want 0/0/0", runCount, orderCount, holdCount)
+	}
+	if ledgerAfter != ledgerBefore || after.Wallet != before.Wallet {
+		t.Fatalf("budget block mutated wallet: before=%#v after=%#v ledger=%d->%d", before.Wallet, after.Wallet, ledgerBefore, ledgerAfter)
+	}
+	settings, err := repository.AutoReplenishSettings(ctx, principal, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.PolicyState != "blocked_budget" || settings.LastTriggerReason != "budget_exceeded" {
+		t.Fatalf("budget block policy state=%q reason=%q", settings.PolicyState, settings.LastTriggerReason)
+	}
+}
+
+func TestAutoReplenishCompletesAfterInventoryAndPushesOnceFromCompletionCooldown(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "complete", 5000)
+	ctx := context.Background()
+	settingsInput := liveAutoReplenishTestSettings("auto-replenish-complete", hub.PublicID, 500)
+	settingsInput.CooldownMinutes = 2
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settingsInput, now); err != nil {
+		t.Fatal(err)
+	}
+
+	createdAt := now.Add(time.Second)
+	if _, err := repository.ProcessAutoReplenishRound(ctx, createdAt, 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var orderID string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderID); err != nil {
+		t.Fatal(err)
+	}
+	if orderID == "" {
+		t.Fatal("auto-replenish run did not create an order")
+	}
+
+	seededAt := now.Add(2 * time.Second)
+	seedRealSub2Inventory(t, database, repository.store, "auto-replenish-complete", "workspace-auto-replenish-complete", "auto-replenish-complete@example.test", 3600, seededAt)
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("automatic pickup after inventory progressed=%d err=%v", progressed, err)
+	}
+	assertPickupState(t, repository, principal, orderID, "completed")
+
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	completedAt := now.Add(5 * time.Second)
+	if _, err := repository.ProcessAutoReplenishRound(ctx, completedAt, 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+
+	var runState string
+	if err := database.pool.QueryRow(ctx, `SELECT state FROM customer_auto_replenish_runs WHERE organization_id=$1`, principal.OrganizationID).Scan(&runState); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "succeeded" || hub.imports.Load() != 1 {
+		t.Fatalf("completed auto-replenish state=%q hub_imports=%d, want succeeded/1", runState, hub.imports.Load())
+	}
+	settings, err := repository.AutoReplenishSettings(ctx, principal, completedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNext := completedAt.Add(2 * time.Minute)
+	if settings.LastExecutionAt == nil || !settings.LastExecutionAt.Equal(completedAt) || settings.NextEvaluationAt == nil || !settings.NextEvaluationAt.Equal(wantNext) {
+		t.Fatalf("completion cooldown last_execution=%v next_evaluation=%v, want %s/%s", settings.LastExecutionAt, settings.NextEvaluationAt, completedAt, wantNext)
+	}
+	if settings.LastExecutionAt.Equal(createdAt) {
+		t.Fatal("cooldown was incorrectly anchored to run creation time")
+	}
+
+	if _, err := repository.ProcessAutoReplenishRound(ctx, completedAt.Add(time.Minute), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var runCount int
+	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_auto_replenish_runs WHERE organization_id=$1`, principal.OrganizationID).Scan(&runCount); err != nil {
+		t.Fatal(err)
+	}
+	if runCount != 1 || hub.imports.Load() != 1 {
+		t.Fatalf("pre-cooldown retry created runs=%d hub_imports=%d, want 1/1", runCount, hub.imports.Load())
+	}
+}
+
+func TestUncertainAutoReplenishRunBlocksNewOrganizationCycle(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "uncertain", 5000)
+	ctx := context.Background()
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, liveAutoReplenishTestSettings("auto-replenish-uncertain", hub.PublicID, 500), now); err != nil {
+		t.Fatal(err)
+	}
+	runID, err := newSupplyID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicSeed, err := newCustomerPublicID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		INSERT INTO customer_auto_replenish_runs(
+			id, public_id, organization_id, settings_version, hub_connection_id,
+			product_code, trigger_reason, idempotency_key_sha256, hub_available_before,
+			requested_quantity, quoted_total_fen, max_budget_fen, auto_push_enabled,
+			state, next_attempt_at, created_at, updated_at
+		)
+		SELECT $1,$2,$3,settings.version,hub.id,$4,'test_uncertain',$5,0,1,500,500,TRUE,
+		       'uncertain',NULL,$6,$6
+		FROM customer_auto_replenish_settings settings
+		JOIN customer_hub_connections hub ON hub.id=settings.hub_connection_id
+		WHERE settings.organization_id=$3`, runID, "ar_"+publicSeed[4:], principal.OrganizationID,
+		"auto-replenish-uncertain", sha256Hex([]byte("uncertain-cycle")), now); err != nil {
+		t.Fatal(err)
+	}
+
+	progressed, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progressed != 0 {
+		t.Fatalf("uncertain-blocked round progressed=%d, want 0", progressed)
+	}
+	var runCount, orderCount, holdCount int
+	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_auto_replenish_runs WHERE organization_id=$1`, principal.OrganizationID).Scan(&runCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_pickup_orders WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*) FROM customer_wallet_holds hold
+		JOIN customer_wallets wallet ON wallet.id=hold.wallet_id
+		WHERE wallet.organization_id=$1`, principal.OrganizationID).Scan(&holdCount); err != nil {
+		t.Fatal(err)
+	}
+	if runCount != 1 || orderCount != 0 || holdCount != 0 || hub.imports.Load() != 0 {
+		t.Fatalf("uncertain cycle runs=%d orders=%d holds=%d imports=%d, want 1/0/0/0", runCount, orderCount, holdCount, hub.imports.Load())
+	}
+}
+
+type autoReplenishTestHub struct {
+	*httptest.Server
+	PublicID string
+	imports  *atomic.Int32
+}
+
+func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen int64) (*SupplyPostgres, *CustomerRepository, CustomerPrincipal, *autoReplenishTestHub, time.Time) {
+	t.Helper()
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	t.Setenv("CODEXFLOW_MASTER_KEY", fmt.Sprintf("%064x", 0))
+
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.ApplyMigrations(ctx); err != nil {
+		database.Close()
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	resetSupplyTestData(t, database)
+
+	store := openTestStore(t)
+	repository := NewCustomerRepository(database).WithStore(store)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	productCode := "auto-replenish-" + suffix
+	principal, err := repository.CreateCustomer(ctx, CreateCustomerInput{
+		OrganizationName: "Auto Replenish " + suffix,
+		Email:            fmt.Sprintf("auto-replenish-%s@example.test", suffix),
+		DisplayName:      "Auto Replenish Owner",
+		Password:         "correct-horse-battery-staple",
+	}, now)
+	if err != nil {
+		store.Close()
+		database.Close()
+		t.Fatal(err)
+	}
+	if _, err := repository.UpsertProduct(ctx, AdminProductInput{
+		Code: productCode, Name: productCode, FulfillmentKind: supplyFormatSub2,
+		PriceFen: 500, BillingBaseSeconds: 3600, Enabled: true,
+	}, now); err != nil {
+		store.Close()
+		database.Close()
+		t.Fatal(err)
+	}
+	if _, err := repository.AdminTopup(ctx, AdminTopupInput{Account: principal.Email, AmountFen: balanceFen, Note: "auto_replenish_test"}, now); err != nil {
+		store.Close()
+		database.Close()
+		t.Fatal(err)
+	}
+
+	imports := &atomic.Int32{}
+	hubServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == sub2HealthPath {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"items":[],"total":0,"pages":1}}`))
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == sub2ImportPath {
+			imports.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
+			return
+		}
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}))
+	livePush := true
+	connection, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
+		HubType: "sub2api", Label: suffix, BaseURL: hubServer.URL, APIKey: "test-api-key",
+		GroupIDs: []int{1}, AccountConcurrency: 1, LivePushEnabled: &livePush,
+	}, now)
+	if err != nil {
+		hubServer.Close()
+		store.Close()
+		database.Close()
+		t.Fatal(err)
+	}
+	hub := &autoReplenishTestHub{Server: hubServer, PublicID: connection.PublicID, imports: imports}
+
+	t.Cleanup(func() {
+		resetCustomerTestData(t, database)
+		resetSupplyTestData(t, database)
+		hub.Close()
+		store.Close()
+		database.Close()
+	})
+	return database, repository, principal, hub, now
+}
+
+func liveAutoReplenishTestSettings(productCode, hubID string, maxBudgetFen int64) CustomerAutoReplenishSettings {
+	return CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: productCode, LowWatermark: 0, TargetWatermark: 1,
+		ReplenishLimit: 1, ReplenishOnETA: true, ForecastLeadMinutes: 1,
+		ReplenishOnSchedule: false, ScheduleIntervalMinutes: 5, ScheduleQuantity: 1,
+		PollIntervalSeconds: 5, ExecutionMode: "live", HubID: hubID, LivePush: true,
+		CooldownMinutes: 1, MaxBudgetFen: maxBudgetFen,
+	}
+}

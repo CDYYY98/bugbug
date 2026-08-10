@@ -1,0 +1,62 @@
+package main
+
+import (
+	"net/http"
+	"testing"
+	"time"
+)
+
+func TestAPIErrorCodeMapping(t *testing.T) {
+	cases := map[int]string{
+		http.StatusUnauthorized:        "unauthorized",
+		http.StatusForbidden:           "forbidden",
+		http.StatusNotFound:            "not_found",
+		http.StatusPaymentRequired:     "insufficient_balance",
+		http.StatusTooManyRequests:     "rate_limited",
+		http.StatusBadRequest:          "bad_request",
+		http.StatusInternalServerError: "internal_error",
+	}
+	for status, want := range cases {
+		if got := apiErrorCode(status, "x"); got != want {
+			t.Fatalf("status %d code = %q, want %q", status, got, want)
+		}
+	}
+	if got := apiErrorCode(http.StatusConflict, "幂等键已用于不同订单内容"); got != "idempotency_conflict" {
+		t.Fatalf("idempotency code = %q", got)
+	}
+}
+
+func TestCreatedCursorRoundTrip(t *testing.T) {
+	now := time.Date(2026, 7, 30, 12, 0, 0, 123456789, time.UTC)
+	cursor := formatCreatedCursor(now, "cus_abc")
+	parsed, id, ok := parseCreatedCursor(cursor)
+	if !ok || id != "cus_abc" || !parsed.Equal(now) {
+		t.Fatalf("cursor round-trip failed: ok=%v id=%q time=%v", ok, id, parsed)
+	}
+	if _, _, ok := parseCreatedCursor("bad"); ok {
+		t.Fatal("invalid cursor accepted")
+	}
+}
+
+func TestCustomerAPILimiter(t *testing.T) {
+	limiter := newCustomerAPILimiter()
+	now := time.Now()
+	for i := 0; i < customerAPILimit; i++ {
+		ok, _ := limiter.allow("org:test", now.Add(time.Duration(i)*time.Millisecond))
+		if !ok {
+			t.Fatalf("request %d unexpectedly limited", i+1)
+		}
+	}
+	ok, retry := limiter.allow("org:test", now.Add(time.Second))
+	if ok || retry <= 0 {
+		t.Fatalf("expected rate limit, ok=%v retry=%s", ok, retry)
+	}
+}
+
+func TestShadowAutoReplenishDecisionHelpers(t *testing.T) {
+	// pure structural defaults
+	settings := defaultCustomerAutoReplenishSettings(time.Now())
+	if settings.ExecutionMode != "shadow" || settings.Enabled {
+		t.Fatalf("default settings = %#v", settings)
+	}
+}

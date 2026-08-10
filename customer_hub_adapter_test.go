@@ -1,0 +1,456 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-sub2", "item-1", "identity-1", "first@example.com", "workspace-first", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != sub2ImportPath {
+			t.Fatalf("path = %s", r.URL.Path)
+		}
+		if r.Method != http.MethodPost {
+			t.Fatalf("method = %s", r.Method)
+		}
+		if r.Header.Get("x-api-key") != "sub2-secret" {
+			t.Fatalf("x-api-key missing")
+		}
+		if r.Header.Get("Idempotency-Key") == "" {
+			t.Fatalf("idempotency key missing")
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload["concurrency"].(float64) != 77 || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
+			t.Fatalf("unexpected payload flags: %#v", payload)
+		}
+		wantName := "Team Sub2 一小时-1小时-w" + sha256Hex([]byte("workspace-first"))[:16]
+		if payload["name"] != wantName || strings.Contains(strings.ToLower(payload["name"].(string)), "first@example.com") {
+			t.Fatalf("unexpected privacy-safe account name: got=%v want=%q", payload["name"], wantName)
+		}
+		groups := payload["group_ids"].([]any)
+		if len(groups) != 2 || int(groups[0].(float64)) != 7 || int(groups[1].(float64)) != 8 {
+			t.Fatalf("unexpected groups: %#v", groups)
+		}
+		content := payload["content"].(string)
+		var flattened map[string]any
+		if err := json.Unmarshal([]byte(content), &flattened); err != nil {
+			t.Fatalf("content is not valid flat JSON: %v", err)
+		}
+		if flattened["email"] != "first@example.com" || flattened["chatgpt_account_id"] != "workspace-first" {
+			t.Fatalf("unexpected flattened identity: %#v", flattened)
+		}
+		if flattened["access_token"] == "" || flattened["refresh_token"] != "refresh-first" || flattened["id_token"] != "id-first" {
+			t.Fatalf("unexpected flattened credentials: %#v", flattened)
+		}
+		for _, forbidden := range []string{"credentials", "session_token", "expires_at", "extra", "disabled"} {
+			if _, exists := flattened[forbidden]; exists {
+				t.Fatalf("flattened content forwarded forbidden key %q: %#v", forbidden, flattened)
+			}
+		}
+		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, AccountConcurrency: 77, UpdateExisting: false}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-sub2", DeliveryItemID: item.ID, IdempotencyKey: "idem-sub2", Item: item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.ExternalReference == "" {
+		t.Fatalf("empty receipt")
+	}
+}
+
+func TestSub2HTTPAdapterRejectsHTTP200WithFailedImport(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-sub2-failed", "item-1", "identity-1", "failed@example.com", "workspace-failed", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"created":0,"updated":0,"failed":1}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-sub2-failed", DeliveryItemID: item.ID, IdempotencyKey: "idem-sub2-failed", Item: item})
+	if err == nil || !strings.Contains(err.Error(), "failed=1") {
+		t.Fatalf("HTTP 200 failed import was not rejected: %v", err)
+	}
+}
+
+func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 2, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-sub2-update", "item-update", "identity-update", "legacy@example.com", "workspace-update", 1, now)
+	wantName := "Team Sub2 一小时-1小时-w" + sha256Hex([]byte("workspace-update"))[:16]
+	calls := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == sub2ImportPath:
+			_, _ = w.Write([]byte(`{"data":{"created":0,"updated":1,"failed":0,"items":[{"account_id":321}]}}`))
+		case r.Method == http.MethodPut && r.URL.Path == sub2HealthPath+"/321":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload["name"] != wantName || strings.Contains(strings.ToLower(payload["name"].(string)), "legacy@example.com") {
+				t.Fatalf("updated account name = %v, want %q", payload["name"], wantName)
+			}
+			_, _ = w.Write([]byte(`{"data":{"id":321,"name":"ok"}}`))
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", UpdateExisting: true}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-sub2-update", DeliveryItemID: item.ID, IdempotencyKey: "idem-sub2-update", Item: item}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+}
+
+func TestSub2HTTPAdapterRejectsUpdatedAccountWithoutID(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 2, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-sub2-update-no-id", "item-update-no-id", "identity-update-no-id", "legacy-no-id@example.com", "workspace-update-no-id", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"created":0,"updated":1,"failed":0}}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", UpdateExisting: true}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-sub2-update-no-id", DeliveryItemID: item.ID, IdempotencyKey: "idem-sub2-update-no-id", Item: item})
+	if err == nil || !errors.Is(err, ErrSupplyOperationUncertain) || !strings.Contains(err.Error(), "account_id") {
+		t.Fatalf("missing updated account_id error = %v", err)
+	}
+}
+
+func TestFlattenSub2AccountForImportUsesTokenIdentityAndStrictAllowlist(t *testing.T) {
+	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-flat", "item-flat", "identity-flat", "flat@example.com", "workspace-token", 1, now)
+	content, err := flattenSub2AccountForImport(item.Sub2Account, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flattened map[string]any
+	if err := json.Unmarshal([]byte(content), &flattened); err != nil {
+		t.Fatal(err)
+	}
+	if flattened["chatgpt_account_id"] != "workspace-token" || flattened["chatgpt_user_id"] != "user-flat@example.com" {
+		t.Fatalf("token identity was not used: %#v", flattened)
+	}
+	if flattened["plan_type"] != "team" || flattened["organization_id"] != "org-flat@example.com" {
+		t.Fatalf("profile fields were not mapped: %#v", flattened)
+	}
+	allowed := map[string]bool{
+		"access_token": true, "refresh_token": true, "id_token": true, "email": true,
+		"chatgpt_account_id": true, "chatgpt_user_id": true, "organization_id": true, "plan_type": true,
+	}
+	for key := range flattened {
+		if !allowed[key] {
+			t.Fatalf("unexpected forwarded key %q in %#v", key, flattened)
+		}
+	}
+}
+
+func TestFlattenSub2AccountForImportRejectsIdentityMismatchWithoutLeakingToken(t *testing.T) {
+	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-mismatch", "item-mismatch", "identity-mismatch", "right@example.com", "workspace-right", 1, now)
+	var account map[string]any
+	if err := json.Unmarshal(item.Sub2Account, &account); err != nil {
+		t.Fatal(err)
+	}
+	credentials := account["credentials"].(map[string]any)
+	token := credentials["access_token"].(string)
+	refreshToken := credentials["refresh_token"].(string)
+	credentials["email"] = "wrong@example.com"
+	item.Sub2Account, _ = json.Marshal(account)
+	_, err := flattenSub2AccountForImport(item.Sub2Account, item)
+	if err == nil || !strings.Contains(err.Error(), "email does not match") {
+		t.Fatalf("mismatch error = %v", err)
+	}
+	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), refreshToken) {
+		t.Fatalf("error leaked credential material: %v", err)
+	}
+}
+
+func TestFlattenSub2AccountForImportRejectsCanonicalWorkspaceMismatch(t *testing.T) {
+	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-workspace", "item-workspace", "identity-workspace", "workspace@example.com", "workspace-token", 1, now)
+	item.WorkspaceID = "workspace-canonical-other"
+	_, err := flattenSub2AccountForImport(item.Sub2Account, item)
+	if err == nil || !strings.Contains(err.Error(), "workspace does not match") {
+		t.Fatalf("workspace mismatch error = %v", err)
+	}
+}
+
+func TestSub2ImportNameUsesProductRemainingTimeAndWorkspaceDiscriminator(t *testing.T) {
+	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
+	first := sub2AdapterFixtureItem(t, "order-name", "item-one", "identity-one", "shared@example.com", "workspace-one", 1, now)
+	second := sub2AdapterFixtureItem(t, "order-name", "item-two", "identity-two", "shared@example.com", "workspace-two", 2, now)
+	first.ExpiresAt = now.Add(2 * time.Hour)
+	second.ExpiresAt = first.ExpiresAt
+	first.EffectiveSeconds = 50*60 + 45
+	second.EffectiveSeconds = first.EffectiveSeconds
+	firstName := sub2ImportName(first.Sub2Account, first)
+	secondName := sub2ImportName(second.Sub2Account, second)
+	if firstName == secondName {
+		t.Fatalf("different workspaces produced the same name %q", firstName)
+	}
+	for _, name := range []string{firstName, secondName} {
+		if !strings.HasPrefix(name, "Team Sub2 一小时-50分钟45秒-w") || strings.Contains(strings.ToLower(name), "shared@example.com") {
+			t.Fatalf("unexpected import name %q", name)
+		}
+	}
+}
+
+func TestFormatSub2ImportRemainingUsesFrozenSeconds(t *testing.T) {
+	tests := map[int]string{
+		0:       "已到期",
+		45:      "45秒",
+		50 * 60: "50分钟",
+		3600:    "1小时",
+		3661:    "1小时1分钟1秒",
+	}
+	for seconds, want := range tests {
+		if got := formatSub2ImportRemaining(seconds); got != want {
+			t.Fatalf("seconds=%d got=%q want=%q", seconds, got, want)
+		}
+	}
+}
+
+func sub2AdapterFixtureItem(t *testing.T, orderID, itemID, identityID, email, workspaceID string, ordinal int, now time.Time) SupplyDeliveryItem {
+	t.Helper()
+	token := supplyUploadTestJWT(t, map[string]any{
+		"sub":                            email,
+		"https://api.openai.com/profile": map[string]any{"email": email},
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": workspaceID,
+			"chatgpt_user_id":    "user-" + email,
+			"chatgpt_plan_type":  "team",
+		},
+	})
+	account, err := json.Marshal(map[string]any{
+		"name":     "fixture-" + email,
+		"disabled": true,
+		"extra":    map[string]any{"must_not": "forward"},
+		"credentials": map[string]any{
+			"access_token":    token,
+			"refresh_token":   "refresh-" + strings.TrimSuffix(email, "@example.com"),
+			"id_token":        "id-" + strings.TrimSuffix(email, "@example.com"),
+			"session_token":   "session-must-not-forward",
+			"email":           email,
+			"organization_id": "org-" + email,
+			"plan_type":       "credential-plan-must-lose-to-token",
+			"expires_at":      now.Add(time.Hour).Unix(),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := supplyFixtureItem(orderID, itemID, identityID, email, ordinal, now)
+	item.Sub2Account = account
+	item.WorkspaceID = workspaceID
+	item.ProductName = "Team Sub2 一小时"
+	item.ReferenceAt = now.UTC()
+	item.EffectiveSeconds = 3600
+	return item
+}
+
+func TestValidateSub2ImportResult(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantError bool
+		uncertain bool
+	}{
+		{name: "created", body: `{"created":1,"updated":0,"failed":0}`},
+		{name: "updated nested", body: `{"data":{"created":0,"updated":1,"failed":0}}`},
+		{name: "explicit failure", body: `{"created":0,"updated":0,"failed":1}`, wantError: true},
+		{name: "zero effect", body: `{"created":0,"updated":0,"failed":0}`, wantError: true, uncertain: true},
+		{name: "missing counters", body: `{"ok":true}`, wantError: true, uncertain: true},
+		{name: "invalid json", body: `not-json`, wantError: true, uncertain: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateSub2ImportResult([]byte(test.body))
+			if (err != nil) != test.wantError {
+				t.Fatalf("error = %v, wantError=%t", err, test.wantError)
+			}
+			if errors.Is(err, ErrSupplyOperationUncertain) != test.uncertain {
+				t.Fatalf("uncertain = %t, want %t; err=%v", errors.Is(err, ErrSupplyOperationUncertain), test.uncertain, err)
+			}
+		})
+	}
+}
+
+func TestSub2HTTPAdapterReadsGroups(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != sub2GroupsPath {
+			t.Fatalf("path = %s", r.URL.Path)
+		}
+		if r.Header.Get("x-api-key") != "sub2-secret" {
+			t.Fatalf("x-api-key missing")
+		}
+		_, _ = w.Write([]byte(`{"data":{"groups":[{"id":7,"name":"Codex"},{"group_id":8,"title":"OpenAI"}]}}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := adapter.ListGroups(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !probe.OK || len(probe.Groups) != 2 || probe.Groups[0].ID != 7 || probe.Groups[1].Name != "OpenAI" {
+		t.Fatalf("unexpected probe: %#v", probe)
+	}
+}
+
+func TestCPAHTTPAdapterImportMatchesObservedContract(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
+	item := supplyFixtureItem("order-cpa", "item-1", "identity-1", "first@example.com", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != cpaAuthFilesPath {
+			t.Fatalf("path = %s", r.URL.Path)
+		}
+		if r.Method != http.MethodPost {
+			t.Fatalf("method = %s", r.Method)
+		}
+		if r.Header.Get("Authorization") != "Bearer cpa-secret" || r.Header.Get("X-Management-Key") != "cpa-secret" {
+			t.Fatalf("management auth missing: %#v", r.Header)
+		}
+		reader, err := r.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, err := reader.NextPart()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if part.FormName() != "file" || !strings.HasSuffix(part.FileName(), ".json") {
+			t.Fatalf("unexpected part: form=%s file=%s", part.FormName(), part.FileName())
+		}
+		body, err := io.ReadAll(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(body), "first@example.com") || !json.Valid(body) {
+			t.Fatalf("unexpected auth-file body: %s", body)
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-cpa", Item: item}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCPAHTTPAdapterDoesNotEchoRejectedAuthFile(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
+	item := supplyFixtureItem("order-cpa", "item-secret", "identity-secret", "secret@example.com", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"rejected fixture-access for secret@example.com"}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-cpa-secret", Item: item})
+	if err == nil {
+		t.Fatal("rejected CPA import unexpectedly succeeded")
+	}
+	if strings.Contains(err.Error(), "fixture-access") || strings.Contains(err.Error(), "secret@example.com") {
+		t.Fatalf("CPA rejection echoed credential material: %v", err)
+	}
+}
+
+func TestCPAHTTPAdapterDoesNotFollowCredentialRedirects(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
+	item := supplyFixtureItem("order-cpa", "item-redirect", "identity-redirect", "redirect@example.com", 1, now)
+	redirectReached := false
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectReached = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target.URL+"/stolen")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: source.URL, APIKey: "cpa-secret"}, source.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-cpa-redirect", Item: item}); err == nil || !strings.Contains(err.Error(), "http_307") {
+		t.Fatalf("redirect response = %v", err)
+	}
+	if redirectReached {
+		t.Fatal("CPA auth-file request followed a cross-host redirect")
+	}
+}
+
+func TestHubAdapterProbePreservesQueryString(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/panel"+sub2HealthPath || r.URL.Query().Get("limit") != "1" {
+			t.Fatalf("unexpected probe URL path=%s query=%s", r.URL.Path, r.URL.RawQuery)
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL + "/panel", APIKey: "sub2-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := adapter.Probe(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !probe.OK {
+		t.Fatalf("probe failed: %#v", probe)
+	}
+}
+
+func TestNormalizeHubBaseURLRejectsLocalTargets(t *testing.T) {
+	for _, raw := range []string{"https://localhost", "https://127.0.0.1:9443", "https://10.0.0.2", "https://[::1]"} {
+		if _, err := normalizeHubBaseURL(raw); err == nil {
+			t.Fatalf("accepted unsafe hub URL %s", raw)
+		}
+	}
+}

@@ -1,0 +1,396 @@
+package main
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+var (
+	ErrCustomerHub                 = errors.New("customer hub configuration is invalid")
+	ErrCustomerHubLivePushDisabled = errors.New("customer hub live push is globally disabled")
+	ErrHubNotFound                 = errors.New("customer hub was not found")
+)
+
+type CustomerHubConnection struct {
+	PublicID                string     `json:"hub_id"`
+	HubType                 string     `json:"hub_type"`
+	Label                   string     `json:"label"`
+	BaseURL                 string     `json:"base_url"`
+	APIKeyConfigured        bool       `json:"api_key_configured"`
+	AdminEmail              string     `json:"admin_email,omitempty"`
+	AdminPasswordConfigured bool       `json:"admin_password_configured"`
+	GroupIDs                []int      `json:"group_ids"`
+	AccountConcurrency      int        `json:"account_concurrency"`
+	UpdateExisting          bool       `json:"update_existing"`
+	LivePushEnabled         bool       `json:"live_push_enabled"`
+	LivePushAllowed         bool       `json:"live_push_allowed"`
+	LastValidatedAt         *time.Time `json:"last_validated_at,omitempty"`
+	LastValidationStatus    string     `json:"last_validation_status,omitempty"`
+	LastValidationNote      string     `json:"last_validation_note,omitempty"`
+	UpdatedAt               time.Time  `json:"updated_at"`
+	// write-only fields (never returned)
+	APIKey        string `json:"api_key,omitempty"`
+	AdminPassword string `json:"admin_password,omitempty"`
+}
+
+type CustomerHubUpsertInput struct {
+	HubType            string `json:"hub_type"`
+	Label              string `json:"label"`
+	BaseURL            string `json:"base_url"`
+	APIKey             string `json:"api_key"`
+	AdminEmail         string `json:"admin_email"`
+	AdminPassword      string `json:"admin_password"`
+	GroupIDs           []int  `json:"group_ids"`
+	AccountConcurrency int    `json:"account_concurrency"`
+	UpdateExisting     *bool  `json:"update_existing"`
+	// LivePushEnabled is a customer-level switch and still requires the global
+	// CODEXFLOW_HUB_LIVE_PUSH gate before it can be enabled.
+	LivePushEnabled *bool `json:"live_push_enabled"`
+}
+
+func customerHubLiveAllowed() bool {
+	return strings.TrimSpace(os.Getenv("CODEXFLOW_HUB_LIVE_PUSH")) == "1"
+}
+
+func (repository *CustomerRepository) ListHubConnections(ctx context.Context, principal CustomerPrincipal) ([]CustomerHubConnection, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
+		return nil, errors.New("customer repository is not initialized")
+	}
+	rows, err := repository.database.pool.Query(ctx, `
+		SELECT public_id, hub_type, label, base_url,
+			api_key_cipher IS NOT NULL AND length(api_key_cipher) > 0,
+			admin_email,
+			admin_password_cipher IS NOT NULL AND length(admin_password_cipher) > 0,
+			group_ids_json, account_concurrency, update_existing, live_push_enabled,
+			last_validated_at, last_validation_status, last_validation_note, updated_at
+		FROM customer_hub_connections
+		WHERE organization_id = $1
+		ORDER BY updated_at DESC`, principal.OrganizationID)
+	if err != nil {
+		return nil, fmt.Errorf("list hub connections: %w", err)
+	}
+	defer rows.Close()
+	out := make([]CustomerHubConnection, 0)
+	liveAllowed := customerHubLiveAllowed()
+	for rows.Next() {
+		var item CustomerHubConnection
+		var groupRaw []byte
+		if err := rows.Scan(
+			&item.PublicID, &item.HubType, &item.Label, &item.BaseURL,
+			&item.APIKeyConfigured, &item.AdminEmail, &item.AdminPasswordConfigured,
+			&groupRaw, &item.AccountConcurrency, &item.UpdateExisting, &item.LivePushEnabled,
+			&item.LastValidatedAt, &item.LastValidationStatus, &item.LastValidationNote, &item.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(groupRaw, &item.GroupIDs)
+		if item.GroupIDs == nil {
+			item.GroupIDs = []int{}
+		}
+		item.LivePushAllowed = liveAllowed
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, principal CustomerPrincipal, input CustomerHubUpsertInput, now time.Time) (CustomerHubConnection, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
+		return CustomerHubConnection{}, errors.New("customer repository is not initialized")
+	}
+	hubType := strings.ToLower(strings.TrimSpace(input.HubType))
+	if hubType != "sub2api" && hubType != "cpa" {
+		return CustomerHubConnection{}, ErrCustomerHub
+	}
+	label := strings.TrimSpace(input.Label)
+	if label == "" {
+		label = "default"
+	}
+	if len(label) > 64 {
+		return CustomerHubConnection{}, ErrCustomerHub
+	}
+	baseURL, err := normalizeHubBaseURL(input.BaseURL)
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	concurrency := input.AccountConcurrency
+	if concurrency == 0 {
+		concurrency = 20
+	}
+	if concurrency < 1 || concurrency > 500 {
+		return CustomerHubConnection{}, ErrCustomerHub
+	}
+	updateExisting := true
+	if input.UpdateExisting != nil {
+		updateExisting = *input.UpdateExisting
+	}
+	groupIDs := input.GroupIDs
+	if groupIDs == nil {
+		groupIDs = []int{}
+	}
+	groupJSON, _ := json.Marshal(groupIDs)
+	adminEmail := strings.TrimSpace(strings.ToLower(input.AdminEmail))
+
+	var existingID string
+	var existingKey, existingPass []byte
+	var existingLivePush bool
+	err = repository.database.pool.QueryRow(ctx, `
+		SELECT id, api_key_cipher, admin_password_cipher, live_push_enabled
+		FROM customer_hub_connections
+		WHERE organization_id = $1 AND hub_type = $2 AND label = $3`,
+		principal.OrganizationID, hubType, label).Scan(&existingID, &existingKey, &existingPass, &existingLivePush)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return CustomerHubConnection{}, fmt.Errorf("load hub connection: %w", err)
+	}
+	livePush, err := resolveCustomerHubLivePush(existingLivePush, input.LivePushEnabled, customerHubLiveAllowed())
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	liveNote := "configuration stored; live push disabled by customer"
+	if livePush {
+		liveNote = "configuration stored; live push enabled"
+	}
+
+	apiKeyCipher := existingKey
+	apiKeyFP := ""
+	if strings.TrimSpace(input.APIKey) != "" {
+		sealed, fp, sealErr := sealCustomerSecret(strings.TrimSpace(input.APIKey))
+		if sealErr != nil {
+			return CustomerHubConnection{}, sealErr
+		}
+		apiKeyCipher = sealed
+		apiKeyFP = fp
+	} else if len(existingKey) > 0 {
+		apiKeyFP = fingerprintSecretBytes(existingKey)
+	}
+	passCipher := existingPass
+	if strings.TrimSpace(input.AdminPassword) != "" {
+		sealed, _, sealErr := sealCustomerSecret(strings.TrimSpace(input.AdminPassword))
+		if sealErr != nil {
+			return CustomerHubConnection{}, sealErr
+		}
+		passCipher = sealed
+	}
+
+	if existingID == "" {
+		id, idErr := newSupplyID()
+		if idErr != nil {
+			return CustomerHubConnection{}, idErr
+		}
+		publicID, idErr := newCustomerPublicID()
+		if idErr != nil {
+			return CustomerHubConnection{}, idErr
+		}
+		publicID = "hub_" + strings.TrimPrefix(publicID, "cus_")
+		if _, err := repository.database.pool.Exec(ctx, `
+			INSERT INTO customer_hub_connections(
+				id, organization_id, public_id, hub_type, label, base_url,
+				api_key_cipher, api_key_fingerprint, admin_email, admin_password_cipher,
+				group_ids_json, account_concurrency, update_existing, live_push_enabled,
+				last_validation_status, last_validation_note, created_at, updated_at
+			) VALUES (
+				$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,'saved',$15,$16,$16
+			)`, id, principal.OrganizationID, publicID, hubType, label, baseURL,
+			apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, updateExisting, livePush, liveNote, now.UTC()); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("insert hub connection: %w", err)
+		}
+	} else {
+		if _, err := repository.database.pool.Exec(ctx, `
+			UPDATE customer_hub_connections SET
+				base_url = $2,
+				api_key_cipher = $3,
+				api_key_fingerprint = $4,
+				admin_email = $5,
+				admin_password_cipher = $6,
+				group_ids_json = $7::jsonb,
+				account_concurrency = $8,
+				update_existing = $9,
+				live_push_enabled = $10,
+				last_validation_status = 'saved',
+				last_validation_note = $11,
+				updated_at = $12
+			WHERE id = $1`, existingID, baseURL, apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, updateExisting, livePush, liveNote, now.UTC()); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("update hub connection: %w", err)
+		}
+	}
+
+	items, err := repository.ListHubConnections(ctx, principal)
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	for _, item := range items {
+		if item.HubType == hubType && item.Label == label {
+			return item, nil
+		}
+	}
+	return CustomerHubConnection{}, errors.New("hub connection saved but not readable")
+}
+
+func resolveCustomerHubLivePush(existing bool, requested *bool, globallyAllowed bool) (bool, error) {
+	if requested == nil {
+		return existing, nil
+	}
+	if *requested && !globallyAllowed {
+		return false, ErrCustomerHubLivePushDisabled
+	}
+	return *requested, nil
+}
+
+func (repository *CustomerRepository) ValidateHubConnection(ctx context.Context, principal CustomerPrincipal, publicID string, now time.Time) (CustomerHubConnection, error) {
+	items, err := repository.ListHubConnections(ctx, principal)
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	var target *CustomerHubConnection
+	for i := range items {
+		if items[i].PublicID == publicID {
+			target = &items[i]
+			break
+		}
+	}
+	if target == nil {
+		return CustomerHubConnection{}, ErrHubNotFound
+	}
+	status := "valid_local"
+	note := "local schema validation only; no outbound Hub call (live_delivery=false)"
+	if target.BaseURL == "" {
+		status = "invalid"
+		note = "base_url is required"
+	} else if !target.APIKeyConfigured && !(target.HubType == "sub2api" && target.AdminEmail != "" && target.AdminPasswordConfigured) {
+		status = "invalid"
+		note = "api_key or admin email/password is required"
+	}
+	if _, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_hub_connections
+		SET last_validated_at = $2, last_validation_status = $3, last_validation_note = $4, updated_at = $2
+		WHERE public_id = $1 AND organization_id = $5`,
+		publicID, now.UTC(), status, note, principal.OrganizationID); err != nil {
+		return CustomerHubConnection{}, err
+	}
+	target.LastValidatedAt = &now
+	target.LastValidationStatus = status
+	target.LastValidationNote = note
+	target.UpdatedAt = now.UTC()
+	return *target, nil
+}
+
+func normalizeHubBaseURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ErrCustomerHub
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || isUnsafeHubHost(parsed.Host) {
+		return "", ErrCustomerHub
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String(), nil
+}
+
+func isUnsafeHubHost(hostport string) bool {
+	if strings.TrimSpace(os.Getenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST")) == "1" {
+		return false
+	}
+	host := strings.TrimSpace(hostport)
+	if splitHost, _, err := net.SplitHostPort(host); err == nil {
+		host = splitHost
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified()
+}
+
+func sealCustomerSecret(plaintext string) ([]byte, string, error) {
+	key, err := loadEncryptionKey(filepath.Join("runs", "go", ".master-key"))
+	if err != nil {
+		// fall back to process cwd absolute attempt already handled by loadEncryptionKey env path
+		return nil, "", fmt.Errorf("load master key for hub secret: %w", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), []byte("customer-hub-v1"))
+	sum := sha256.Sum256([]byte(plaintext))
+	return sealed, hex.EncodeToString(sum[:8]), nil
+}
+func decryptCustomerSecret(ciphertext []byte) (string, error) {
+	if len(ciphertext) == 0 {
+		return "", nil
+	}
+	key, err := loadEncryptionKey(filepath.Join("runs", "go", ".master-key"))
+	if err != nil {
+		return "", fmt.Errorf("load master key for hub secret: %w", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(ciphertext) < gcm.NonceSize() {
+		return "", errors.New("hub secret ciphertext is too short")
+	}
+	plain, err := gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], []byte("customer-hub-v1"))
+	if err != nil {
+		return "", errors.New("decrypt hub secret failed")
+	}
+	return string(plain), nil
+}
+
+func fingerprintSecretBytes(value []byte) string {
+	sum := sha256.Sum256(value)
+	return hex.EncodeToString(sum[:8])
+}
+
+// BuildSub2ImportPayload documents the offline-observed Sub2 admin import shape.
+// It is used by tests and future live adapters; it does not perform network I/O.
+func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, concurrency int, updateExisting bool) map[string]any {
+	if concurrency < 1 {
+		concurrency = 20
+	}
+	if groupIDs == nil {
+		groupIDs = []int{}
+	}
+	return map[string]any{
+		"content":                    contentJSON,
+		"name":                       name,
+		"group_ids":                  groupIDs,
+		"concurrency":                concurrency,
+		"update_existing":            updateExisting,
+		"confirm_mixed_channel_risk": true,
+	}
+}

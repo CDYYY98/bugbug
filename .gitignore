@@ -1,0 +1,100 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+
+# Runtime credentials and generated account data
+accounts/
+runs/
+output/
+outputs/
+codex_auth/
+auth/
+auth.json
+*.auth.json
+*auth*.json
+
+# Batch inputs and generated reports may contain emails/passwords/tokens.
+*.csv
+*.tsv
+*.log
+*.ndjson
+*.db
+*.db-shm
+*.db-wal
+codex-flow-go.exe
+.gocache/
+
+# Keep sanitized examples if needed.
+!examples/**/*.csv
+!examples/**/*.tsv
+!examples/**/*.json
+!*.example.csv
+!*.example.json
+
+# Browser/runtime artifacts
+.playwright/
+playwright-report/
+test-results/
+downloads/
+screenshots/
+
+# Local build, analysis, and snapshot workspaces
+.build/
+.analysis/
+.agents/
+.gocache/
+backups/
+backupspre-*/
+card-link-web-*/
+cases/
+reference-card-link-assets-*/
+
+# Locally compiled release/test binaries
+*.exe
+*.test
+codex-flow-linux
+codex-flow-team-linux
+
+# One-off local analysis/conversion scripts with capture-specific paths
+_gen_round2_csv.py
+_show_invite.py
+convert_account.py
+decode_saml.py
+extract_posts.py
+full_chain.py
+gen_accounts.py
+protocol_analysis.py
+show_invites.py
+show_login.py
+show_login2.py
+show_seq.py
+update_mother.py
+
+# macOS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

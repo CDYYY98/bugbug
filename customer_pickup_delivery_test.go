@@ -1,0 +1,225 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNormalizePickupSub2ArtifactStripsOrderMetadata(t *testing.T) {
+	fallback := time.Date(2026, 7, 31, 10, 0, 0, 0, time.UTC)
+	raw := json.RawMessage(`{
+		"order_id":"cus_legacy",
+		"charged_fen":417,
+		"billing_items":[{"charged_fen":417}],
+		"accounts":[{"credentials":{"email":"sub2@example.test"}}],
+		"exported_at":"",
+		"proxies":null
+	}`)
+	document, payload, err := normalizePickupSub2Artifact(raw, fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if document.ExportedAt != fallback.Format(time.RFC3339) || len(document.Accounts) != 1 || document.Proxies == nil {
+		t.Fatalf("normalized document = %#v", document)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &top); err != nil {
+		t.Fatal(err)
+	}
+	if len(top) != 3 || top["accounts"] == nil || top["exported_at"] == nil || top["proxies"] == nil {
+		t.Fatalf("download keys = %v, want accounts/exported_at/proxies only", top)
+	}
+	if top["order_id"] != nil || top["billing_items"] != nil || top["charged_fen"] != nil {
+		t.Fatalf("legacy metadata survived normalization: %s", payload)
+	}
+}
+
+func TestCustomerPickupOrderJSONIncludesDisplayMetadataOnly(t *testing.T) {
+	deadline := time.Date(2026, 7, 31, 11, 0, 0, 0, time.UTC)
+	order := CustomerPickupOrder{
+		PublicID:             "cus_display",
+		ProductCode:          "team-sub2-1h",
+		ProductName:          "Team Sub2 一小时",
+		Quantity:             2,
+		QuotedTotalFen:       1000,
+		State:                "waiting_inventory",
+		RequestedBy:          "internal-user-uuid",
+		CreatedAt:            deadline.Add(-time.Hour),
+		ReservationExpiresAt: deadline,
+	}
+	payload, err := json.Marshal(order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &document); err != nil {
+		t.Fatal(err)
+	}
+	var productName string
+	if err := json.Unmarshal(document["product_name"], &productName); err != nil || productName != order.ProductName {
+		t.Fatalf("product_name = %q, err=%v; payload=%s", productName, err, payload)
+	}
+	if _, exists := document["reservation_expires_at"]; !exists {
+		t.Fatalf("reservation_expires_at missing: %s", payload)
+	}
+	if _, exists := document["requested_by"]; exists || strings.Contains(string(payload), order.RequestedBy) {
+		t.Fatalf("internal RequestedBy leaked: %s", payload)
+	}
+}
+
+func TestCustomerPickupTakeResultDoesNotSerializeArtifact(t *testing.T) {
+	result := CustomerPickupTakeResult{
+		Status:      "completed",
+		Artifact:    json.RawMessage(`{"accounts":[{"secret":"must-not-leak"}]}`),
+		DownloadURL: "/api/customer/pickup/orders/cus_x/download",
+	}
+	payload, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(payload) == "" || json.Valid(payload) == false {
+		t.Fatalf("invalid response payload: %q", payload)
+	}
+	if containsJSONKey(payload, "artifact") || string(payload) == string(result.Artifact) {
+		t.Fatalf("take response leaked inline artifact: %s", payload)
+	}
+}
+
+func TestPickupPushRequestDigestNormalizesGroupOrder(t *testing.T) {
+	item := SupplyDeliveryItem{Sub2Account: json.RawMessage(`{"credentials":{"email":"a@example.test"}}`)}
+	left := CustomerHubAdapterConfig{GroupIDs: []int{8, 2}, AccountConcurrency: 30, UpdateExisting: true}
+	right := CustomerHubAdapterConfig{GroupIDs: []int{2, 8}, AccountConcurrency: 30, UpdateExisting: true}
+	if pickupPushRequestDigest(left, item) != pickupPushRequestDigest(right, item) {
+		t.Fatal("group ordering changed the push request digest")
+	}
+}
+
+func TestNormalizePickupDownloadFormat(t *testing.T) {
+	for input, want := range map[string]string{
+		"":       pickupDownloadSub2,
+		" sub2 ": pickupDownloadSub2,
+		"CPA":    pickupDownloadCPA,
+	} {
+		got, err := normalizePickupDownloadFormat(input)
+		if err != nil || got != want {
+			t.Fatalf("normalize %q = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	if _, err := normalizePickupDownloadFormat("raw"); err == nil {
+		t.Fatal("unsupported download format was accepted")
+	}
+}
+
+func TestConvertSub2AccountToCPAAuthFile(t *testing.T) {
+	now := time.Date(2026, time.July, 31, 12, 30, 0, 0, time.UTC)
+	token := supplyUploadTestJWT(t, map[string]any{
+		"email": "stock@example.com",
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "857b84f8-da4a-400e-b5da-4c6b50461a5a",
+		},
+	})
+	raw := json.RawMessage(`{
+		"name":"Stock Account",
+		"disabled":true,
+		"credentials":{
+			"access_token":"Bearer ` + token + `",
+			"refresh_token":"refresh-secret",
+			"id_token":"id-secret",
+			"session_token":"session-secret",
+			"email":"Stock@Example.com",
+			"organization_id":"org-must-not-be-used-as-workspace",
+			"plan_type":"self_serve_business_usage_based"
+		}
+	}`)
+	encoded, err := ConvertSub2AccountToCPAAuthFile(raw, "stock@example.com", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file CPAAuthFile
+	if err := json.Unmarshal(encoded, &file); err != nil {
+		t.Fatal(err)
+	}
+	if file.Type != "codex" || file.AccountID != "857b84f8-da4a-400e-b5da-4c6b50461a5a" || file.ChatGPTAccountID != file.AccountID {
+		t.Fatalf("unexpected CPA identity fields: %#v", file)
+	}
+	if file.AccountID == "org-must-not-be-used-as-workspace" {
+		t.Fatal("credentials.organization_id was incorrectly used as the workspace account ID")
+	}
+	if file.Email != "stock@example.com" || file.Name != "Stock Account" || file.PlanType != "self_serve_business_usage_based" || file.ChatGPTPlanType != file.PlanType {
+		t.Fatalf("unexpected CPA profile fields: %#v", file)
+	}
+	if file.AccessToken != token || file.RefreshToken != "refresh-secret" || file.IDToken != "id-secret" || file.SessionToken != "session-secret" {
+		t.Fatalf("unexpected CPA credential mapping: %#v", file)
+	}
+	if file.LastRefresh != now.Format(time.RFC3339) || !file.Disabled || file.Expired != "" {
+		t.Fatalf("unexpected CPA state fields: %#v", file)
+	}
+}
+
+func TestConvertSub2AccountToCPAAuthFileRejectsMissingWorkspaceAndEmailMismatch(t *testing.T) {
+	missingWorkspace := supplyUploadTestJWT(t, map[string]any{"email": "stock@example.com"})
+	if _, err := ConvertSub2AccountToCPAAuthFile(json.RawMessage(`{"credentials":{"access_token":"`+missingWorkspace+`","email":"stock@example.com"}}`), "stock@example.com", time.Now()); err == nil || !strings.Contains(err.Error(), "workspace_id") {
+		t.Fatalf("missing workspace error = %v", err)
+	}
+	wrongEmail := supplyUploadTestJWT(t, map[string]any{
+		"email":                       "wrong@example.com",
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "workspace-one"},
+	})
+	if _, err := ConvertSub2AccountToCPAAuthFile(json.RawMessage(`{"credentials":{"access_token":"`+wrongEmail+`","email":"wrong@example.com"}}`), "stock@example.com", time.Now()); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("email mismatch error = %v", err)
+	}
+}
+
+func TestPreparePickupDeliveryForCPAAndDigestUsesConvertedAuthFile(t *testing.T) {
+	now := time.Date(2026, time.July, 31, 12, 30, 0, 0, time.UTC)
+	token := supplyUploadTestJWT(t, map[string]any{
+		"email":                       "stock@example.com",
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "workspace-one"},
+	})
+	delivery := pickupSub2Delivery{Items: []SupplyDeliveryItem{{
+		ID:          "item-1",
+		OrderID:     "order-1",
+		Ordinal:     1,
+		IdentityID:  "identity-1",
+		Email:       "stock@example.com",
+		State:       supplyItemAllocated,
+		ExpiresAt:   now.Add(time.Hour),
+		Sub2Account: json.RawMessage(`{"credentials":{"access_token":"` + token + `","email":"stock@example.com"}}`),
+	}}}
+	if err := preparePickupDeliveryForHub(&delivery, "cpa", now); err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(delivery.Items[0].CPAAuthFile) || !strings.Contains(string(delivery.Items[0].CPAAuthFile), `"account_id":"workspace-one"`) {
+		t.Fatalf("CPA auth-file was not populated: %s", delivery.Items[0].CPAAuthFile)
+	}
+	cpaConfig := CustomerHubAdapterConfig{HubType: "cpa", GroupIDs: []int{2, 8}, AccountConcurrency: 30}
+	digest := pickupPushRequestDigest(cpaConfig, delivery.Items[0])
+	changedSub2 := delivery.Items[0]
+	changedSub2.Sub2Account = json.RawMessage(`{"credentials":{"email":"changed@example.com"}}`)
+	if pickupPushRequestDigest(cpaConfig, changedSub2) != digest {
+		t.Fatal("CPA request digest unexpectedly used the source Sub2 account")
+	}
+	changedCPA := delivery.Items[0]
+	changedCPA.CPAAuthFile = append(json.RawMessage(nil), delivery.Items[0].CPAAuthFile...)
+	changedCPA.CPAAuthFile = bytesReplaceForTest(changedCPA.CPAAuthFile, "workspace-one", "workspace-two")
+	if pickupPushRequestDigest(cpaConfig, changedCPA) == digest {
+		t.Fatal("CPA request digest ignored the converted auth-file")
+	}
+	cpaConfig.GroupIDs = []int{999}
+	cpaConfig.AccountConcurrency = 99
+	cpaConfig.UpdateExisting = true
+	if pickupPushRequestDigest(cpaConfig, delivery.Items[0]) != digest {
+		t.Fatal("CPA request digest unexpectedly depended on Sub2-only adapter settings")
+	}
+}
+
+func bytesReplaceForTest(value json.RawMessage, old, replacement string) json.RawMessage {
+	return json.RawMessage(strings.ReplaceAll(string(value), old, replacement))
+}
+
+func containsJSONKey(payload []byte, key string) bool {
+	var object map[string]json.RawMessage
+	return json.Unmarshal(payload, &object) == nil && object[key] != nil
+}

@@ -1,0 +1,93 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDeliveryWarrantyEnabledRequiresExplicitOne(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	for _, test := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "unset", value: "", want: false},
+		{name: "zero", value: "0", want: false},
+		{name: "true", value: "true", want: false},
+		{name: "one", value: "1", want: true},
+		{name: "trimmed one", value: " 1 ", want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("CODEXFLOW_DELIVERY_WARRANTY_ENABLED", test.value)
+			if got := deliveryWarrantyEnabled(); got != test.want {
+				t.Fatalf("deliveryWarrantyEnabled() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestReplaceSub2AccountTokensPreservesShapeAndValidatesIdentity(t *testing.T) {
+	now := time.Date(2026, time.August, 1, 12, 0, 0, 0, time.UTC)
+	email := "repair@example.test"
+	workspaceID := "workspace-repair-one"
+	oldToken := supplyUploadTestJWT(t, map[string]any{
+		"email":                       email,
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	newExpiry := now.Add(time.Hour).Unix()
+	newToken := supplyUploadTestJWT(t, map[string]any{
+		"email":                       email,
+		"exp":                         newExpiry,
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	raw := json.RawMessage(`{"name":"keep-me","notes":"preserved","credentials":{"access_token":"` + oldToken + `","refresh_token":"old-rt","id_token":"old-id","email":"` + email + `"}}`)
+	updated, expiresAt, err := replaceSub2AccountTokens(raw, email, workspaceID, CodexRefreshTokenResponse{
+		AccessToken: newToken, RefreshToken: "new-rt", ExpiresIn: 3600,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expiresAt == nil || expiresAt.Unix() != newExpiry {
+		t.Fatalf("expiry = %#v", expiresAt)
+	}
+	text := string(updated)
+	for _, want := range []string{`"name":"keep-me"`, `"notes":"preserved"`, `"access_token":"` + newToken + `"`, `"refresh_token":"new-rt"`, `"id_token":"old-id"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("updated account missing %s: %s", want, text)
+		}
+	}
+	mismatch := supplyUploadTestJWT(t, map[string]any{
+		"email":                       email,
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "workspace-other"},
+	})
+	if _, _, err := replaceSub2AccountTokens(raw, email, workspaceID, CodexRefreshTokenResponse{AccessToken: mismatch, RefreshToken: "rt"}, now); err == nil || !strings.Contains(err.Error(), "workspace") {
+		t.Fatalf("workspace mismatch error = %v", err)
+	}
+	wrongEmail := supplyUploadTestJWT(t, map[string]any{
+		"email":                       "wrong@example.test",
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	if _, _, err := replaceSub2AccountTokens(raw, email, workspaceID, CodexRefreshTokenResponse{AccessToken: wrongEmail, RefreshToken: "rt"}, now); err == nil || !strings.Contains(err.Error(), "email") {
+		t.Fatalf("email mismatch error = %v", err)
+	}
+}
+
+func TestDeliveryWarrantySignalsOnlyRepairAuthenticationFailures(t *testing.T) {
+	if !accountSignalsHealthy(CustomerHubAccountHealth{Status: "active", Schedulable: true}) {
+		t.Fatal("active account was not healthy")
+	}
+	unauthorized := CustomerHubAccountHealth{Status: "error", ErrorMessage: "API returned 401: unauthorized"}
+	if accountSignalsHealthy(unauthorized) || !accountSignalsUnauthorized(unauthorized) {
+		t.Fatal("401 account classification failed")
+	}
+	rateLimited := CustomerHubAccountHealth{Status: "error", ErrorMessage: "API returned 429: rate limited"}
+	if accountSignalsUnauthorized(rateLimited) {
+		t.Fatal("429 was incorrectly classified as an authentication failure")
+	}
+	if !validWarrantyFingerprint(strings.Repeat("a", 64)) || validWarrantyFingerprint("test-fingerprint") || validWarrantyFingerprint(strings.Repeat("A", 64)) {
+		t.Fatal("warranty fingerprint validation failed")
+	}
+}

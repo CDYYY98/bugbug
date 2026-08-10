@@ -1,0 +1,112 @@
+package main
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func (s *Server) customerListHubs(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.customers.ListHubConnections(r.Context(), principal)
+	if err != nil {
+		writeError(w, errors.New("Hub 配置暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	note := "密钥仅密存；live 推送默认关闭。validate 只做本地校验。"
+	if customerHubLiveAllowed() {
+		note = "live Hub 出站已启用；validate / groups 会调用客户 Hub，推送由受控 adapter 使用同一契约。"
+	}
+	writeJSON(w, map[string]any{
+		"hubs":              items,
+		"live_push_allowed": customerHubLiveAllowed(),
+		"note":              note,
+	}, http.StatusOK)
+}
+
+func (s *Server) customerUpsertHub(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	request, ok := decodeCustomerJSON[CustomerHubUpsertInput](w, r)
+	if !ok {
+		return
+	}
+	item, err := s.customers.UpsertHubConnection(r.Context(), principal, request, time.Now())
+	if errors.Is(err, ErrCustomerHubLivePushDisabled) {
+		writeError(w, errors.New("服务器尚未开启 Hub 出站推送，不能启用客户推送开关"), http.StatusConflict)
+		return
+	}
+	if errors.Is(err, ErrCustomerHub) || (err != nil && (strings.Contains(err.Error(), "HTTPS") || strings.Contains(err.Error(), "base_url") || strings.Contains(err.Error(), "hub"))) {
+		writeError(w, errors.New("Hub 配置无效：需要 HTTPS base_url，类型为 sub2api 或 cpa"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法保存 Hub 配置"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, item, http.StatusOK)
+}
+
+func (s *Server) customerValidateHub(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	var item CustomerHubConnection
+	var err error
+	if customerHubLiveAllowed() {
+		item, _, err = s.customers.ValidateHubConnectionLive(r.Context(), principal, r.PathValue("id"), time.Now(), nil)
+	} else {
+		item, err = s.customers.ValidateHubConnection(r.Context(), principal, r.PathValue("id"), time.Now())
+	}
+	if errors.Is(err, ErrHubNotFound) {
+		writeError(w, errors.New("Hub 配置不存在"), http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法校验 Hub 配置"), http.StatusServiceUnavailable)
+		return
+	}
+	status := http.StatusOK
+	if item.LastValidationStatus == "invalid" {
+		status = http.StatusBadRequest
+	} else if item.LastValidationStatus == "uncertain" {
+		status = http.StatusBadGateway
+	}
+	writeJSON(w, item, status)
+}
+
+func (s *Server) customerHubGroups(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	if !customerHubLiveAllowed() {
+		writeJSON(w, map[string]any{
+			"groups": []CustomerHubGroup{},
+			"status": "disabled",
+			"note":   "live Hub 出站未启用；请先手动填写分组 ID。",
+		}, http.StatusOK)
+		return
+	}
+	probe, err := s.customers.ListHubGroupsLive(r.Context(), principal, r.PathValue("id"), nil)
+	if errors.Is(err, ErrHubNotFound) {
+		writeError(w, errors.New("Hub 配置不存在"), http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法读取 Hub 分组"), http.StatusServiceUnavailable)
+		return
+	}
+	status := http.StatusOK
+	if !probe.OK && probe.Status != "not_applicable" {
+		status = http.StatusBadGateway
+	}
+	writeJSON(w, probe, status)
+}

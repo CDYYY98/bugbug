@@ -1,0 +1,922 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+)
+
+const (
+	sub2ImportPath            = "/api/v1/admin/accounts/import/codex-session"
+	sub2ImportContractVersion = "sub2-codex-session-v3"
+	sub2GroupsPath            = "/api/v1/admin/groups"
+	sub2HealthPath            = "/api/v1/admin/accounts"
+	cpaAuthFilesPath          = "/v0/management/auth-files"
+)
+
+type CustomerHubAdapterConfig struct {
+	InternalID         string
+	HubID              string
+	HubType            string
+	BaseURL            string
+	APIKey             string
+	GroupIDs           []int
+	AccountConcurrency int
+	UpdateExisting     bool
+	LivePushEnabled    bool
+}
+
+type CustomerHubCapacitySnapshot struct {
+	Available   int       `json:"available"`
+	ObservedAt  time.Time `json:"observed_at"`
+	Status      string    `json:"status"`
+	Note        string    `json:"note"`
+	Approximate bool      `json:"approximate"`
+}
+
+type CustomerHubGroup struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+type CustomerHubProbeResult struct {
+	StatusCode int                `json:"status_code"`
+	OK         bool               `json:"ok"`
+	Status     string             `json:"status"`
+	Note       string             `json:"note"`
+	Groups     []CustomerHubGroup `json:"groups,omitempty"`
+}
+
+type CustomerHubHTTPAdapter struct {
+	config CustomerHubAdapterConfig
+	client *http.Client
+}
+
+func NewCustomerHubHTTPAdapter(config CustomerHubAdapterConfig, client *http.Client) (*CustomerHubHTTPAdapter, error) {
+	config.HubType = strings.ToLower(strings.TrimSpace(config.HubType))
+	config.BaseURL = strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
+	config.APIKey = strings.TrimSpace(config.APIKey)
+	if config.HubType != "sub2api" && config.HubType != "cpa" {
+		return nil, ErrCustomerHub
+	}
+	if _, err := normalizeHubBaseURL(config.BaseURL); err != nil {
+		return nil, err
+	}
+	if config.APIKey == "" {
+		return nil, errors.New("hub api key is required for outbound adapter")
+	}
+	if config.AccountConcurrency <= 0 {
+		config.AccountConcurrency = 20
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	// Auth-file requests contain reusable credentials and management keys. Never
+	// allow the standard client to replay them to a redirect target.
+	safeClient := *client
+	safeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &CustomerHubHTTPAdapter{config: config, client: &safeClient}, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) Import(ctx context.Context, operation SupplyImportOperation) (SupplyImportReceipt, error) {
+	if adapter == nil {
+		return SupplyImportReceipt{}, errors.New("hub adapter is nil")
+	}
+	switch adapter.config.HubType {
+	case "sub2api":
+		return adapter.importSub2(ctx, operation)
+	case "cpa":
+		return adapter.importCPA(ctx, operation)
+	default:
+		return SupplyImportReceipt{}, ErrCustomerHub
+	}
+}
+
+func (adapter *CustomerHubHTTPAdapter) ListGroups(ctx context.Context) (CustomerHubProbeResult, error) {
+	if adapter == nil {
+		return CustomerHubProbeResult{}, errors.New("hub adapter is nil")
+	}
+	if adapter.config.HubType == "cpa" {
+		return CustomerHubProbeResult{OK: true, Status: "not_applicable", Note: "CPA/CLIProxy auth-files API does not expose Sub2-style groups"}, nil
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, sub2GroupsPath, nil)
+	if err != nil {
+		return CustomerHubProbeResult{}, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubProbeResult{}, err
+	}
+	probe := CustomerHubProbeResult{StatusCode: response.StatusCode, OK: response.StatusCode >= 200 && response.StatusCode < 300}
+	if !probe.OK {
+		probe.Status = "invalid"
+		probe.Note = trimHubBody(body, response.Status)
+		return probe, nil
+	}
+	groups := extractHubGroups(body)
+	probe.Status = "valid_live"
+	probe.Note = fmt.Sprintf("live group read ok; groups=%d", len(groups))
+	probe.Groups = groups
+	return probe, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) Probe(ctx context.Context) (CustomerHubProbeResult, error) {
+	if adapter == nil {
+		return CustomerHubProbeResult{}, errors.New("hub adapter is nil")
+	}
+	probePath := sub2HealthPath + "?limit=1"
+	if adapter.config.HubType == "cpa" {
+		probePath = cpaAuthFilesPath
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, probePath, nil)
+	if err != nil {
+		return CustomerHubProbeResult{}, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubProbeResult{}, err
+	}
+	ok := response.StatusCode >= 200 && response.StatusCode < 300
+	status := "valid_live"
+	if !ok {
+		status = "invalid"
+	}
+	return CustomerHubProbeResult{StatusCode: response.StatusCode, OK: ok, Status: status, Note: trimHubBody(body, response.Status)}, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
+	if adapter == nil {
+		return CustomerHubCapacitySnapshot{}, errors.New("hub adapter is nil")
+	}
+	if adapter.config.HubType == "sub2api" {
+		return adapter.snapshotSub2Capacity(ctx, now, forecastLead)
+	}
+	pathname := cpaAuthFilesPath
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, pathname, nil)
+	if err != nil {
+		return CustomerHubCapacitySnapshot{}, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubCapacitySnapshot{}, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return CustomerHubCapacitySnapshot{}, fmt.Errorf("hub capacity http_%d", response.StatusCode)
+	}
+	available, ok := extractExplicitHubTotal(body)
+	if !ok && adapter.config.HubType == "cpa" {
+		available, ok = extractCompleteCPAFileCount(body)
+	}
+	if !ok || available < 0 {
+		return CustomerHubCapacitySnapshot{}, errors.New("hub capacity response did not include an explicit total")
+	}
+	return CustomerHubCapacitySnapshot{
+		Available: available, ObservedAt: now.UTC(), Status: "available",
+		Note: fmt.Sprintf("live %s capacity total=%d (ETA approximation)", adapter.config.HubType, available), Approximate: forecastLead > 0,
+	}, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
+	const pageSize = 100
+	cutoff := now.UTC().Add(max(forecastLead, 0))
+	available := 0
+	total := 0
+	pages := 1
+	for page := 1; page <= pages; page++ {
+		pathname := fmt.Sprintf("%s?page=%d&page_size=%d", sub2HealthPath, page, pageSize)
+		request, err := adapter.newJSONRequest(ctx, http.MethodGet, pathname, nil)
+		if err != nil {
+			return CustomerHubCapacitySnapshot{}, err
+		}
+		response, body, err := adapter.do(request)
+		if err != nil {
+			return CustomerHubCapacitySnapshot{}, err
+		}
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return CustomerHubCapacitySnapshot{}, fmt.Errorf("hub capacity http_%d", response.StatusCode)
+		}
+		items, pageTotal, pageCount, exact, err := parseSub2CapacityPage(body, cutoff, forecastLead > 0)
+		if err != nil {
+			return CustomerHubCapacitySnapshot{}, err
+		}
+		if page == 1 {
+			total = pageTotal
+			pages = pageCount
+			if pages < 1 {
+				pages = max(1, (total+pageSize-1)/pageSize)
+			}
+			if pages > 1000 {
+				return CustomerHubCapacitySnapshot{}, errors.New("hub capacity pagination exceeds safety limit")
+			}
+		}
+		if !exact {
+			return CustomerHubCapacitySnapshot{
+				Available: total, ObservedAt: now.UTC(), Status: "available",
+				Note:        fmt.Sprintf("live sub2 capacity total=%d (approximate: schedulable/expiry fields unavailable)", total),
+				Approximate: true,
+			}, nil
+		}
+		available += items
+	}
+	note := fmt.Sprintf("live sub2 schedulable=%d total=%d", available, total)
+	if forecastLead > 0 {
+		note += fmt.Sprintf(" expires_after=%s", cutoff.Format(time.RFC3339))
+	}
+	return CustomerHubCapacitySnapshot{Available: available, ObservedAt: now.UTC(), Status: "available", Note: note}, nil
+}
+
+func parseSub2CapacityPage(body []byte, cutoff time.Time, requireExpiry bool) (available, total, pages int, exact bool, err error) {
+	var decoded map[string]any
+	if err = json.Unmarshal(body, &decoded); err != nil {
+		return 0, 0, 0, false, err
+	}
+	data, ok := decoded["data"].(map[string]any)
+	if !ok {
+		data = decoded
+	}
+	total, ok = func() (int, bool) {
+		for _, key := range []string{"total", "total_count"} {
+			if count, valid := nonNegativeIntFromAny(data[key]); valid {
+				return count, true
+			}
+		}
+		return 0, false
+	}()
+	if !ok {
+		return 0, 0, 0, false, errors.New("sub2 capacity response did not include data.total")
+	}
+	pages, _ = nonNegativeIntFromAny(data["pages"])
+	items, ok := data["items"].([]any)
+	if !ok {
+		return 0, total, pages, false, nil
+	}
+	exact = true
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			exact = false
+			continue
+		}
+		schedulable, exists := boolFromAny(item["schedulable"])
+		if !exists {
+			exact = false
+			continue
+		}
+		if !schedulable {
+			continue
+		}
+		if requireExpiry {
+			expiresAt, exists := timeFromAny(item["expires_at"])
+			if !exists {
+				exact = false
+				continue
+			}
+			if !expiresAt.After(cutoff) {
+				continue
+			}
+		}
+		available++
+	}
+	return available, total, pages, exact, nil
+}
+
+func boolFromAny(value any) (bool, bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1", "yes":
+			return true, true
+		case "false", "0", "no":
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func timeFromAny(value any) (time.Time, bool) {
+	text, ok := value.(string)
+	if !ok || strings.TrimSpace(text) == "" {
+		return time.Time{}, false
+	}
+	parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(text))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return parsed.UTC(), true
+}
+
+func extractExplicitHubTotal(body []byte) (int, bool) {
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return 0, false
+	}
+	var find func(any, int) (int, bool)
+	find = func(value any, depth int) (int, bool) {
+		if depth > 4 {
+			return 0, false
+		}
+		object, ok := value.(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		for _, key := range []string{"available", "available_count", "total", "total_count"} {
+			if raw, exists := object[key]; exists {
+				if count, valid := nonNegativeIntFromAny(raw); valid {
+					return count, true
+				}
+			}
+		}
+		for _, key := range []string{"data", "pagination", "page", "meta", "result"} {
+			if nested, exists := object[key]; exists {
+				if count, valid := find(nested, depth+1); valid {
+					return count, true
+				}
+			}
+		}
+		return 0, false
+	}
+	return find(decoded, 0)
+}
+
+func extractCompleteCPAFileCount(body []byte) (int, bool) {
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return 0, false
+	}
+	if items, ok := decoded.([]any); ok {
+		return len(items), true
+	}
+	if object, ok := decoded.(map[string]any); ok {
+		for _, key := range []string{"auth_files", "files"} {
+			if items, exists := object[key].([]any); exists {
+				return len(items), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func nonNegativeIntFromAny(value any) (int, bool) {
+	switch v := value.(type) {
+	case float64:
+		if v < 0 || v != float64(int(v)) {
+			return 0, false
+		}
+		return int(v), true
+	case json.Number:
+		parsed, err := v.Int64()
+		return int(parsed), err == nil && parsed >= 0
+	case int:
+		return v, v >= 0
+	case string:
+		var parsed int
+		if _, err := fmt.Sscanf(strings.TrimSpace(v), "%d", &parsed); err == nil && parsed >= 0 {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
+func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation SupplyImportOperation) (SupplyImportReceipt, error) {
+	raw, err := validateSub2Account(operation.Item)
+	if err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	content, err := flattenSub2AccountForImport(raw, operation.Item)
+	if err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	name := sub2ImportName(raw, operation.Item)
+	payload := BuildSub2ImportPayload(content, name, adapter.config.GroupIDs, adapter.config.AccountConcurrency, adapter.config.UpdateExisting)
+	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2ImportPath, payload)
+	if err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	request.Header.Set("Idempotency-Key", operation.IdempotencyKey)
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return SupplyImportReceipt{}, ErrSupplyOperationUncertain
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return SupplyImportReceipt{}, fmt.Errorf("sub2 import http_%d", response.StatusCode)
+	}
+	if err := validateSub2ImportResult(body); err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	outcome, err := parseSub2ImportOutcome(body)
+	if err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	// Sub2API applies the requested name when creating an account, but its
+	// update_existing branch only replaces credentials. Explicitly rename an
+	// updated account so legacy email-based names cannot survive a credential
+	// refresh.
+	if outcome.Updated > 0 {
+		if outcome.AccountID <= 0 {
+			return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 updated account response omitted account_id", ErrSupplyOperationUncertain)
+		}
+		if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
+			return SupplyImportReceipt{}, err
+		}
+	}
+	return SupplyImportReceipt{ExternalReference: name}, nil
+}
+
+type sub2ImportOutcome struct {
+	Created   int
+	Updated   int
+	Failed    int
+	AccountID int64
+}
+
+func parseSub2ImportOutcome(body []byte) (sub2ImportOutcome, error) {
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return sub2ImportOutcome{}, fmt.Errorf("%w: sub2 import returned invalid json", ErrSupplyOperationUncertain)
+	}
+	stats := decoded
+	if nested, ok := decoded["data"].(map[string]any); ok {
+		stats = nested
+	}
+	created, createdOK := nonNegativeIntFromAny(stats["created"])
+	updated, updatedOK := nonNegativeIntFromAny(stats["updated"])
+	failed, failedOK := nonNegativeIntFromAny(stats["failed"])
+	if !createdOK || !updatedOK || !failedOK {
+		return sub2ImportOutcome{}, fmt.Errorf("%w: sub2 import response omitted result counters", ErrSupplyOperationUncertain)
+	}
+	outcome := sub2ImportOutcome{Created: created, Updated: updated, Failed: failed}
+	if accountID, ok := nonNegativeIntFromAny(stats["account_id"]); ok && accountID > 0 {
+		outcome.AccountID = int64(accountID)
+	}
+	if items, ok := stats["items"].([]any); ok && len(items) == 1 {
+		if item, ok := items[0].(map[string]any); ok {
+			if accountID, valid := nonNegativeIntFromAny(item["account_id"]); valid && accountID > 0 {
+				outcome.AccountID = int64(accountID)
+			} else if accountID, valid := nonNegativeIntFromAny(item["id"]); valid && accountID > 0 {
+				outcome.AccountID = int64(accountID)
+			}
+		}
+	}
+	return outcome, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) updateSub2AccountName(ctx context.Context, accountID int64, name string) error {
+	request, err := adapter.newJSONRequest(ctx, http.MethodPut, fmt.Sprintf("%s/%d", sub2HealthPath, accountID), map[string]string{"name": name})
+	if err != nil {
+		return err
+	}
+	response, _, err := adapter.do(request)
+	if err != nil {
+		return fmt.Errorf("%w: sub2 account rename request failed", ErrSupplyOperationUncertain)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("%w: sub2 account rename http_%d", ErrSupplyOperationUncertain, response.StatusCode)
+	}
+	return nil
+}
+
+type sub2ImportJWTClaims struct {
+	Subject string `json:"sub"`
+	Email   string `json:"email"`
+	Profile struct {
+		Email string `json:"email"`
+	} `json:"https://api.openai.com/profile"`
+	OpenAIAuth struct {
+		ChatGPTAccountID string `json:"chatgpt_account_id"`
+		ChatGPTUserID    string `json:"chatgpt_user_id"`
+		UserID           string `json:"user_id"`
+		ChatGPTPlanType  string `json:"chatgpt_plan_type"`
+	} `json:"https://api.openai.com/auth"`
+}
+
+type sub2CodexSessionImport struct {
+	AccessToken      string `json:"access_token"`
+	RefreshToken     string `json:"refresh_token,omitempty"`
+	IDToken          string `json:"id_token,omitempty"`
+	Email            string `json:"email"`
+	ChatGPTAccountID string `json:"chatgpt_account_id"`
+	ChatGPTUserID    string `json:"chatgpt_user_id,omitempty"`
+	OrganizationID   string `json:"organization_id,omitempty"`
+	PlanType         string `json:"plan_type,omitempty"`
+}
+
+// flattenSub2AccountForImport converts the stored Sub2 export shape into the
+// flat Codex-session shape accepted by Sub2API's import endpoint. Keep this a
+// strict allowlist: the source account contains reusable secrets and unrelated
+// scheduling fields that must not be forwarded implicitly.
+func flattenSub2AccountForImport(raw json.RawMessage, item SupplyDeliveryItem) (string, error) {
+	var account struct {
+		Credentials struct {
+			AccessToken    string `json:"access_token"`
+			RefreshToken   string `json:"refresh_token"`
+			IDToken        string `json:"id_token"`
+			Email          string `json:"email"`
+			ChatGPTUserID  string `json:"chatgpt_user_id"`
+			UserID         string `json:"user_id"`
+			OrganizationID string `json:"organization_id"`
+			PlanType       string `json:"plan_type"`
+		} `json:"credentials"`
+	}
+	if !json.Valid(raw) || json.Unmarshal(raw, &account) != nil {
+		return "", fmt.Errorf("delivery item %q has invalid Sub2 account JSON", item.ID)
+	}
+	accessToken := strings.TrimSpace(account.Credentials.AccessToken)
+	if len(accessToken) >= 7 && strings.EqualFold(accessToken[:7], "bearer ") {
+		accessToken = strings.TrimSpace(accessToken[7:])
+	}
+	if accessToken == "" {
+		return "", fmt.Errorf("delivery item %q Sub2 account has no access_token", item.ID)
+	}
+	claims, err := decodeSub2ImportJWTClaims(accessToken)
+	if err != nil {
+		return "", fmt.Errorf("delivery item %q Sub2 access_token JWT payload is invalid", item.ID)
+	}
+	workspaceID := strings.TrimSpace(claims.OpenAIAuth.ChatGPTAccountID)
+	if !validSupplyWorkspaceID(workspaceID) {
+		return "", fmt.Errorf("delivery item %q Sub2 access_token is missing workspace_id", item.ID)
+	}
+	expectedWorkspaceID := strings.TrimSpace(item.WorkspaceID)
+	if expectedWorkspaceID == "" {
+		return "", fmt.Errorf("delivery item %q allocated identity is missing workspace_id", item.ID)
+	}
+	if workspaceID != expectedWorkspaceID {
+		return "", fmt.Errorf("delivery item %q Sub2 workspace does not match allocated identity", item.ID)
+	}
+	email := normalizedEmail(account.Credentials.Email)
+	tokenEmail := normalizedEmail(claims.Email)
+	if tokenEmail == "" {
+		tokenEmail = normalizedEmail(claims.Profile.Email)
+	}
+	if email == "" {
+		email = tokenEmail
+	}
+	if email == "" {
+		return "", fmt.Errorf("delivery item %q Sub2 account has no email", item.ID)
+	}
+	if normalized, normalizeErr := normalizeCustomerEmail(email); normalizeErr != nil {
+		return "", fmt.Errorf("delivery item %q Sub2 account has invalid email", item.ID)
+	} else {
+		email = normalized
+	}
+	if tokenEmail != "" && email != tokenEmail {
+		return "", fmt.Errorf("delivery item %q Sub2 email does not match access_token", item.ID)
+	}
+	if expected := normalizedEmail(item.Email); expected != "" && email != expected {
+		return "", fmt.Errorf("delivery item %q Sub2 email does not match canonical email", item.ID)
+	}
+	userID := strings.TrimSpace(claims.OpenAIAuth.ChatGPTUserID)
+	if userID == "" {
+		userID = strings.TrimSpace(claims.OpenAIAuth.UserID)
+	}
+	if userID == "" {
+		userID = strings.TrimSpace(claims.Subject)
+	}
+	if userID == "" {
+		userID = strings.TrimSpace(account.Credentials.ChatGPTUserID)
+	}
+	if userID == "" {
+		userID = strings.TrimSpace(account.Credentials.UserID)
+	}
+	planType := strings.TrimSpace(claims.OpenAIAuth.ChatGPTPlanType)
+	if planType == "" {
+		planType = strings.TrimSpace(account.Credentials.PlanType)
+	}
+	encoded, err := json.Marshal(sub2CodexSessionImport{
+		AccessToken:      accessToken,
+		RefreshToken:     strings.TrimSpace(account.Credentials.RefreshToken),
+		IDToken:          strings.TrimSpace(account.Credentials.IDToken),
+		Email:            email,
+		ChatGPTAccountID: workspaceID,
+		ChatGPTUserID:    userID,
+		OrganizationID:   strings.TrimSpace(account.Credentials.OrganizationID),
+		PlanType:         planType,
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode Sub2 Codex-session import: %w", err)
+	}
+	return string(encoded), nil
+}
+
+func decodeSub2ImportJWTClaims(token string) (sub2ImportJWTClaims, error) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) < 2 {
+		return sub2ImportJWTClaims{}, errors.New("access_token is not a JWT")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return sub2ImportJWTClaims{}, err
+	}
+	var claims sub2ImportJWTClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return sub2ImportJWTClaims{}, err
+	}
+	return claims, nil
+}
+
+func validateSub2ImportResult(body []byte) error {
+	outcome, err := parseSub2ImportOutcome(body)
+	if err != nil {
+		return err
+	}
+	if outcome.Failed > 0 {
+		return fmt.Errorf("sub2 import reported failure: created=%d updated=%d failed=%d", outcome.Created, outcome.Updated, outcome.Failed)
+	}
+	if outcome.Created+outcome.Updated != 1 {
+		return fmt.Errorf("%w: sub2 import reported unexpected affected account count: created=%d updated=%d", ErrSupplyOperationUncertain, outcome.Created, outcome.Updated)
+	}
+	return nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) importCPA(ctx context.Context, operation SupplyImportOperation) (SupplyImportReceipt, error) {
+	raw, err := validateCPAAuthFile(operation.Item)
+	if err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", cpaFilename(raw, operation.Item))
+	if err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	if _, err := part.Write(raw); err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	if err := writer.Close(); err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, adapter.endpoint(cpaAuthFilesPath), &body)
+	if err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.Header.Set("Authorization", "Bearer "+adapter.config.APIKey)
+	request.Header.Set("X-Management-Key", adapter.config.APIKey)
+	request.Header.Set("Idempotency-Key", operation.IdempotencyKey)
+	response, _, err := adapter.do(request)
+	if err != nil {
+		return SupplyImportReceipt{}, ErrSupplyOperationUncertain
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return SupplyImportReceipt{}, fmt.Errorf("cpa import http_%d", response.StatusCode)
+	}
+	return SupplyImportReceipt{ExternalReference: cpaFilename(raw, operation.Item)}, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) newJSONRequest(ctx context.Context, method, pathname string, payload any) (*http.Request, error) {
+	var body io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		body = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, adapter.endpoint(pathname), body)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Accept", "application/json")
+	if payload != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	if adapter.config.HubType == "sub2api" {
+		request.Header.Set("x-api-key", adapter.config.APIKey)
+	} else {
+		request.Header.Set("Authorization", "Bearer "+adapter.config.APIKey)
+		request.Header.Set("X-Management-Key", adapter.config.APIKey)
+	}
+	return request, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) endpoint(pathname string) string {
+	parsed, _ := url.Parse(adapter.config.BaseURL)
+	relative, _ := url.Parse(pathname)
+	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/" + strings.TrimLeft(path.Clean("/"+relative.Path), "/")
+	parsed.RawQuery = relative.RawQuery
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
+func (adapter *CustomerHubHTTPAdapter) do(request *http.Request) (*http.Response, []byte, error) {
+	response, err := adapter.client.Do(request)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer response.Body.Close()
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if readErr != nil {
+		return response, nil, readErr
+	}
+	return response, body, nil
+}
+
+func extractHubGroups(body []byte) []CustomerHubGroup {
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return nil
+	}
+	candidates := []any{decoded}
+	if root, ok := decoded.(map[string]any); ok {
+		for _, key := range []string{"data", "groups", "items"} {
+			if value, exists := root[key]; exists {
+				candidates = append(candidates, value)
+				if nested, ok := value.(map[string]any); ok {
+					for _, nestedKey := range []string{"groups", "items"} {
+						if nestedValue, exists := nested[nestedKey]; exists {
+							candidates = append(candidates, nestedValue)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, candidate := range candidates {
+		array, ok := candidate.([]any)
+		if !ok {
+			continue
+		}
+		groups := make([]CustomerHubGroup, 0, len(array))
+		for _, item := range array {
+			object, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			id := intFromAny(object["id"])
+			if id == 0 {
+				id = intFromAny(object["group_id"])
+			}
+			name := stringFromAny(object["name"])
+			if name == "" {
+				name = stringFromAny(object["title"])
+			}
+			if id != 0 || name != "" {
+				groups = append(groups, CustomerHubGroup{ID: id, Name: name})
+			}
+		}
+		return groups
+	}
+	return nil
+}
+
+func sub2ImportName(raw json.RawMessage, item SupplyDeliveryItem) string {
+	_ = raw
+	productName := sanitizeSub2ImportNameSegment(item.ProductName)
+	if productName == "" {
+		productName = "Sub2"
+	}
+	effectiveSeconds := item.EffectiveSeconds
+	if effectiveSeconds <= 0 && !item.ReferenceAt.IsZero() && item.ExpiresAt.After(item.ReferenceAt) {
+		effectiveSeconds = int(item.ExpiresAt.Sub(item.ReferenceAt) / time.Second)
+	}
+	remaining := formatSub2ImportRemaining(effectiveSeconds)
+	workspaceID := strings.TrimSpace(item.WorkspaceID)
+	discriminator := "wmissing"
+	if workspaceID != "" {
+		discriminator = "w" + sha256Hex([]byte(workspaceID))[:16]
+	}
+	return productName + "-" + remaining + "-" + discriminator
+}
+
+func sanitizeSub2ImportNameSegment(value string) string {
+	value = strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
+	value = strings.NewReplacer("/", "-", "\\", "-", "\x00", "").Replace(value)
+	runes := []rune(value)
+	if len(runes) > 48 {
+		value = string(runes[:48])
+	}
+	return strings.Trim(value, " -")
+}
+
+func formatSub2ImportRemaining(seconds int) string {
+	if seconds <= 0 {
+		return "已到期"
+	}
+	hours := seconds / 3600
+	seconds %= 3600
+	minutes := seconds / 60
+	seconds %= 60
+	var builder strings.Builder
+	if hours > 0 {
+		_, _ = fmt.Fprintf(&builder, "%d小时", hours)
+	}
+	if minutes > 0 {
+		_, _ = fmt.Fprintf(&builder, "%d分钟", minutes)
+	}
+	if seconds > 0 {
+		_, _ = fmt.Fprintf(&builder, "%d秒", seconds)
+	}
+	return builder.String()
+}
+
+func sub2ImportReference(name string, body []byte) string {
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err == nil {
+		for _, key := range []string{"id", "account_id", "external_reference"} {
+			if value := stringFromAny(parsed[key]); value != "" {
+				return value
+			}
+		}
+		if data, ok := parsed["data"].(map[string]any); ok {
+			for _, key := range []string{"id", "account_id", "external_reference"} {
+				if value := stringFromAny(data[key]); value != "" {
+					return value
+				}
+			}
+		}
+	}
+	return name
+}
+
+func cpaFilename(raw []byte, item SupplyDeliveryItem) string {
+	var file struct {
+		Email     string `json:"email"`
+		AccountID string `json:"account_id"`
+	}
+	_ = json.Unmarshal(raw, &file)
+	email := strings.TrimSpace(file.Email)
+	if email == "" {
+		email = strings.TrimSpace(item.Email)
+	}
+	if email == "" {
+		email = fmt.Sprintf("item-%04d", item.Ordinal)
+	}
+	shortID := strings.TrimSpace(file.AccountID)
+	if index := strings.Index(shortID, "-"); index > 0 {
+		shortID = shortID[:index]
+	}
+	if shortID != "" {
+		return email + "." + shortID + ".json"
+	}
+	return email + ".json"
+}
+
+func trimHubBody(body []byte, fallback string) string {
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		text = fallback
+	}
+	if len(text) > 300 {
+		text = text[:300]
+	}
+	return text
+}
+
+func intFromAny(value any) int {
+	switch v := value.(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case json.Number:
+		parsed, _ := v.Int64()
+		return int(parsed)
+	case string:
+		var parsed int
+		_, _ = fmt.Sscanf(v, "%d", &parsed)
+		return parsed
+	default:
+		return 0
+	}
+}
+
+func stringFromAny(value any) string {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case fmt.Stringer:
+		return strings.TrimSpace(v.String())
+	default:
+		return ""
+	}
+}
+
+func CPAAuthorizationHeaderForTest(key string) string {
+	return "Bearer " + key
+}
+
+func ExtractCPAArchiveFilesForTest(payload []byte) ([]string, error) {
+	reader, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload)))
+	if err != nil {
+		return nil, err
+	}
+	files := make([]string, 0, len(reader.File))
+	for _, file := range reader.File {
+		files = append(files, file.Name)
+	}
+	return files, nil
+}

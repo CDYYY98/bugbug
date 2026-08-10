@@ -1,0 +1,897 @@
+openapi: 3.0.3
+info:
+  title: Codex Flow Customer API (Deployed)
+  version: "0.1.0-deployed"
+  description: |
+    Machine-readable draft of the **currently deployed** customer surface on
+    https://example.com. Paths use `/api/customer/*` (not `/api/v1`).
+
+    Source of truth for prose: docs/customer-api-and-state-machine.md.
+    This file is an engineering draft, not a signed public contract.
+    Known gaps: no pagination,
+    auto-replenish is shadow-only, no live Hub/Provider fulfillment.
+  contact:
+    name: Codex Flow engineering docs
+servers:
+  - url: https://example.com
+    description: Production
+  - url: http://127.0.0.1:8000
+    description: Local loopback
+tags:
+  - name: public
+  - name: auth
+  - name: catalog
+  - name: pickup
+  - name: credentials
+  - name: settings
+paths:
+  /:
+    get:
+      tags: [public]
+      summary: Customer portal HTML
+      responses:
+        "200":
+          description: HTML workspace shell
+          content:
+            text/html:
+              schema:
+                type: string
+  /api/public/status:
+    get:
+      tags: [public]
+      summary: Public liveness
+      responses:
+        "200":
+          description: Online
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, message]
+                properties:
+                  status:
+                    type: string
+                    example: online
+                  message:
+                    type: string
+  /api/customer/register:
+    post:
+      tags: [auth]
+      summary: Open registration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Created organization + session cookie
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CustomerEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "429":
+          description: Registration rate limited
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 900
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /api/customer/login:
+    post:
+      tags: [auth]
+      summary: Login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Session cookie set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CustomerEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/customer/logout:
+    post:
+      tags: [auth]
+      summary: Logout
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+        - {}
+      responses:
+        "204":
+          description: Session revoked / cookie cleared
+  /api/customer/me:
+    get:
+      tags: [auth]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CustomerEnvelope"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/customer/dashboard:
+    get:
+      tags: [catalog]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Dashboard"
+        "401":
+          $ref: "#/components/responses/Error"
+  /api/customer/products:
+    get:
+      tags: [catalog]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Product"
+  /api/customer/balance:
+    get:
+      tags: [catalog]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Wallet"
+  /api/customer/redeem:
+    post:
+      tags: [catalog]
+      summary: Redeem a one-time balance CDK
+      description: Locks the CDK and wallet in one PostgreSQL transaction. A code can credit only once even under concurrent requests.
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RedeemCodeRequest"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RedeemCodeResult"
+        "409":
+          $ref: "#/components/responses/Error"
+        "410":
+          $ref: "#/components/responses/Error"
+  /api/customer/inventory:
+    get:
+      tags: [catalog]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - name: product
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: quantity
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Inventory"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/customer/pickup/orders:
+    post:
+      tags: [pickup]
+      description: Creates a one-hour reservation hold. A background worker fulfills the oldest waiting order per product when stock arrives; no manual take call is required.
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePickupOrderRequest"
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PickupOrder"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "402":
+          description: Insufficient available balance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Idempotency-Key reused with different product/quantity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /api/customer/pickup/orders/{id}:
+    get:
+      tags: [pickup]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PickupOrder"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/customer/pickup/orders/{id}/take:
+    post:
+      tags: [pickup]
+      description: Backward-compatible idempotent manual trigger. Normal web/API clients may poll the order because automatic fulfillment is enabled.
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: completed (including idempotent repeat)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TakeResult"
+        "202":
+          description: waiting_inventory (transaction rolled back; retry later)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TakeResult"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/customer/pickup/orders/{id}/download:
+    get:
+      tags: [pickup]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [sub2, cpa]
+            default: sub2
+          description: sub2 returns a standard Sub2 JSON document; cpa returns a ZIP containing manifest.json and one CPA auth-file per account.
+      responses:
+        "200":
+          description: Completed order artifact
+          content:
+            application/json:
+              schema:
+                type: object
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /api/customer/pickup/orders/{id}/cancel:
+    post:
+      tags: [pickup]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PickupOrder"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/customer/orders:
+    get:
+      tags: [pickup]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [orders]
+                properties:
+                  orders:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PickupOrder"
+  /api/customer/ledger:
+    get:
+      tags: [pickup]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LedgerEntry"
+  /api/customer/api-credentials:
+    get:
+      tags: [credentials]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [credentials]
+                properties:
+                  credentials:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/APICredential"
+    post:
+      tags: [credentials]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                  maxLength: 64
+      responses:
+        "201":
+          description: Includes one-time token field
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APICredentialCreated"
+  /api/customer/api-credentials/{id}:
+    delete:
+      tags: [credentials]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Revoked
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/customer/settings:
+    get:
+      tags: [settings]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutoReplenishSettings"
+    put:
+      tags: [settings]
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AutoReplenishSettingsWrite"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutoReplenishSettings"
+        "400":
+          $ref: "#/components/responses/Error"
+components:
+  securitySchemes:
+    CustomerSession:
+      type: apiKey
+      in: cookie
+      name: codexflow_customer_session
+    CustomerToken:
+      type: apiKey
+      in: header
+      name: X-Customer-Token
+      description: Alternatively Authorization Bearer cfk_...
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 256
+      description: |
+        Same organization + key + same product/quantity returns the original order.
+        Same key with a different product or quantity returns 409.
+    OrderId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorBody"
+  schemas:
+    ErrorBody:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [account, password, password_confirmation]
+      properties:
+        account:
+          type: string
+          minLength: 3
+          maxLength: 64
+          pattern: "^[A-Za-z0-9._-]+$"
+        password:
+          type: string
+          minLength: 12
+          maxLength: 256
+        password_confirmation:
+          type: string
+          minLength: 12
+          maxLength: 256
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [password]
+      properties:
+        account:
+          type: string
+        email:
+          type: string
+          description: Legacy alias for account
+        password:
+          type: string
+    Customer:
+      type: object
+      properties:
+        organization_id:
+          type: string
+        organization_name:
+          type: string
+        account:
+          type: string
+        display_name:
+          type: string
+        role:
+          type: string
+    CustomerEnvelope:
+      type: object
+      properties:
+        customer:
+          $ref: "#/components/schemas/Customer"
+    Wallet:
+      type: object
+      properties:
+        currency:
+          type: string
+          example: CNY
+        balance_fen:
+          type: integer
+          format: int64
+        held_fen:
+          type: integer
+          format: int64
+        available_fen:
+          type: integer
+          format: int64
+    RedeemCodeRequest:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code:
+          type: string
+          example: CDK-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ
+    RedeemCodeResult:
+      type: object
+      properties:
+        batch_id:
+          type: string
+        amount_fen:
+          type: integer
+          format: int64
+        balance_fen:
+          type: integer
+          format: int64
+        held_fen:
+          type: integer
+          format: int64
+        available_fen:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          example: CNY
+        redeemed_at:
+          type: string
+          format: date-time
+    Product:
+      type: object
+      properties:
+        code:
+          type: string
+        name:
+          type: string
+        fulfillment_kind:
+          type: string
+          enum: [cpa_zip_v1, sub2_bundle_v1]
+        price_fen:
+          type: integer
+          format: int64
+        billing_base_seconds:
+          type: integer
+          description: Full-price lifetime used for remaining-time proportional billing
+          example: 3600
+    Inventory:
+      type: object
+      properties:
+        product:
+          type: string
+        quantity:
+          type: integer
+        available:
+          type: integer
+        missing:
+          type: integer
+        needs_production:
+          type: boolean
+        base_unit_price_fen:
+          type: integer
+          format: int64
+        billing_base_seconds:
+          type: integer
+        estimated_unit_price_fen:
+          type: integer
+          format: int64
+          description: FEFO inventory estimate rounded half-up to fen
+        estimated_total_fen:
+          type: integer
+          format: int64
+        hold_total_fen:
+          type: integer
+          format: int64
+          description: Full-price amount reserved when the order is created
+        minimum_remaining_seconds:
+          type: integer
+        maximum_remaining_seconds:
+          type: integer
+    CreatePickupOrderRequest:
+      type: object
+      additionalProperties: false
+      required: [product, quantity]
+      properties:
+        product:
+          type: string
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 100
+    PickupOrder:
+      type: object
+      properties:
+        order_id:
+          type: string
+        product:
+          type: string
+        quantity:
+          type: integer
+        quoted_total_fen:
+          type: integer
+          format: int64
+        charged_fen:
+          type: integer
+          format: int64
+        released_fen:
+          type: integer
+          format: int64
+        state:
+          type: string
+          enum: [waiting_inventory, ready, completed, cancelled, uncertain]
+        created_at:
+          type: string
+          format: date-time
+        reservation_expires_at:
+          type: string
+          format: date-time
+          description: One-hour lock deadline. If stock is still unavailable, the worker cancels the order and releases the hold.
+    TakeResult:
+      type: object
+      properties:
+        order:
+          $ref: "#/components/schemas/PickupOrder"
+        status:
+          type: string
+          enum: [completed, waiting_inventory, ready]
+        charged_fen:
+          type: integer
+          format: int64
+        released_fen:
+          type: integer
+          format: int64
+        artifact:
+          type: object
+          description: Order-scoped metadata only; no unit_id or supply email
+          additionalProperties: true
+        storage_state:
+          type: string
+          enum: [inline, pending, ready, failed]
+        download_url:
+          type: string
+          description: 1h R2 presigned URL for AES-GCM ciphertext
+        download_expires_at:
+          type: string
+          format: date-time
+        retry_after_seconds:
+          type: integer
+        message:
+          type: string
+    LedgerEntry:
+      type: object
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [hold, capture, release, adjustment]
+        amount_fen:
+          type: integer
+          format: int64
+        note:
+          type: string
+        order_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    APICredential:
+      type: object
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        prefix:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+    APICredentialCreated:
+      allOf:
+        - $ref: "#/components/schemas/APICredential"
+        - type: object
+          properties:
+            token:
+              type: string
+              description: One-time plaintext cfk_ token
+    AutoReplenishSettings:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        product_code:
+          type: string
+        low_watermark:
+          type: integer
+        replenish_limit:
+          type: integer
+        replenish_on_eta:
+          type: boolean
+        forecast_lead_minutes:
+          type: integer
+        replenish_on_schedule:
+          type: boolean
+        schedule_interval_minutes:
+          type: integer
+        schedule_quantity:
+          type: integer
+        poll_interval_seconds:
+          type: integer
+        policy_state:
+          type: string
+        last_trigger_reason:
+          type: string
+        last_evaluated_at:
+          type: string
+          format: date-time
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+        execution_mode:
+          type: string
+          example: shadow
+        execution_note:
+          type: string
+    AutoReplenishSettingsWrite:
+      type: object
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+        product_code:
+          type: string
+        low_watermark:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        replenish_limit:
+          type: integer
+          minimum: 1
+          maximum: 500
+        replenish_on_eta:
+          type: boolean
+        forecast_lead_minutes:
+          type: integer
+          minimum: 1
+          maximum: 1440
+        replenish_on_schedule:
+          type: boolean
+        schedule_interval_minutes:
+          type: integer
+          minimum: 5
+          maximum: 10080
+        schedule_quantity:
+          type: integer
+          minimum: 1
+          maximum: 500
+        poll_interval_seconds:
+          type: integer
+          minimum: 5
+          maximum: 3600
+    Dashboard:
+      type: object
+      properties:
+        customer:
+          $ref: "#/components/schemas/Customer"
+        wallet:
+          $ref: "#/components/schemas/Wallet"
+        products:
+          type: array
+          items:
+            $ref: "#/components/schemas/Product"
+        auto_replenish:
+          $ref: "#/components/schemas/AutoReplenishSettings"
+        orders:
+          type: array
+          items:
+            $ref: "#/components/schemas/PickupOrder"
+        ledger:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerEntry"

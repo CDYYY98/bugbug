@@ -1,0 +1,197 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context, principal CustomerPrincipal, now time.Time) (CustomerAutoReplenishSettings, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
+		return CustomerAutoReplenishSettings{}, errors.New("customer repository is not initialized")
+	}
+	settings := defaultCustomerAutoReplenishSettings(now)
+	err := repository.database.pool.QueryRow(ctx, `
+		SELECT settings.enabled, settings.product_code, settings.low_watermark, settings.replenish_limit,
+		       settings.replenish_on_eta, settings.forecast_lead_minutes,
+		       settings.replenish_on_schedule, settings.schedule_interval_minutes,
+		       settings.schedule_quantity, settings.poll_interval_seconds,
+		       settings.policy_state, settings.last_trigger_reason, settings.last_evaluated_at,
+		       settings.updated_at, settings.execution_mode, COALESCE(hub.public_id, ''),
+		       settings.auto_push_enabled, settings.target_watermark, settings.cooldown_minutes,
+		       settings.max_budget_fen, settings.last_hub_available,
+		       COALESCE(settings.last_order_public_id, ''), settings.last_execution_at,
+		       settings.next_evaluation_at, settings.last_error
+		FROM customer_auto_replenish_settings settings
+		LEFT JOIN customer_hub_connections hub ON hub.id = settings.hub_connection_id
+		WHERE settings.organization_id = $1`, principal.OrganizationID).Scan(
+		&settings.Enabled, &settings.ProductCode, &settings.LowWatermark, &settings.ReplenishLimit,
+		&settings.ReplenishOnETA, &settings.ForecastLeadMinutes,
+		&settings.ReplenishOnSchedule, &settings.ScheduleIntervalMinutes,
+		&settings.ScheduleQuantity, &settings.PollIntervalSeconds,
+		&settings.PolicyState, &settings.LastTriggerReason, &settings.LastEvaluatedAt,
+		&settings.UpdatedAt, &settings.ExecutionMode, &settings.HubID,
+		&settings.LivePush, &settings.TargetWatermark, &settings.CooldownMinutes,
+		&settings.MaxBudgetFen, &settings.LastHubAvailable, &settings.LastOrderID,
+		&settings.LastExecutionAt, &settings.NextEvaluationAt, &settings.LastError,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		settings.ExecutionNote = autoReplenishExecutionNote(settings)
+		return settings, nil
+	}
+	if err != nil {
+		return CustomerAutoReplenishSettings{}, fmt.Errorf("load auto replenish settings: %w", err)
+	}
+	settings.ExecutionNote = autoReplenishExecutionNote(settings)
+	return settings, nil
+}
+
+func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Context, principal CustomerPrincipal, input CustomerAutoReplenishSettings, now time.Time) (CustomerAutoReplenishSettings, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
+		return CustomerAutoReplenishSettings{}, errors.New("customer repository is not initialized")
+	}
+	settings, err := normalizeAutoReplenishSettings(input, now)
+	if err != nil {
+		return CustomerAutoReplenishSettings{}, err
+	}
+	if settings.ProductCode != "" {
+		var enabled bool
+		if err := repository.database.pool.QueryRow(ctx, `SELECT enabled FROM customer_products WHERE code = $1`, settings.ProductCode).Scan(&enabled); err != nil || !enabled {
+			return CustomerAutoReplenishSettings{}, ErrCustomerSettings
+		}
+	}
+	var hubConnectionID *string
+	if settings.HubID != "" {
+		var internalID string
+		if err := repository.database.pool.QueryRow(ctx, `
+			SELECT id FROM customer_hub_connections
+			WHERE public_id = $1 AND organization_id = $2`, settings.HubID, principal.OrganizationID).Scan(&internalID); err != nil {
+			return CustomerAutoReplenishSettings{}, ErrCustomerSettings
+		}
+		hubConnectionID = &internalID
+	}
+
+	if settings.Enabled {
+		settings.PolicyState = "monitoring"
+		settings.LastTriggerReason = "settings_saved_" + settings.ExecutionMode
+	} else {
+		settings.PolicyState = "disabled"
+		settings.LastTriggerReason = "disabled_by_customer"
+	}
+	evaluatedAt := now.UTC()
+	settings.LastEvaluatedAt = &evaluatedAt
+	settings.UpdatedAt = now.UTC()
+	settings.NextEvaluationAt = &evaluatedAt
+	if _, err := repository.database.pool.Exec(ctx, `
+		INSERT INTO customer_auto_replenish_settings(
+			organization_id, enabled, product_code, low_watermark, replenish_limit,
+			replenish_on_eta, forecast_lead_minutes, replenish_on_schedule,
+			schedule_interval_minutes, schedule_quantity, poll_interval_seconds,
+			policy_state, last_trigger_reason, last_evaluated_at, updated_at, version,
+			execution_mode, hub_connection_id, auto_push_enabled, target_watermark,
+			cooldown_minutes, max_budget_fen, next_evaluation_at, last_error
+		) VALUES (
+			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,1,
+			$16,$17,$18,$19,$20,$21,$22,''
+		)
+		ON CONFLICT (organization_id) DO UPDATE SET
+			enabled = EXCLUDED.enabled,
+			product_code = EXCLUDED.product_code,
+			low_watermark = EXCLUDED.low_watermark,
+			replenish_limit = EXCLUDED.replenish_limit,
+			replenish_on_eta = EXCLUDED.replenish_on_eta,
+			forecast_lead_minutes = EXCLUDED.forecast_lead_minutes,
+			replenish_on_schedule = EXCLUDED.replenish_on_schedule,
+			schedule_interval_minutes = EXCLUDED.schedule_interval_minutes,
+			schedule_quantity = EXCLUDED.schedule_quantity,
+			poll_interval_seconds = EXCLUDED.poll_interval_seconds,
+			policy_state = EXCLUDED.policy_state,
+			last_trigger_reason = EXCLUDED.last_trigger_reason,
+			last_evaluated_at = EXCLUDED.last_evaluated_at,
+			execution_mode = EXCLUDED.execution_mode,
+			hub_connection_id = EXCLUDED.hub_connection_id,
+			auto_push_enabled = EXCLUDED.auto_push_enabled,
+			target_watermark = EXCLUDED.target_watermark,
+			cooldown_minutes = EXCLUDED.cooldown_minutes,
+			max_budget_fen = EXCLUDED.max_budget_fen,
+			next_evaluation_at = EXCLUDED.next_evaluation_at,
+			last_error = '',
+			updated_at = EXCLUDED.updated_at,
+			version = customer_auto_replenish_settings.version + 1`,
+		principal.OrganizationID, settings.Enabled, settings.ProductCode,
+		settings.LowWatermark, settings.ReplenishLimit, settings.ReplenishOnETA,
+		settings.ForecastLeadMinutes, settings.ReplenishOnSchedule,
+		settings.ScheduleIntervalMinutes, settings.ScheduleQuantity,
+		settings.PollIntervalSeconds, settings.PolicyState,
+		settings.LastTriggerReason, settings.LastEvaluatedAt, settings.UpdatedAt,
+		settings.ExecutionMode, hubConnectionID, settings.LivePush,
+		settings.TargetWatermark, settings.CooldownMinutes,
+		settings.MaxBudgetFen, settings.NextEvaluationAt,
+	); err != nil {
+		return CustomerAutoReplenishSettings{}, fmt.Errorf("save auto replenish settings: %w", err)
+	}
+	return repository.AutoReplenishSettings(ctx, principal, now)
+}
+
+func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now time.Time) (CustomerAutoReplenishSettings, error) {
+	settings := defaultCustomerAutoReplenishSettings(now)
+	settings.Enabled = input.Enabled
+	settings.ProductCode = strings.ToLower(strings.TrimSpace(input.ProductCode))
+	settings.LowWatermark = input.LowWatermark
+	settings.ReplenishLimit = input.ReplenishLimit
+	settings.ReplenishOnETA = input.ReplenishOnETA
+	settings.ForecastLeadMinutes = input.ForecastLeadMinutes
+	settings.ReplenishOnSchedule = input.ReplenishOnSchedule
+	settings.ScheduleIntervalMinutes = input.ScheduleIntervalMinutes
+	settings.ScheduleQuantity = input.ScheduleQuantity
+	settings.PollIntervalSeconds = input.PollIntervalSeconds
+	settings.ExecutionMode = strings.ToLower(strings.TrimSpace(input.ExecutionMode))
+	if settings.ExecutionMode == "" {
+		settings.ExecutionMode = "shadow"
+	}
+	settings.HubID = strings.TrimSpace(input.HubID)
+	settings.LivePush = input.LivePush
+	settings.TargetWatermark = input.TargetWatermark
+	settings.CooldownMinutes = input.CooldownMinutes
+	settings.MaxBudgetFen = input.MaxBudgetFen
+	if settings.TargetWatermark == 0 {
+		settings.TargetWatermark = max(settings.LowWatermark+1, 5)
+	}
+	if settings.CooldownMinutes == 0 {
+		settings.CooldownMinutes = 15
+	}
+	if settings.LowWatermark < 0 || settings.LowWatermark > 999 ||
+		settings.ReplenishLimit < 1 || settings.ReplenishLimit > 500 ||
+		settings.ForecastLeadMinutes < 1 || settings.ForecastLeadMinutes > 1440 ||
+		settings.ScheduleIntervalMinutes < 5 || settings.ScheduleIntervalMinutes > 10080 ||
+		settings.ScheduleQuantity < 1 || settings.ScheduleQuantity > 500 ||
+		settings.PollIntervalSeconds < 5 || settings.PollIntervalSeconds > 3600 ||
+		settings.TargetWatermark <= settings.LowWatermark || settings.TargetWatermark > 1000 ||
+		settings.CooldownMinutes < 1 || settings.CooldownMinutes > 10080 ||
+		settings.MaxBudgetFen < 0 ||
+		(settings.ExecutionMode != "shadow" && settings.ExecutionMode != "live") {
+		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
+	}
+	if settings.Enabled && (settings.ProductCode == "" || (!settings.ReplenishOnETA && !settings.ReplenishOnSchedule)) {
+		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
+	}
+	if settings.Enabled && settings.ExecutionMode == "live" {
+		if settings.HubID == "" || !settings.LivePush || settings.MaxBudgetFen <= 0 ||
+			settings.ReplenishLimit > 100 || settings.ScheduleQuantity > 100 {
+			return CustomerAutoReplenishSettings{}, ErrCustomerSettings
+		}
+	}
+	settings.ExecutionNote = autoReplenishExecutionNote(settings)
+	return settings, nil
+}
+
+func autoReplenishExecutionNote(settings CustomerAutoReplenishSettings) string {
+	if settings.ExecutionMode == "live" {
+		return "实时模式已启用：系统会监测绑定 Hub，按单次预算锁款下单，库存履约后自动推送。"
+	}
+	return "影子模式只评估并记录触发条件，不创建订单、不锁款、不访问外部 Hub。"
+}

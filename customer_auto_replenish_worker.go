@@ -1,0 +1,43 @@
+package main
+
+import (
+	"context"
+	"log"
+	"time"
+)
+
+func (s *Server) runShadowAutoReplenishWorker() {
+	if s == nil || s.customers == nil {
+		return
+	}
+	// The worker name is kept for compatibility with existing startup wiring;
+	// it now drives both shadow evaluations and the live execution state machine.
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	lastShadow := time.Time{}
+	for range ticker.C {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		now := time.Now().UTC()
+		if _, err := s.customers.ProcessAutoReplenishRound(ctx, now, 50, nil); err != nil {
+			log.Printf("live auto-replenish execute: %v", err)
+		}
+		if lastShadow.IsZero() || now.Sub(lastShadow) >= time.Minute {
+			items, err := s.customers.EvaluateAllAutoReplenishShadow(ctx, now, 50)
+			if err != nil {
+				log.Printf("shadow auto-replenish evaluate: %v", err)
+			} else {
+				triggered := 0
+				for _, item := range items {
+					if item.WouldTrigger {
+						triggered++
+					}
+				}
+				if len(items) > 0 {
+					log.Printf("shadow auto-replenish: evaluated=%d would_trigger=%d", len(items), triggered)
+				}
+			}
+			lastShadow = now
+		}
+		cancel()
+	}
+}

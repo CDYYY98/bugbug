@@ -1,0 +1,1011 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const customerSessionCookie = "codexflow_customer_session"
+
+type customerLoginRequest struct {
+	Account  string `json:"account"`
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type adminCreateCustomerRequest struct {
+	OrganizationName string `json:"organization_name"`
+	Email            string `json:"email"`
+	DisplayName      string `json:"display_name"`
+	Password         string `json:"password"`
+}
+
+type customerPickupOrderRequest struct {
+	Product  string `json:"product"`
+	Quantity int    `json:"quantity"`
+}
+
+type customerAPICredentialRequest struct {
+	Label string `json:"label"`
+}
+
+type customerSettingsRequest struct {
+	Enabled                 *bool   `json:"enabled"`
+	ProductCode             *string `json:"product_code"`
+	LowWatermark            *int    `json:"low_watermark"`
+	ReplenishLimit          *int    `json:"replenish_limit"`
+	ReplenishOnETA          *bool   `json:"replenish_on_eta"`
+	ForecastLeadMinutes     *int    `json:"forecast_lead_minutes"`
+	ReplenishOnSchedule     *bool   `json:"replenish_on_schedule"`
+	ScheduleIntervalMinutes *int    `json:"schedule_interval_minutes"`
+	ScheduleQuantity        *int    `json:"schedule_quantity"`
+	PollIntervalSeconds     *int    `json:"poll_interval_seconds"`
+	ExecutionMode           *string `json:"execution_mode"`
+	HubID                   *string `json:"hub_id"`
+	LivePush                *bool   `json:"live_push"`
+	TargetWatermark         *int    `json:"target_watermark"`
+	CooldownMinutes         *int    `json:"cooldown_minutes"`
+	MaxBudgetFen            *int64  `json:"max_budget_fen"`
+}
+
+func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCustomerRepository(w) {
+		return
+	}
+	request, ok := decodeCustomerJSON[customerLoginRequest](w, r)
+	if !ok {
+		return
+	}
+	account := request.Account
+	if account == "" {
+		account = request.Email
+	}
+	principal, err := s.customers.Authenticate(r.Context(), account, request.Password)
+	if err != nil {
+		if errors.Is(err, ErrCustomerCredentials) {
+			writeError(w, errors.New("邮箱或密码错误"), http.StatusUnauthorized)
+			return
+		}
+		writeError(w, errors.New("登录服务暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	token, err := s.customers.CreateSession(r.Context(), principal, time.Now())
+	if err != nil {
+		writeError(w, errors.New("无法创建登录会话"), http.StatusServiceUnavailable)
+		return
+	}
+	setCustomerSessionCookie(w, token, customerSessionLifetime)
+	writeJSON(w, map[string]any{"customer": principal}, http.StatusOK)
+}
+
+func (s *Server) customerLogout(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCustomerRepository(w) {
+		return
+	}
+	if token, err := customerSessionToken(r); err == nil {
+		if err := s.customers.RevokeSession(r.Context(), token, time.Now()); err != nil {
+			writeError(w, errors.New("无法注销会话"), http.StatusServiceUnavailable)
+			return
+		}
+	}
+	setCustomerSessionCookie(w, "", -time.Hour)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) customerMe(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, map[string]any{"customer": principal}, http.StatusOK)
+}
+
+func (s *Server) customerDashboard(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	dashboard, err := s.customers.Dashboard(r.Context(), principal)
+	if err != nil {
+		writeError(w, errors.New("客户数据暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, dashboard, http.StatusOK)
+}
+
+func (s *Server) customerProducts(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	dashboard, err := s.customers.Dashboard(r.Context(), principal)
+	if err != nil {
+		writeError(w, errors.New("商品目录暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, dashboard.Products, http.StatusOK)
+}
+
+func (s *Server) customerInventory(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCustomerSession(w, r); !ok {
+		return
+	}
+	quantity, err := strconv.Atoi(r.URL.Query().Get("quantity"))
+	if err != nil {
+		writeError(w, errors.New("数量无效"), http.StatusBadRequest)
+		return
+	}
+	inventory, err := s.customers.PickupInventory(r.Context(), r.URL.Query().Get("product"), quantity, time.Now())
+	if err != nil {
+		writeError(w, errors.New("商品不可用"), http.StatusNotFound)
+		return
+	}
+	writeJSON(w, inventory, http.StatusOK)
+}
+
+func (s *Server) customerCreatePickupOrder(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	request, ok := decodeCustomerJSON[customerPickupOrderRequest](w, r)
+	if !ok {
+		return
+	}
+	order, err := s.customers.CreatePickupOrder(r.Context(), principal, request.Product, request.Quantity, r.Header.Get("Idempotency-Key"), time.Now())
+	if errors.Is(err, ErrPickupBalance) {
+		writeError(w, errors.New("可用余额不足"), http.StatusPaymentRequired)
+		return
+	}
+	if errors.Is(err, ErrPickupIdempotencyConflict) {
+		writeError(w, errors.New("幂等键已用于不同订单内容"), http.StatusConflict)
+		return
+	}
+	if errors.Is(err, ErrPickupProduct) {
+		writeError(w, errors.New("订单参数无效"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法创建提货订单"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, order, http.StatusCreated)
+}
+
+func (s *Server) customerPickupOrder(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	order, err := s.customers.PickupOrder(r.Context(), principal, r.PathValue("id"))
+	if errors.Is(err, ErrPickupNotFound) {
+		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("订单数据暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, order, http.StatusOK)
+}
+
+func (s *Server) customerTakePickupOrder(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	result, err := s.customers.TakePickupOrder(r.Context(), principal, r.PathValue("id"), time.Now())
+	if errors.Is(err, ErrPickupNotFound) {
+		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrPickupBalance) {
+		writeError(w, errors.New("可用余额不足，原锁款可能已过期"), http.StatusPaymentRequired)
+		return
+	}
+	if errors.Is(err, ErrPickupReservationExpired) {
+		writeError(w, errors.New("订单锁款已过期，冻结金额已释放，请重新下单"), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	if result.Status == "waiting_inventory" || result.Status == "ready" && result.Artifact == nil && result.RetryAfterSeconds > 0 {
+		writeJSON(w, result, http.StatusAccepted)
+		return
+	}
+	writeJSON(w, result, http.StatusOK)
+}
+
+func (s *Server) customerCancelPickupOrder(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	order, err := s.customers.CancelPickupOrder(r.Context(), principal, r.PathValue("id"), time.Now())
+	if errors.Is(err, ErrPickupNotFound) {
+		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, order, http.StatusOK)
+}
+
+func (s *Server) customerDownloadPickupOrder(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	format, err := normalizePickupDownloadFormat(r.URL.Query().Get("format"))
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	filename, contentType, payload, err := s.customers.DownloadPickupArtifact(r.Context(), principal, r.PathValue("id"), format, time.Now())
+	if errors.Is(err, ErrPickupNotFound) {
+		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrPickupNotReady) {
+		writeError(w, errors.New("订单尚未完成，暂不可下载"), http.StatusConflict)
+		return
+	}
+	if errors.Is(err, ErrPickupArtifact) || errors.Is(err, ErrPickupPushUnsupported) {
+		writeError(w, errors.New("该订单没有可用的下载文件"), http.StatusUnprocessableEntity)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("下载文件暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+func (s *Server) customerPushPickupOrder(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	var request struct {
+		HubID string `json:"hub_id"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || strings.TrimSpace(request.HubID) == "" {
+		writeError(w, errors.New("请选择要推送的 Hub"), http.StatusBadRequest)
+		return
+	}
+	result, err := s.customers.PushPickupOrderToHub(r.Context(), principal, r.PathValue("id"), request.HubID, time.Now(), nil)
+	if errors.Is(err, ErrPickupNotFound) || errors.Is(err, ErrHubNotFound) {
+		writeError(w, errors.New("订单或 Hub 不存在"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrPickupNotReady) {
+		writeError(w, errors.New("订单尚未完成，暂不可推送"), http.StatusConflict)
+		return
+	}
+	if errors.Is(err, ErrPickupPushDisabled) {
+		writeError(w, errors.New("服务器尚未启用 Hub 出站推送"), http.StatusServiceUnavailable)
+		return
+	}
+	if errors.Is(err, ErrPickupPushUnsupported) || errors.Is(err, ErrCustomerHub) || errors.Is(err, ErrPickupArtifact) {
+		writeError(w, errors.New("该订单或 Hub 不支持 Sub2/CPA 推送"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("推送入池暂时失败"), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, result, http.StatusOK)
+}
+
+func (s *Server) customerListOrders(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			limit = parsed
+		}
+	}
+	page, err := s.customers.ListPickupOrders(r.Context(), principal, limit, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeError(w, errors.New("订单列表暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"orders": page.Items, "next_cursor": page.NextCursor, "limit": page.Limit}, http.StatusOK)
+}
+
+func (s *Server) customerListLedger(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			limit = parsed
+		}
+	}
+	page, err := s.customers.ListLedger(r.Context(), principal, limit, r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeError(w, errors.New("账本暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"entries": page.Items, "next_cursor": page.NextCursor, "limit": page.Limit}, http.StatusOK)
+}
+
+func (s *Server) adminListProducts(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCustomerRepository(w) {
+		return
+	}
+	products, err := s.customers.ListAllProducts(r.Context())
+	if err != nil {
+		writeError(w, errors.New("商品列表暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, products, http.StatusOK)
+}
+
+func (s *Server) adminUpsertProduct(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCustomerRepository(w) {
+		return
+	}
+	request, ok := decodeCustomerJSON[AdminProductInput](w, r)
+	if !ok {
+		return
+	}
+	product, err := s.customers.UpsertProduct(r.Context(), request, time.Now())
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, product, http.StatusOK)
+}
+
+func (s *Server) adminTopupWallet(w http.ResponseWriter, r *http.Request) {
+	// Compatibility path: create a dual-control request instead of immediate credit.
+	s.adminRequestTopup(w, r)
+}
+
+func (s *Server) adminDirectTopupWallet(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	if !actor.can(adminRoleAdmin) {
+		writeError(w, errors.New("仅 admin 可直充；普通加款请走双人审批"), http.StatusForbidden)
+		return
+	}
+	request, ok := decodeCustomerJSON[AdminTopupInput](w, r)
+	if !ok {
+		return
+	}
+	wallet, err := s.customers.AdminTopup(r.Context(), request, time.Now())
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	_ = s.customers.WriteAdminAudit(r.Context(), actor.Username, "finance.topup.direct", "wallet", request.Account, map[string]any{
+		"amount_fen":      request.AmountFen,
+		"organization_id": request.OrganizationPublicID,
+		"note":            request.Note,
+	}, time.Now())
+	writeJSON(w, wallet, http.StatusOK)
+}
+
+func (s *Server) adminActor(w http.ResponseWriter, r *http.Request) (AdminActor, bool) {
+	if !s.requireCustomerRepository(w) {
+		return AdminActor{}, false
+	}
+	if token := adminAPITokenFromRequest(r); token != "" {
+		actor, err := s.customers.ResolveAdminAPIToken(r.Context(), token, time.Now())
+		if err != nil || actor.Username == "" || actor.Scope != adminCredentialScopeAdmin {
+			writeError(w, errors.New("运营身份解析失败"), http.StatusUnauthorized)
+			return AdminActor{}, false
+		}
+		return actor, true
+	}
+	actor, ok := s.auth.actorFrom(r)
+	if !ok || actor.Username == "" {
+		writeError(w, errors.New("运营身份解析失败"), http.StatusServiceUnavailable)
+		return AdminActor{}, false
+	}
+	return actor, true
+}
+
+type adminMeResponse struct {
+	Username  string `json:"username"`
+	Role      string `json:"role"`
+	CanSupply bool   `json:"can_supply"`
+}
+
+func (s *Server) adminMe(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, adminMeResponse{
+		Username:  actor.Username,
+		Role:      strings.ToLower(strings.TrimSpace(actor.Role)),
+		CanSupply: actor.can(adminRoleOperator),
+	}, http.StatusOK)
+}
+
+func (s *Server) adminRequestTopup(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	request, ok := decodeCustomerJSON[AdminTopupInput](w, r)
+	if !ok {
+		return
+	}
+	approval, err := s.customers.RequestWalletTopup(r.Context(), actor, request, time.Now())
+	if errors.Is(err, ErrAdminForbidden) {
+		writeError(w, errors.New("无加款申请权限"), http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"approval": approval,
+		"message":  "加款已进入双人审批，需另一 finance/admin 账号 approve 后入账",
+	}, http.StatusAccepted)
+}
+
+func (s *Server) adminListFinanceApprovals(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.adminActor(w, r); !ok {
+		return
+	}
+	items, err := s.customers.ListFinanceApprovals(r.Context(), 50)
+	if err != nil {
+		writeError(w, errors.New("审批列表暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"approvals": items}, http.StatusOK)
+}
+
+func (s *Server) adminDecideFinanceApproval(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Decision string `json:"decision"`
+		Note     string `json:"note"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeError(w, errors.New("请求体无效"), http.StatusBadRequest)
+		return
+	}
+	approval, wallet, err := s.customers.DecideFinanceApproval(r.Context(), actor, r.PathValue("id"), body.Decision, body.Note, time.Now())
+	if errors.Is(err, ErrAdminForbidden) {
+		writeError(w, errors.New("无审批权限"), http.StatusForbidden)
+		return
+	}
+	if errors.Is(err, ErrFinanceSelfApprove) {
+		writeError(w, errors.New("申请人不能审批自己的加款"), http.StatusConflict)
+		return
+	}
+	if errors.Is(err, ErrFinanceApprovalNotFound) {
+		writeError(w, errors.New("审批单不存在"), http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]any{"approval": approval, "wallet": wallet}, http.StatusOK)
+}
+
+func (s *Server) adminUpsertOperator(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+		Role     string `json:"role"`
+		Password string `json:"password"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	if err := decoder.Decode(&body); err != nil {
+		writeError(w, errors.New("请求体无效"), http.StatusBadRequest)
+		return
+	}
+	err := s.customers.UpsertAdminOperator(r.Context(), actor, body.Username, body.Role, body.Password, time.Now())
+	if errors.Is(err, ErrAdminForbidden) {
+		writeError(w, errors.New("仅 admin 可管理运营账号"), http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"username": strings.ToLower(strings.TrimSpace(body.Username)),
+		"role":     strings.ToLower(strings.TrimSpace(body.Role)),
+	}, http.StatusOK)
+}
+
+func (s *Server) adminListAudit(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.adminActor(w, r); !ok {
+		return
+	}
+	items, err := s.customers.ListAdminAudit(r.Context(), 100)
+	if err != nil {
+		writeError(w, errors.New("审计列表暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"events": items}, http.StatusOK)
+}
+
+func (s *Server) adminProcessOutbox(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.adminActor(w, r); !ok {
+		return
+	}
+	processed := 0
+	var lastErr error
+	for i := 0; i < 20; i++ {
+		ok, err := s.customers.ProcessCommerceOutboxOnce(r.Context(), time.Now())
+		if err != nil {
+			lastErr = err
+			break
+		}
+		if !ok {
+			break
+		}
+		processed++
+	}
+	payload := map[string]any{"processed": processed}
+	if lastErr != nil {
+		payload["error"] = lastErr.Error()
+		writeJSON(w, payload, http.StatusAccepted)
+		return
+	}
+	writeJSON(w, payload, http.StatusOK)
+}
+
+func (s *Server) adminListAPIKeys(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.customers.ListAdminAPICredentials(r.Context(), actor)
+	if errors.Is(err, ErrAdminForbidden) {
+		writeError(w, errors.New("仅 admin 可查看 Admin API Key"), http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("Admin API Key 列表暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"keys": items}, http.StatusOK)
+}
+
+func (s *Server) adminCreateAPIKey(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		OperatorUsername string `json:"operator_username"`
+		KeyName          string `json:"key_name"`
+		Label            string `json:"label"`
+		Role             string `json:"role"`
+		Scope            string `json:"scope"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	if err := decoder.Decode(&body); err != nil {
+		writeError(w, errors.New("请求体无效"), http.StatusBadRequest)
+		return
+	}
+	keyName, err := normalizeAdminAPIKeyName(body.KeyName, body.Label)
+	if err != nil {
+		writeError(w, errors.New("Admin API Key 名称无效"), http.StatusBadRequest)
+		return
+	}
+	created, err := s.customers.CreateAdminAPICredential(r.Context(), actor, body.OperatorUsername, keyName, body.Role, body.Scope, time.Now())
+	if errors.Is(err, ErrAdminForbidden) {
+		writeError(w, errors.New("仅 admin 可创建或轮换 Admin API Key"), http.StatusForbidden)
+		return
+	}
+	if errors.Is(err, ErrAdminAPICredential) {
+		writeError(w, errors.New("Admin API Key 参数无效"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法创建 Admin API Key"), http.StatusServiceUnavailable)
+		return
+	}
+	_ = s.customers.WriteAdminAudit(r.Context(), actor.Username, "admin_api_key.create", "admin_api_credentials", created.ID, map[string]any{
+		"key_name":          created.KeyName,
+		"label":             created.Label,
+		"role":              created.Role,
+		"scope":             created.Scope,
+		"operator_username": created.OperatorUsername,
+		"created_by":        created.CreatedBy,
+		"prefix":            created.Prefix,
+	}, time.Now())
+	writeJSON(w, created, http.StatusCreated)
+}
+
+func (s *Server) adminRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	credentialID := r.PathValue("id")
+	if err := s.customers.RevokeAdminAPICredential(r.Context(), actor, credentialID, time.Now()); err != nil {
+		if errors.Is(err, ErrAdminForbidden) {
+			writeError(w, errors.New("仅 admin 可撤销 Admin API Key"), http.StatusForbidden)
+			return
+		}
+		if errors.Is(err, ErrAdminAPICredential) {
+			writeError(w, errors.New("Admin API Key 不存在或已撤销"), http.StatusNotFound)
+			return
+		}
+		writeError(w, errors.New("无法撤销 Admin API Key"), http.StatusServiceUnavailable)
+		return
+	}
+	_ = s.customers.WriteAdminAudit(r.Context(), actor.Username, "admin_api_key.revoke", "admin_api_credentials", credentialID, nil, time.Now())
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) adminSeedInventory(w http.ResponseWriter, r *http.Request) {
+	writeError(w, errors.New("测试库存注入接口已停用；owned.invalid 占位库存不可交付，请通过账号供货上传真实 team-sub2 JSON"), http.StatusGone)
+}
+
+func (s *Server) adminCreateCustomer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCustomerRepository(w) {
+		return
+	}
+	request, ok := decodeCustomerJSON[adminCreateCustomerRequest](w, r)
+	if !ok {
+		return
+	}
+	principal, err := s.customers.CreateCustomer(r.Context(), CreateCustomerInput{
+		OrganizationName: request.OrganizationName,
+		Email:            request.Email,
+		DisplayName:      request.DisplayName,
+		Password:         request.Password,
+	}, time.Now())
+	if err != nil {
+		if strings.Contains(err.Error(), "duplicate key") {
+			writeError(w, errors.New("该客户邮箱已存在"), http.StatusConflict)
+			return
+		}
+		writeError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]any{"customer": principal}, http.StatusCreated)
+}
+
+func (s *Server) customerBalance(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	dashboard, err := s.customers.Dashboard(r.Context(), principal)
+	if err != nil {
+		writeError(w, errors.New("余额暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, dashboard.Wallet, http.StatusOK)
+}
+
+func (s *Server) customerGetSettings(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	settings, err := s.customers.AutoReplenishSettings(r.Context(), principal, time.Now())
+	if err != nil {
+		writeError(w, errors.New("策略暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, settings, http.StatusOK)
+}
+
+func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	request, ok := decodeCustomerJSON[customerSettingsRequest](w, r)
+	if !ok {
+		return
+	}
+	current, err := s.customers.AutoReplenishSettings(r.Context(), principal, time.Now())
+	if err != nil {
+		writeError(w, errors.New("策略暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	if request.Enabled != nil {
+		current.Enabled = *request.Enabled
+	}
+	if request.ProductCode != nil {
+		current.ProductCode = *request.ProductCode
+	}
+	if request.LowWatermark != nil {
+		current.LowWatermark = *request.LowWatermark
+	}
+	if request.ReplenishLimit != nil {
+		current.ReplenishLimit = *request.ReplenishLimit
+	}
+	if request.ReplenishOnETA != nil {
+		current.ReplenishOnETA = *request.ReplenishOnETA
+	}
+	if request.ForecastLeadMinutes != nil {
+		current.ForecastLeadMinutes = *request.ForecastLeadMinutes
+	}
+	if request.ReplenishOnSchedule != nil {
+		current.ReplenishOnSchedule = *request.ReplenishOnSchedule
+	}
+	if request.ScheduleIntervalMinutes != nil {
+		current.ScheduleIntervalMinutes = *request.ScheduleIntervalMinutes
+	}
+	if request.ScheduleQuantity != nil {
+		current.ScheduleQuantity = *request.ScheduleQuantity
+	}
+	if request.PollIntervalSeconds != nil {
+		current.PollIntervalSeconds = *request.PollIntervalSeconds
+	}
+	if request.ExecutionMode != nil {
+		current.ExecutionMode = *request.ExecutionMode
+	}
+	if request.HubID != nil {
+		current.HubID = *request.HubID
+	}
+	if request.LivePush != nil {
+		current.LivePush = *request.LivePush
+	}
+	if request.TargetWatermark != nil {
+		current.TargetWatermark = *request.TargetWatermark
+	}
+	if request.CooldownMinutes != nil {
+		current.CooldownMinutes = *request.CooldownMinutes
+	}
+	if request.MaxBudgetFen != nil {
+		current.MaxBudgetFen = *request.MaxBudgetFen
+	}
+	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
+	if errors.Is(err, ErrCustomerSettings) {
+		writeError(w, errors.New("策略参数无效：启用时需选择商品，并至少开启一个触发条件"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法保存策略"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, saved, http.StatusOK)
+}
+
+func (s *Server) customerListAPICredentials(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.customers.ListAPICredentials(r.Context(), principal)
+	if err != nil {
+		writeError(w, errors.New("API 凭据暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"credentials": items}, http.StatusOK)
+}
+
+func (s *Server) customerCreateAPICredential(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	request, ok := decodeCustomerJSON[customerAPICredentialRequest](w, r)
+	if !ok {
+		return
+	}
+	created, err := s.customers.CreateAPICredential(r.Context(), principal, request.Label, time.Now())
+	if errors.Is(err, ErrCustomerAPICredential) {
+		writeError(w, errors.New("凭据参数无效"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法创建 API 凭据"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, created, http.StatusCreated)
+}
+
+func (s *Server) customerRevokeAPICredential(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	if err := s.customers.RevokeAPICredential(r.Context(), principal, r.PathValue("id"), time.Now()); err != nil {
+		if errors.Is(err, ErrCustomerAPICredential) {
+			writeError(w, errors.New("凭据不存在或已撤销"), http.StatusNotFound)
+			return
+		}
+		writeError(w, errors.New("无法撤销 API 凭据"), http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) optionalCustomerPrincipal(r *http.Request) CustomerPrincipal {
+	if s == nil || s.customers == nil {
+		return CustomerPrincipal{}
+	}
+	if apiToken := customerAPITokenFromRequest(r); apiToken != "" {
+		principal, err := s.customers.PrincipalFromAPIToken(r.Context(), apiToken, time.Now())
+		if err == nil {
+			return principal
+		}
+	}
+	token, err := customerSessionToken(r)
+	if err != nil {
+		return CustomerPrincipal{}
+	}
+	principal, err := s.customers.PrincipalFromSession(r.Context(), token, time.Now())
+	if err != nil {
+		return CustomerPrincipal{}
+	}
+	return principal
+}
+
+func (s *Server) customerEvaluateSettings(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	result, err := s.customers.EvaluateAutoReplenishPreview(r.Context(), principal, time.Now(), nil)
+	if err != nil {
+		writeError(w, errors.New("策略评估暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, result, http.StatusOK)
+}
+
+func (s *Server) customerListAutoReplenishRuns(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	limit := 20
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 100 {
+			writeError(w, errors.New("limit 必须在 1 到 100 之间"), http.StatusBadRequest)
+			return
+		}
+		limit = parsed
+	}
+	runs, err := s.customers.ListAutoReplenishRuns(r.Context(), principal, limit)
+	if err != nil {
+		writeError(w, errors.New("自动补池运行记录暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"runs": runs}, http.StatusOK)
+}
+
+func (s *Server) adminEvaluateAutoReplenish(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.adminActor(w, r); !ok {
+		return
+	}
+	items, err := s.customers.EvaluateAllAutoReplenishPreview(r.Context(), time.Now(), 50, nil)
+	if err != nil {
+		writeError(w, errors.New("影子评估暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"evaluations": items, "execution_mode": "preview"}, http.StatusOK)
+}
+
+func (s *Server) requireCustomerSession(w http.ResponseWriter, r *http.Request) (CustomerPrincipal, bool) {
+	if !s.requireCustomerRepository(w) {
+		return CustomerPrincipal{}, false
+	}
+	if apiToken := customerAPITokenFromRequest(r); apiToken != "" {
+		principal, err := s.customers.PrincipalFromAPIToken(r.Context(), apiToken, time.Now())
+		if err != nil {
+			if errors.Is(err, ErrCustomerUnauthenticated) {
+				writeError(w, errors.New("API Token 无效或已过期"), http.StatusUnauthorized)
+				return CustomerPrincipal{}, false
+			}
+			writeError(w, errors.New("API 鉴权暂不可用"), http.StatusServiceUnavailable)
+			return CustomerPrincipal{}, false
+		}
+		return principal, true
+	}
+	token, err := customerSessionToken(r)
+	if err != nil {
+		writeError(w, errors.New("客户登录已失效"), http.StatusUnauthorized)
+		return CustomerPrincipal{}, false
+	}
+	principal, err := s.customers.PrincipalFromSession(r.Context(), token, time.Now())
+	if err != nil {
+		if errors.Is(err, ErrCustomerUnauthenticated) {
+			setCustomerSessionCookie(w, "", -time.Hour)
+			writeError(w, errors.New("客户登录已失效"), http.StatusUnauthorized)
+			return CustomerPrincipal{}, false
+		}
+		writeError(w, errors.New("客户会话暂不可用"), http.StatusServiceUnavailable)
+		return CustomerPrincipal{}, false
+	}
+	return principal, true
+}
+
+func (s *Server) requireCustomerRepository(w http.ResponseWriter) bool {
+	if s.customers == nil {
+		writeError(w, errors.New("客户门户尚未初始化"), http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
+func decodeCustomerJSON[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
+	var value T
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		writeError(w, errors.New("请求必须使用 JSON"), http.StatusUnsupportedMediaType)
+		return value, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&value); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		writeError(w, errors.New("请求数据无效"), http.StatusBadRequest)
+		return value, false
+	}
+	return value, true
+}
+
+func customerSessionToken(r *http.Request) (string, error) {
+	cookie, err := r.Cookie(customerSessionCookie)
+	if err != nil || cookie.Value == "" {
+		return "", ErrCustomerUnauthenticated
+	}
+	return cookie.Value, nil
+}
+
+func customerAPITokenFromRequest(r *http.Request) string {
+	if value := strings.TrimSpace(r.Header.Get("X-Customer-Token")); value != "" {
+		return value
+	}
+	authorization := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authorization) >= 7 && strings.EqualFold(authorization[:7], "Bearer ") {
+		return strings.TrimSpace(authorization[7:])
+	}
+	return ""
+}
+
+func setCustomerSessionCookie(w http.ResponseWriter, value string, lifetime time.Duration) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     customerSessionCookie,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   int(lifetime.Seconds()),
+		Expires:  time.Now().Add(lifetime),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}

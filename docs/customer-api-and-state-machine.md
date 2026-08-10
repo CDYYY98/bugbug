@@ -1,0 +1,414 @@
+# 客户 API 与订单状态机（已部署契约）
+
+> 日期：2026-07-31  
+> 状态：**描述当前生产部署的真实行为**；机器可读草案见 `docs/openapi-customer-v0.yaml`（非签字对外 `/api/v1` 合同）。  
+> 证据：`server.go` 路由、`customer_*.go` 实现、生产 E2E、浏览器 390px 验收。  
+> 相关：`docs/customer-portal-gap-audit.md`、`docs/openapi-customer-v0.yaml`、`docs/state-machine-test-vectors.md`、`docs/glossary.md`、`docs/authorization-scope-register.md`、`docs/platform-boundary-and-decision-register.md`、`docs/operations-deployment-boundaries.md`、`docs/postgresql-schema-and-migrations.md`、`docs/environment-and-configuration.md`、`docs/admin-operations-api.md`、`docs/README.md`。
+
+---
+
+## 1. 范围与非目标
+
+### 已覆盖
+
+- 公开页面 `GET /`（客户门户 HTML，embed `templates/customer.html`）
+- 公开状态 `GET /api/public/status`
+- 公开注册 / 登录 / 会话
+- 组织级余额、商品、库存报价
+- 预定提货订单：创建即锁款 1 小时，按商品 FIFO 等待补货；库存到位由后台 worker 自动发货，超时自动取消并释放锁款
+- 完成订单可下载标准 Sub2 JSON 或 CPA auth-file ZIP，也可推送到已配置的 Sub2API / CPA Hub
+- 账本列表
+- 余额 CDK 兑换：原子入账、账本留痕、并发单次使用
+- API Token 创建 / 列表 / 撤销
+- 自动补池 Shadow / Live 策略、单次预算、冷却、Hub 水位与运行记录
+
+### 明确不在本契约内
+
+- 签字对外的 `/api/v1` 版本别名与兼容策略（工程 OpenAPI 草案已在 `docs/openapi-customer-v0.yaml`）
+- 外部 Provider 在线拉货；当前真实交付来源是运营已上传并入库的 Sub2 账号
+- 外部 Provider 在线自动拉货；Live 自动补池只消费平台现有库存，缺货时订单进入等待队列
+- 第三方在线支付入金、退款通道
+
+---
+
+## 2. 传输与安全边界
+
+| 项 | 当前规则 |
+|---|---|
+| 入口 | `https://example.com` → BT Nginx/TLS → `127.0.0.1:8000` |
+| 客户 JSON 写请求 | `Content-Type: application/json`；body ≤ 32 KiB；`DisallowUnknownFields` |
+| 浏览器写保护 | 无有效客户 API Token 时，跨站 Origin / `Sec-Fetch-Site: cross-site` → `403` |
+| 客户响应缓存 | `/api/customer/*` 强制 `Cache-Control: no-store` |
+| 错误体 | `{"error":"...","code":"not_found|…"}`；不回显密码、Token 原文、内部 SQL |
+| 客户可见标识 | 普通订单 DTO 只含组织 `organization_id`、订单 `order_id`，不返回内部 UUID/`unit_id`/`secret_ref`；成功 take 的敏感 `artifact.accounts` 会按订单 scope 返回客户实际购买的 Sub2 凭据 |
+| 列表分页 | `GET /api/customer/orders|ledger?limit=&cursor=` → `next_cursor` |
+| 客户 API 限流 | 约 120 次/分钟/组织（注册另有 5/15min） |
+
+### 公开只读面（无需客户会话）
+
+| 方法 | 路径 | 成功 | 说明 |
+|---|---|---|---|
+| `GET` | `/` | `200` `text/html` | 客户工作台单页；未登录显示注册/登录 |
+| `GET` | `/api/public/status` | `200` | `{"status":"online","message":"…"}`；无密钥、无客户数据 |
+
+安全响应头（全站 Handler 包装）：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。客户 API 额外 `Cache-Control: no-store` 与 `Vary: Cookie, Authorization, X-Customer-Token`。
+
+### 认证
+
+1. **浏览器会话**
+   - Cookie：`codexflow_customer_session`
+   - 属性：`Secure`、`HttpOnly`、`SameSite=Strict`、`Path=/`
+   - 绝对寿命：`1h`
+   - 空闲寿命：`15m`
+   - 库内只存 token 的 SHA-256
+
+2. **服务端 API Token**
+   - 创建时一次性返回 `cfk_...`
+   - 请求头：`X-Customer-Token: cfk_...` 或 `Authorization: Bearer cfk_...`
+   - 默认寿命：30 天
+   - 库内只存 SHA-256；列表只回 `prefix`
+   - 撤销 / 过期 → `401`
+
+Token 与 Cookie 彼此独立；撤销其一不影响另一通道，直到各自失效。
+
+---
+
+## 3. 客户 API 一览
+
+### 3.1 身份
+
+| 方法 | 路径 | 鉴权 | 成功 | 说明 |
+|---|---|---|---|---|
+| `POST` | `/api/customer/register` | 无 | `201` | 账号+密码+确认；自动建组织与零余额钱包；写会话 Cookie |
+| `POST` | `/api/customer/login` | 无 | `200` | `account` 或遗留 `email` + `password` |
+| `POST` | `/api/customer/logout` | 会话可选 | `204` | 撤销会话并清 Cookie |
+| `GET` | `/api/customer/me` | 会话/Token | `200` | 当前组织主体 |
+| `GET` | `/api/customer/dashboard` | 会话/Token | `200` | 主体 + 钱包 + 商品 + 策略 + 最近订单/账本 |
+
+**注册约束**
+
+```text
+account: 3–64，[a-z0-9._-]，入库小写
+password: 12–256
+password_confirmation 必须一致
+每客户端 15 分钟最多 5 次注册；超限 429 + Retry-After: 900
+```
+
+公开注册会创建：
+
+```text
+organization_name = "<account> 的组织"
+display_name      = "<account>"
+synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为客户面主键
+```
+
+### 3.2 商品 / 余额 / 库存
+
+| 方法 | 路径 | 成功 | 响应要点 |
+|---|---|---|---|
+| `GET` | `/api/customer/products` | `200` | 仅 `enabled` 商品：`code/name/fulfillment_kind/price_fen/billing_base_seconds` |
+| `GET` | `/api/customer/balance` | `200` | `currency/balance_fen/held_fen/available_fen` |
+| `POST` | `/api/customer/redeem` | `200` | `{code}`；CDK 原子兑换入账，同一码重复提交 `409`，过期 `410` |
+| `GET` | `/api/customer/inventory?product=&quantity=` | `200` | FEFO 现货时效范围、预计单价/总价、完整锁款额；**不锁库存、不冻余额** |
+
+`quantity` 必须是 1–100 的整数；商品不存在或未启用 → `404`。
+
+### 3.3 提货订单
+
+| 方法 | 路径 | 成功 | 说明 |
+|---|---|---|---|
+| `POST` | `/api/customer/pickup/orders` | `201` | 必须带 `Idempotency-Key`（8–256 字符）；返回 `reservation_expires_at`，订单创建后由 worker 自动履约 |
+| `GET` | `/api/customer/pickup/orders/{id}` | `200` | 仅本组织订单 |
+| `GET` | `/api/customer/orders` | `200` | `{"orders":[...]}`，默认最多 50 |
+| `POST` | `/api/customer/pickup/orders/{id}/take` | `200` / `202` | 兼容保留的幂等手动触发接口；网页端和普通 API 客户无需调用 |
+| `POST` | `/api/customer/pickup/orders/{id}/cancel` | `200` | 释放未捕获 hold |
+| `GET` | `/api/customer/pickup/orders/{id}/download?format=sub2` | `200` | 下载标准 Sub2 JSON；省略 `format` 时默认 Sub2 |
+| `GET` | `/api/customer/pickup/orders/{id}/download?format=cpa` | `200` | 下载 CPA ZIP：`manifest.json` + `accounts/item-NNNN.json` |
+| `POST` | `/api/customer/pickup/orders/{id}/push` | `200` | 按 Hub 类型推送 Sub2 或转换后的 CPA auth-file |
+| `GET` | `/api/customer/ledger` | `200` | `{"entries":[...]}` |
+
+**创建请求**
+
+```json
+{
+  "product": "oauth_30d",
+  "quantity": 1
+}
+```
+
+**订单对象**
+
+```json
+{
+  "order_id": "…",
+  "product": "oauth_30d",
+  "quantity": 1,
+  "quoted_total_fen": 1000,
+  "charged_fen": 0,
+  "released_fen": 0,
+  "state": "waiting_inventory",
+  "created_at": "…",
+  "reservation_expires_at": "2026-07-31T12:30:00Z"
+}
+```
+
+**创建副作用（同一事务）**
+
+1. 锁钱包行
+2. 计算 `available = posted_balance - open_holds`
+3. 不足 → `402 可用余额不足`
+4. 写 `customer_wallet_holds`（`held`，1h）
+5. 写订单 `waiting_inventory`
+6. 写 ledger `kind=hold`，`amount_fen = -quoted_total_fen`
+
+**自动履约 worker**
+
+- 服务启动后立即执行，之后每 2 秒扫描一次。
+- 每个商品只处理最老的开放订单；同商品严格 FIFO，某商品缺货不会阻塞其他商品。
+- 补货后复用 `TakePickupOrder` 的订单行锁、库存 `FOR UPDATE SKIP LOCKED`、唯一约束和阶梯计费事务。
+- `reservation_expires_at` 或钱包 hold 到期后，订单自动变为 `cancelled`，写 `reservation_timeout` release ledger 并释放全部冻结金额。
+- 多实例并发时，同一订单、同一库存单元和同一 take 均由现有锁与唯一约束保证幂等。
+
+**幂等**
+
+- 同组织 + 同 `Idempotency-Key` + 同 `product/quantity` → 返回已有订单（不双 hold）
+- 同 key + **不同** `product` 或 `quantity` → `409`，错误文案：`幂等键已用于不同订单内容`
+- 请求摘要落库字段：`customer_pickup_orders.request_hash_sha256`（migration `007`）
+
+### 3.4 take 结果
+
+```json
+{
+  "order": { "...": "..." },
+  "status": "completed",
+  "charged_fen": 417,
+  "released_fen": 83,
+  "storage_state": "ready",
+  "download_url": "https://…r2…/…?X-Amz-Signature=…",
+  "download_expires_at": "2026-07-30T…Z",
+  "artifact": {
+    "order_id": "…",
+    "product": "oauth_30d",
+    "quantity": 1,
+    "requested": 1,
+    "fulfillment_kind": "sub2_bundle_v1",
+    "base_unit_price_fen": 500,
+    "billing_base_seconds": 3600,
+    "rounding_mode": "half_up_to_fen",
+    "charged_fen": 417,
+    "released_fen": 83,
+    "generated_at": "…",
+    "exported_at": "…",
+    "proxies": [],
+    "accounts": [
+      {
+        "credentials": {
+          "access_token": "<purchased-secret>",
+          "refresh_token": "<purchased-secret>",
+          "id_token": "<purchased-secret>",
+          "email": "account@example.com"
+        }
+      }
+    ],
+    "billing_items": [
+      {
+        "ordinal": 1,
+        "base_price_fen": 500,
+        "billing_base_seconds": 3600,
+        "remaining_seconds": 3000,
+        "effective_seconds": 3000,
+        "charged_fen": 417,
+        "expires_at": "…",
+        "fulfillment_kind": "sub2_bundle_v1"
+      }
+    ]
+  }
+}
+```
+
+- `artifact.accounts`：真实原始 Sub2 account object；这是购买交付物，可能包含 email 和 access/refresh/id token；只允许返回给订单所属组织
+- `artifact.billing_items`：与 `accounts` 按 ordinal 对应的剩余时长、阶梯实扣和到期时间；不含内部 `unit_id`/`secret_ref`
+- `download_url`：R2 加密对象 1h 预签名；Sub2 对象格式/文件名为 `sub2_bundle_v1` / `sub2.json`
+- `storage_state`：`inline`（无 R2）/ `pending`（outbox 排队）/ `ready` / `failed`
+- `artifact` 是敏感响应；服务端保持 `Cache-Control: no-store`，前端、反向代理、APM 和日志不得记录正文
+
+| HTTP | `status` | 含义 |
+|---|---|---|
+| `200` | `completed` | 全量交付并结算；重复 take 返回同一 artifact |
+| `202` | `waiting_inventory` | 现货不足；**事务回滚**，不扣款、不消耗 ready 单元 |
+| `402` | — | 锁款失效后余额不足，整体回滚且不交付 |
+| `400` | — | 已取消等非法状态 |
+| `409` | — | 订单锁款已过期，冻结金额已释放，必须重新下单 |
+| `404` | — | 订单不存在或不属于本组织 |
+
+**计费公式（每个 item）**
+
+```text
+remaining_seconds = min(max(expires_at - take_time, 0), billing_base_seconds)
+item_charge_fen   = round_half_up(unit_price_fen * remaining_seconds / billing_base_seconds)
+charged_fen       = sum(item_charge_fen)   # 不超过 quoted_total_fen
+released_fen      = quoted_total_fen - charged_fen
+```
+
+`billing_base_seconds` 与 `unit_price_fen` 都在建单时快照。默认完整周期为 3600 秒；
+500 分商品在剩余 3000 秒时按商业四舍五入扣 417 分（¥4.17），释放 83 分。
+
+守恒：
+
+```text
+charged_fen + released_fen = quoted_total_fen
+```
+
+### 3.5 API 凭据与策略
+
+| 方法 | 路径 | 成功 |
+|---|---|---|
+| `GET` | `/api/customer/api-credentials` | `200` `{"credentials":[...]}` |
+| `POST` | `/api/customer/api-credentials` | `201`（含一次性 `token`） |
+| `DELETE` | `/api/customer/api-credentials/{id}` | `204` |
+| `GET` | `/api/customer/settings` | `200` |
+| `PUT` | `/api/customer/settings` | `200` |
+
+策略字段范围：
+
+```text
+low_watermark: 0–1000
+replenish_limit: 1–500
+forecast_lead_minutes: 1–1440
+schedule_interval_minutes: 5–10080
+schedule_quantity: 1–500
+poll_interval_seconds: 5–3600
+```
+
+启用时必须：
+
+- 选择已启用 `product_code`
+- 至少开启 `replenish_on_eta` 或 `replenish_on_schedule` 之一
+
+`execution_mode` 支持 `shadow` 与 `live`：
+
+- `shadow`：只评估并记录条件，不建单、不锁款、不访问 Hub。
+- `live`：必须绑定已启用实时推送的 Hub，配置 `target_watermark`、`cooldown_minutes`、`max_budget_fen`，并开启 `live_push`。
+- Hub 水位优先按 Sub2 `schedulable=true` 且有效期晚于 `forecast_lead_minutes` 的账号统计；字段缺失时退化为显式 `total` 并标记 approximate。
+- 触发后以组织级唯一 active run 防重，使用固定订单幂等键创建锁款订单；库存到位后自动履约并推送 Hub。
+- `uncertain` 不自动重试且阻止下一轮；`retryable` 只重试失败 item；成功或终态后从完成时间开始计算冷却。
+- 全局 `CODEXFLOW_HUB_LIVE_PUSH=1`、Hub 客户开关和策略开关三者必须同时开启，外部写入才会执行。
+
+运行记录：`GET /api/customer/auto-replenish/runs?limit=20`。
+
+---
+
+## 4. 订单状态机
+
+```text
+                  create(+hold)
+                        │
+                        ▼
+               waiting_inventory
+                  │           │
+     take(库存不足)│           │ take(全量分配)
+        202 保持    │           ▼
+                    │         ready
+                    │           │
+                    │           │ take(结算)
+                    │           ▼
+                    │       completed  ←── 重复 take（同 artifact）
+                    │
+                    └── cancel ──► cancelled
+```
+
+| 状态 | 可 take | 可 cancel | 资金 |
+|---|---|---|---|
+| `waiting_inventory` | 是（可能 202） | 是 | hold 占用 available |
+| `ready` | 是 | 是 | hold 仍占用；尚未 capture |
+| `completed` | 幂等返回 | 否（返回当前状态） | capture + release 已完成 |
+| `cancelled` | 否 | 幂等返回 | 未捕获 hold 已 release |
+
+### 全量分配不变量（2026-07-30 修复）
+
+请求 `quantity=N` 时：
+
+- 必须一次拿到 N 个 `ready` 单元，否则 **整个 take 事务回滚**
+- 禁止“交付 1 个、订单标 completed、仍按 N 报价结算”
+- 生产已验证：`quantity=2` 且仅 1 个 ready → `202 waiting_inventory`，ready 仍为 1，余额/冻结不变
+- 每次选择库存使用 `FOR UPDATE SKIP LOCKED`，状态按 `ready -> reserved -> delivered` 推进；同 unit/同 delivery item 的 active allocation 均由唯一索引约束
+- 在扣款前按 `secret_ref` 批量读取 Redis AES-GCM 密文，并校验 identity workspace、secret_ref workspace 和 Token `chatgpt_account_id` 三者一致；任一错误整体回滚
+
+### 取消
+
+- 仅 `waiting_inventory` / `ready`
+- 释放 `original - captured - released`
+- ledger：`kind=release`，`note=cancel_release`
+- 若存在 reserved 单元，回写 `ready`
+
+---
+
+## 5. 账本 kind
+
+| kind | 符号 | 何时 |
+|---|---|---|
+| `adjustment` | `+` | 运营加款 |
+| `redeem` | `+` | 客户兑换余额 CDK；`note` 记录 CDK 批次号 |
+| `hold` | `-` | 建单冻结 |
+| `capture` | `-` | take 实扣 |
+| `release` | `+` | take 未用释放，或 cancel 释放（看 `note`） |
+
+`note` 示例：
+
+```text
+admin_topup / e2e_topup
+CDK cdkb_xxx
+take_capture
+take_release_unused
+cancel_release
+```
+
+---
+
+## 6. 运营商业 API（Basic Auth，`/admin/api/*`）
+
+| 方法 | 路径 | 成功 | 作用 |
+|---|---|---|---|
+| `GET` | `/admin/api/products` | `200` | 全部商品；含真实 `enabled` 布尔字段 |
+| `POST` | `/admin/api/products` | `200` | upsert；返回含 `enabled`；`fulfillment_kind` ∈ `sub2_bundle_v1` / `cpa_zip_v1` |
+| `POST` | `/admin/api/wallets/topup` | `202` | **兼容别名** → 创建双人审批单（不立即入账） |
+| `POST` | `/admin/api/wallets/topup/request` | `202` | 加款申请（operator/finance/admin） |
+| `POST` | `/admin/api/wallets/topup/direct` | `200` | **仅 admin** 直充 + 审计（应急） |
+| `GET` | `/admin/api/finance/approvals` | `200` | 审批列表 |
+| `POST` | `/admin/api/finance/approvals/{id}/decide` | `200` | finance/admin 异账号 approve/reject；自批 `409` |
+| `POST` | `/admin/api/operators` | `200` | admin 创建/更新运营账号（role+password） |
+| `GET` | `/admin/api/audit` | `200` | 运营审计事件 |
+| `POST` | `/admin/api/outbox/process` | `200` | 手动推进 commerce outbox |
+| `POST` | `/admin/api/inventory/seed` | `410` | 已停用；历史 `owned.invalid` 占位库存由 migration 013 隔离 |
+| `POST` | `/admin/api/supply/uploads` | `201` | multipart 上传真实 team-sub2；workspace 去重并进入 PG 可售库存 |
+| `GET` | `/admin/api/supply/uploads` | `200` | 供货批次列表 |
+| `GET` | `/admin/api/supply/uploads/{id}` | `200` | 批次逐账号结果 |
+| `GET` | `/admin/api/supply/operators/stats` | `200` | 分操作员供货统计 |
+| `POST` | `/admin/api/customers` | `201` | 人工开通客户 |
+
+`inventory/seed` 已停用，不能再创建占位库存；正式 Sub2 入库使用 `supply/uploads`。上传格式、Redis/PG 边界与去重规则见 `docs/supply-upload-and-delivery.md`。
+
+内部 join/账号池/代理/父号/作业等 **完整** `/admin/api/*` 清单见 `docs/admin-operations-api.md`。
+
+---
+
+## 7. 已验证证据（摘要）
+
+1. 生产 take + 重复 take：同 artifact；`charged + released = quoted`
+2. 生产 cancel：`held_fen` 归零，账面不变
+3. 生产部分库存：`202 waiting_inventory`，ready 不减，余额不变
+4. Sub2 artifact 不含内部 `unit_id`/`secret_ref`；`accounts` 为所购真实 account object，`billing_items` 包含基准价、基准秒数、剩余秒数、实扣和到期时间
+5. 500 分、剩余 3000 秒、基准 3600 秒的 PostgreSQL 精确回归为 `charged=417/released=83`
+6. 锁款超时自动取消释放；钱包条件扣款 0 行会整体回滚，不会免费完成交付
+7. 浏览器 390px 注册后工作区、订单表、账本表可见
+8. 本地普通测试与临时 PostgreSQL 全量集成测试通过
+9. 两个并发 take 通过 `FOR UPDATE SKIP LOCKED` 与 active allocation 唯一索引隔离；同一账号只能完成一次交付
+10. completed 重复 take 读取同一 `customer_pickup_takes.artifact_json`；凭据缺失/错配时事务回滚，不扣款、不消耗库存
+
+---
+
+## 8. 文档维护
+
+- 任何路由、状态、计费、鉴权变更必须同步本文件与 gap audit。
+- 未上线能力不得从本文件删除“非目标”段落后伪装为已交付。
+- 外部参考站（如 sogouedu）只作产品参考，不覆盖本契约。

@@ -1,0 +1,137 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestExtractExplicitHubTotalNeverUsesPageItemsLength(t *testing.T) {
+	body := []byte(`{"code":0,"data":{"items":[{"id":1}],"total":4,"page":1,"page_size":1}}`)
+	got, ok := extractExplicitHubTotal(body)
+	if !ok || got != 4 {
+		t.Fatalf("hub total = %d/%v, want 4/true", got, ok)
+	}
+	withoutTotal := []byte(`{"code":0,"data":{"items":[{"id":1}],"page":1,"page_size":1}}`)
+	if _, ok := extractExplicitHubTotal(withoutTotal); ok {
+		t.Fatal("page items length was incorrectly treated as total")
+	}
+}
+
+func TestParseSub2CapacityPageCountsSchedulableBeyondForecastLead(t *testing.T) {
+	cutoff := time.Date(2026, 7, 31, 13, 0, 0, 0, time.UTC)
+	body := []byte(`{"data":{"items":[
+		{"schedulable":true,"expires_at":"2026-07-31T14:00:00Z"},
+		{"schedulable":false,"expires_at":"2026-07-31T15:00:00Z"},
+		{"schedulable":true,"expires_at":"2026-07-31T12:59:59Z"}
+	],"total":3,"pages":1}}`)
+	available, total, pages, exact, err := parseSub2CapacityPage(body, cutoff, true)
+	if err != nil || !exact || available != 1 || total != 3 || pages != 1 {
+		t.Fatalf("capacity page = available=%d total=%d pages=%d exact=%v err=%v", available, total, pages, exact, err)
+	}
+	missingExpiry := []byte(`{"data":{"items":[{"schedulable":true}],"total":4,"pages":1}}`)
+	_, total, _, exact, err = parseSub2CapacityPage(missingExpiry, cutoff, true)
+	if err != nil || exact || total != 4 {
+		t.Fatalf("missing expiry fallback = total=%d exact=%v err=%v", total, exact, err)
+	}
+}
+
+func TestExtractCompleteCPAFileCountOnlyForCompleteList(t *testing.T) {
+	body := []byte(`[{"email":"a@example.test"},{"email":"b@example.test"}]`)
+	got, ok := extractCompleteCPAFileCount(body)
+	if !ok || got != 2 {
+		t.Fatalf("CPA count = %d/%v, want 2/true", got, ok)
+	}
+	var object map[string]any
+	if err := json.Unmarshal([]byte(`{"items":[{"id":1}]}`), &object); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := extractCompleteCPAFileCount([]byte(`{"items":[{"id":1}]}`)); ok {
+		t.Fatal("ambiguous paginated items were treated as complete CPA list")
+	}
+}
+
+func TestNormalizeAutoReplenishLiveRequiresBoundedBudgetAndPush(t *testing.T) {
+	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+	base := CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", LowWatermark: 2, ReplenishLimit: 10,
+		ReplenishOnETA: true, ForecastLeadMinutes: 30, ScheduleIntervalMinutes: 60,
+		ScheduleQuantity: 1, PollIntervalSeconds: 60, ExecutionMode: "live", HubID: "hub_test",
+		LivePush: true, TargetWatermark: 5, CooldownMinutes: 15, MaxBudgetFen: 5000,
+	}
+	if _, err := normalizeAutoReplenishSettings(base, now); err != nil {
+		t.Fatalf("valid live settings rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*CustomerAutoReplenishSettings){
+		"missing hub":                  func(v *CustomerAutoReplenishSettings) { v.HubID = "" },
+		"missing push":                 func(v *CustomerAutoReplenishSettings) { v.LivePush = false },
+		"missing budget":               func(v *CustomerAutoReplenishSettings) { v.MaxBudgetFen = 0 },
+		"target not above low":         func(v *CustomerAutoReplenishSettings) { v.TargetWatermark = v.LowWatermark },
+		"quantity over database limit": func(v *CustomerAutoReplenishSettings) { v.ReplenishLimit = 101 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := base
+			mutate(&candidate)
+			if _, err := normalizeAutoReplenishSettings(candidate, now); err == nil {
+				t.Fatal("invalid live settings were accepted")
+			}
+		})
+	}
+}
+
+func TestCalculateAutoReplenishQuantityHonorsScheduleAndOrderCeiling(t *testing.T) {
+	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+	settings := CustomerAutoReplenishSettings{
+		LowWatermark: 2, TargetWatermark: 20, ReplenishLimit: 500,
+		ReplenishOnETA: true, ReplenishOnSchedule: true,
+		ScheduleIntervalMinutes: 5, ScheduleQuantity: 150,
+		LastExecutionAt: func() *time.Time { t := now.Add(-time.Hour); return &t }(),
+	}
+	quantity, reason := calculateAutoReplenishQuantity(settings, 1, now)
+	if quantity != 100 || reason != "low_watermark" {
+		t.Fatalf("low-watermark quantity = %d/%q, want 100/low_watermark", quantity, reason)
+	}
+	quantity, reason = calculateAutoReplenishQuantity(settings, 10, now)
+	if quantity != 100 || reason != "scheduled" {
+		t.Fatalf("scheduled quantity = %d/%q, want 100/scheduled", quantity, reason)
+	}
+}
+
+func TestUncertainAndBlockedHubRunsBlockNewCycle(t *testing.T) {
+	for _, state := range []string{"queued", "ordering", "waiting_inventory", "pushing", "retryable", "uncertain", "blocked_hub"} {
+		if !autoReplenishRunStateActive(state) {
+			t.Fatalf("state %q must block a new organization run", state)
+		}
+	}
+	for _, state := range []string{"succeeded", "cancelled", "blocked_balance", "blocked_budget", "failed"} {
+		if autoReplenishRunStateActive(state) {
+			t.Fatalf("terminal state %q unexpectedly blocks all future cycles", state)
+		}
+	}
+}
+
+func TestAutoReplenishMigrationBackfillsHistoricalWatermarksBeforeRuntimeUse(t *testing.T) {
+	payload, err := supplyMigrationFiles.ReadFile("migrations/018_customer_auto_replenish_live.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := string(payload)
+	lowBackfill := strings.Index(sql, "SET low_watermark = 999")
+	targetBackfill := strings.Index(sql, "SET target_watermark = GREATEST")
+	runsTable := strings.Index(sql, "CREATE TABLE IF NOT EXISTS customer_auto_replenish_runs")
+	if lowBackfill < 0 || targetBackfill <= lowBackfill || runsTable <= targetBackfill {
+		t.Fatalf("migration does not backfill historical low/target watermarks before live run schema")
+	}
+	if !strings.Contains(sql, "'uncertain', 'blocked_hub'") {
+		t.Fatal("active organization index does not keep uncertain/blocked_hub runs from opening a new cycle")
+	}
+}
+
+func TestRedactedAutoReplenishErrorDoesNotGrowUnbounded(t *testing.T) {
+	message := redactedAutoReplenishError(errors.New(strings.Repeat("x", 1000)), "fallback")
+	if len(message) != 240 {
+		t.Fatalf("redacted error length = %d, want 240", len(message))
+	}
+}

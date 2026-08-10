@@ -1,0 +1,49 @@
+package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	required := []string{
+		`<input name="execution_mode" value="live" hidden>`,
+		`name="hub_id"`,
+		`name="live_push"`,
+		`name="target_watermark"`,
+		`name="max_budget_yuan"`,
+		`name="cooldown_minutes"`,
+		`name="live_push_enabled"`,
+		`id="runtime-last-execution"`,
+		`id="runtime-next-evaluation"`,
+		`id="runtime-error"`,
+		`max_budget_fen:budgetFen`,
+		`target_watermark:target`,
+		`<label class="switch-line"><span class="switch"><input name="replenish_on_schedule"`,
+		`<details class="advanced-settings">`,
+		`<summary>高级设置`,
+		`>保存并测试规则</button>`,
+		`测试规则只预览当前条件和预计补货数量，不会直接创建订单或扣款。`,
+		`await saveAutoReplenishSettings($('#settings-form'),false)`,
+		`execution_mode:mode`,
+		`live_push:true`,
+		`active=!!s.enabled&&s.execution_mode==='live'`,
+	}
+	for _, fragment := range required {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer auto-replenish UI missing %q", fragment)
+		}
+	}
+	if strings.Contains(page, "只监控 Hub，不自动生产或推送") {
+		t.Fatal("customer UI still describes automatic replenishment as shadow-only")
+	}
+	if strings.Contains(page, `<select name="execution_mode"`) || strings.Contains(page, `Shadow（仅评估）`) {
+		t.Fatal("customer UI still exposes the internal shadow/live mode selector")
+	}
+}

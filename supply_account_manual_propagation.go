@@ -1,0 +1,471 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type SupplyAccountPropagationResult struct {
+	WorkspaceID string `json:"workspace_id"`
+	Email       string `json:"email"`
+	Targets     int    `json:"targets"`
+	Succeeded   int    `json:"succeeded"`
+	Failed      int    `json:"failed"`
+	Skipped     int    `json:"skipped"`
+	State       string `json:"state"`
+	Message     string `json:"message,omitempty"`
+}
+
+type supplyAccountPropagationTarget struct {
+	WarrantyID      string
+	DeliveryItemID  string
+	HubID           string
+	OrganizationID  string
+	HubAccountID    string
+	Email           string
+	WorkspaceID     string
+	WarrantyExpires time.Time
+	Config          CustomerHubAdapterConfig
+}
+
+func (repository *CustomerRepository) PropagateSupplyAccountCredentials(ctx context.Context, actor AdminActor, workspaceIDs []string, now time.Time, client *http.Client) ([]SupplyAccountPropagationResult, error) {
+	if !customerHubLiveAllowed() {
+		return nil, ErrCustomerHubLivePushDisabled
+	}
+	workspaceIDs, err := normalizeManualWorkspaceIDs(workspaceIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(workspaceIDs) == 0 {
+		return nil, errors.New("workspace_ids is required")
+	}
+	if len(workspaceIDs) > manualSupplyAccountPropagationLimit {
+		return nil, fmt.Errorf("one propagation batch cannot exceed %d workspaces", manualSupplyAccountPropagationLimit)
+	}
+	accounts, err := repository.loadCentralSupplyAccounts(ctx, actor, workspaceIDs, true)
+	if err != nil {
+		return nil, err
+	}
+	if repository.store == nil {
+		return nil, errors.New("credential store is not initialized")
+	}
+	if _, err := repository.syncDeliveryWarranties(ctx, now); err != nil {
+		return nil, fmt.Errorf("sync delivery warranties before propagation: %w", err)
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	results := make([]SupplyAccountPropagationResult, 0, len(accounts))
+	var propagationErrors []error
+	for _, account := range accounts {
+		result, propagateErr := repository.propagateSupplyAccount(ctx, actor, account, now, client)
+		results = append(results, result)
+		if propagateErr != nil {
+			propagationErrors = append(propagationErrors, fmt.Errorf("workspace %s: %w", account.WorkspaceID, propagateErr))
+		}
+	}
+	return results, errors.Join(propagationErrors...)
+}
+
+func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context, actor AdminActor, account centralSupplyAccount, now time.Time, client *http.Client) (SupplyAccountPropagationResult, error) {
+	result := SupplyAccountPropagationResult{WorkspaceID: account.WorkspaceID, Email: account.Email, State: "unauthorized"}
+	connection, err := repository.database.pool.Acquire(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer connection.Release()
+	lockKey := "supply-account:" + account.WorkspaceID
+	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, lockKey); err != nil {
+		return result, err
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1,0))`, lockKey)
+	}()
+
+	var healthState, secretRef, fingerprint, email string
+	var credentialsUpdatedAt, lastCheckedAt, lastPropagatedAt *time.Time
+	if err := connection.QueryRow(ctx, `
+		SELECT health.state, revision.secret_ref, revision.fingerprint,
+		       identity.canonical_email_normalized,
+		       health.credentials_updated_at, health.last_checked_at, health.last_propagated_at
+		FROM supply_account_health health
+		JOIN supply_identities identity ON identity.id=health.identity_id
+		JOIN LATERAL (
+		    SELECT credential.secret_ref, credential.fingerprint
+		    FROM supply_credential_revisions credential
+		    WHERE credential.identity_id=identity.id AND credential.kind='session' AND credential.revoked_at IS NULL
+		    ORDER BY credential.observed_at DESC, credential.created_at DESC LIMIT 1
+		) revision ON TRUE
+		WHERE health.identity_id=$1
+		FOR UPDATE OF health`, account.IdentityID).Scan(
+		&healthState, &secretRef, &fingerprint, &email,
+		&credentialsUpdatedAt, &lastCheckedAt, &lastPropagatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return result, ErrSupplyAccountNotFound
+		}
+		return result, err
+	}
+	result.State = healthState
+	if !supplyAccountReadyToPropagate(healthState, credentialsUpdatedAt, lastCheckedAt, lastPropagatedAt) {
+		return result, ErrSupplyAccountNotRepairable
+	}
+	secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{secretRef})
+	if err != nil || len(secrets) != 1 {
+		if err == nil {
+			err = errors.New("updated credential was not found")
+		}
+		return result, err
+	}
+	credentialJSON, parsedFingerprint, _, err := parseManualSub2Credential(secrets[0].Account, email, account.WorkspaceID)
+	if err != nil {
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", "stored credential identity is invalid", now, false)
+		result.State = "manual_review"
+		result.Message = "stored credential identity is invalid"
+		return result, err
+	}
+	if parsedFingerprint != fingerprint {
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", "credential fingerprint does not match PostgreSQL revision", now, false)
+		result.State = "manual_review"
+		result.Message = "credential fingerprint mismatch"
+		return result, errors.New("credential fingerprint mismatch")
+	}
+	targets, err := repository.loadSupplyAccountPropagationTargets(ctx, account.IdentityID, now)
+	if err != nil {
+		return result, err
+	}
+	result.Targets = len(targets)
+	if len(targets) == 0 {
+		result.Message = "no active delivered Sub2 Hub targets; run account scan again to verify the updated credential"
+		return result, nil
+	}
+
+	verifiedCredential := false
+	credentialUnauthorized := false
+	manualReview := false
+	targetErrors := make([]error, 0)
+	for _, target := range targets {
+		idempotencyKey := "credential-propagation:" + target.DeliveryItemID + ":" + fingerprint
+		attempt, existingState, err := repository.prepareSupplyAccountPropagation(ctx, actor, account, target, fingerprint, idempotencyKey, now)
+		if err != nil {
+			result.Failed++
+			targetErrors = append(targetErrors, fmt.Errorf("Hub %s prepare: %w", target.Config.HubID, err))
+			continue
+		}
+		if !attempt {
+			result.Skipped++
+			if existingState == "succeeded" {
+				verifiedCredential = true
+			}
+			continue
+		}
+		adapter, err := NewCustomerHubHTTPAdapter(target.Config, client)
+		if err != nil {
+			result.Failed++
+			targetErrors = append(targetErrors, fmt.Errorf("Hub %s adapter: %w", target.Config.HubID, err))
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "failed", "", 0, err.Error(), now)
+			continue
+		}
+		hubAccount, err := adapter.MatchSub2Account(ctx, target.Email, target.WorkspaceID)
+		if err != nil {
+			result.Failed++
+			targetErrors = append(targetErrors, fmt.Errorf("Hub %s account match: %w", target.Config.HubID, err))
+			redactedMessage := safeManualAccountError(err.Error())
+			state := "failed"
+			if !errors.Is(err, ErrCustomerHubAccountNotFound) && !errors.Is(err, ErrCustomerHubAccountAmbiguous) {
+				state = "retryable"
+			} else {
+				manualReview = true
+			}
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, "", 0, redactedMessage, now)
+			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, mapPropagationWarrantyState(state), target.HubAccountID, redactedMessage, 0, now.Add(deliveryWarrantyPollInterval), now, false)
+			continue
+		}
+		hubAccountID := strconv.FormatInt(hubAccount.ID, 10)
+		if err := adapter.ApplySub2OAuthCredentials(ctx, hubAccount.ID, credentialJSON, idempotencyKey); err != nil {
+			result.Failed++
+			targetErrors = append(targetErrors, fmt.Errorf("Hub %s credential apply: %w", target.Config.HubID, err))
+			redactedMessage := safeManualAccountError(err.Error())
+			state := "retryable"
+			if errors.Is(err, ErrSupplyOperationUncertain) {
+				state = "uncertain"
+			}
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, hubAccountID, 0, redactedMessage, now)
+			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, "retry_wait", hubAccountID, redactedMessage, 0, now.Add(deliveryWarrantyPollInterval), now, false)
+			var management *CustomerHubManagementError
+			if errors.As(err, &management) && management.Unauthorized() {
+				_ = repository.markHubManagementUnauthorized(ctx, target.HubID, redactedMessage, now)
+			}
+			continue
+		}
+		_ = repository.markSupplyAccountPropagationVerifying(ctx, idempotencyKey, hubAccountID, now)
+		verify, verifyErr := adapter.TestSub2Account(ctx, hubAccount.ID)
+		if verifyErr != nil || verify.HubUnauthorized || verify.AccountUnauthorized || !verify.OK {
+			result.Failed++
+			state := "retryable"
+			message := "Hub account verification failed"
+			status := 0
+			if verifyErr != nil {
+				message = verifyErr.Error()
+				targetErrors = append(targetErrors, fmt.Errorf("Hub %s verification: %w", target.Config.HubID, verifyErr))
+			} else {
+				message = verify.ErrorMessage
+				status = verify.AccountStatusCode
+				if verify.HubUnauthorized {
+					status = verify.HubStatusCode
+					_ = repository.markHubManagementUnauthorized(ctx, target.HubID, safeManualAccountError(message), now)
+				}
+				if verify.AccountUnauthorized {
+					state = "failed"
+					credentialUnauthorized = true
+				}
+				targetErrors = append(targetErrors, fmt.Errorf("Hub %s verification failed with status %d", target.Config.HubID, status))
+			}
+			message = safeManualAccountError(message)
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, hubAccountID, status, message, now)
+			warrantyState := "retry_wait"
+			if credentialUnauthorized {
+				warrantyState = "suspected_401"
+			}
+			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, warrantyState, hubAccountID, message, status, now.Add(deliveryWarrantyPollInterval), now, false)
+			continue
+		}
+		verifiedCredential = true
+		result.Succeeded++
+		_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "succeeded", hubAccountID, http.StatusOK, "", now)
+		_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, "healthy", hubAccountID, "", http.StatusOK, now.Add(deliveryWarrantyPollInterval), now, true)
+	}
+
+	switch {
+	case credentialUnauthorized:
+		result.State = "unauthorized"
+		result.Message = "updated credential still returned 401"
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "unauthorized", result.Message, now, false)
+	case verifiedCredential && result.Failed == 0:
+		result.State = "healthy"
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "healthy", "", now, true)
+	case verifiedCredential:
+		result.State = "transient"
+		result.Message = "credential verified, but some customer Hubs still require retry"
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "transient", result.Message, now, false)
+	case manualReview:
+		result.State = "manual_review"
+		result.Message = "one or more customer Hub accounts could not be matched exactly"
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", result.Message, now, false)
+	default:
+		result.State = "transient"
+		result.Message = "customer Hub propagation was not verified"
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "transient", result.Message, now, false)
+	}
+	_ = repository.WriteAdminAudit(ctx, actor.Username, "supply.account.credentials.propagate", "supply_identity", account.IdentityID, map[string]any{
+		"workspace_id": account.WorkspaceID, "targets": result.Targets,
+		"succeeded": result.Succeeded, "failed": result.Failed, "skipped": result.Skipped,
+	}, now)
+	return result, supplyAccountPropagationResultError(result, targetErrors)
+}
+
+func supplyAccountPropagationResultError(result SupplyAccountPropagationResult, targetErrors []error) error {
+	if result.Failed == 0 {
+		return nil
+	}
+	if len(targetErrors) == 0 {
+		return fmt.Errorf("%d customer Hub propagation target(s) failed", result.Failed)
+	}
+	return errors.Join(targetErrors...)
+}
+
+func supplyAccountReadyToPropagate(state string, credentialsUpdatedAt, lastCheckedAt, lastPropagatedAt *time.Time) bool {
+	if state != "healthy" || credentialsUpdatedAt == nil || lastCheckedAt == nil {
+		return false
+	}
+	if lastCheckedAt.Before(*credentialsUpdatedAt) {
+		return false
+	}
+	return lastPropagatedAt == nil || lastPropagatedAt.Before(*credentialsUpdatedAt)
+}
+
+func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx context.Context, identityID string, now time.Time) ([]supplyAccountPropagationTarget, error) {
+	rows, err := repository.database.pool.Query(ctx, `
+		SELECT warranty.id, warranty.delivery_item_id, warranty.hub_id, warranty.organization_id,
+		       COALESCE(warranty.hub_account_id,''), warranty.email_normalized,
+		       warranty.workspace_external_id, warranty.warranty_expires_at,
+		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
+		       hub.group_ids_json, hub.account_concurrency
+		FROM customer_delivery_warranties warranty
+		JOIN supply_delivery_items item ON item.id=warranty.delivery_item_id
+		JOIN supply_units unit ON unit.id=item.supply_unit_id
+		JOIN customer_hub_connections hub ON hub.id=warranty.hub_id
+		WHERE unit.identity_id=$1
+		  AND warranty.warranty_expires_at>$2
+		  AND hub.hub_type='sub2api'
+		  AND hub.live_push_enabled=TRUE
+		ORDER BY warranty.hub_id, warranty.id`, identityID, now.UTC())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	targets := make([]supplyAccountPropagationTarget, 0)
+	for rows.Next() {
+		var target supplyAccountPropagationTarget
+		var apiKeyCipher, groupRaw []byte
+		if err := rows.Scan(
+			&target.WarrantyID, &target.DeliveryItemID, &target.HubID, &target.OrganizationID,
+			&target.HubAccountID, &target.Email, &target.WorkspaceID, &target.WarrantyExpires,
+			&target.Config.HubID, &target.Config.HubType, &target.Config.BaseURL, &apiKeyCipher,
+			&groupRaw, &target.Config.AccountConcurrency,
+		); err != nil {
+			return nil, err
+		}
+		target.Config.InternalID = target.HubID
+		target.Config.UpdateExisting = true
+		target.Config.LivePushEnabled = true
+		apiKey, err := decryptCustomerSecret(apiKeyCipher)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt Hub key %s: %w", target.Config.HubID, err)
+		}
+		target.Config.APIKey = apiKey
+		if json.Unmarshal(groupRaw, &target.Config.GroupIDs) != nil {
+			target.Config.GroupIDs = []int{}
+		}
+		targets = append(targets, target)
+	}
+	return targets, rows.Err()
+}
+
+func (repository *CustomerRepository) prepareSupplyAccountPropagation(ctx context.Context, actor AdminActor, account centralSupplyAccount, target supplyAccountPropagationTarget, fingerprint, idempotencyKey string, now time.Time) (bool, string, error) {
+	if _, err := repository.database.pool.Exec(ctx, `
+		UPDATE supply_account_propagations
+		SET state='retryable', last_error='propagation lease expired', lease_until=NULL,
+		    updated_at=$2, completed_at=$2
+		WHERE warranty_id=$1 AND state IN ('updating_hub','verifying')
+		  AND (lease_until IS NULL OR lease_until <= $2)`, target.WarrantyID, now.UTC()); err != nil {
+		return false, "", err
+	}
+	var activeState string
+	err := repository.database.pool.QueryRow(ctx, `
+		SELECT state FROM supply_account_propagations
+		WHERE warranty_id=$1 AND state IN ('updating_hub','verifying')
+		  AND lease_until>$2
+		LIMIT 1`, target.WarrantyID, now.UTC()).Scan(&activeState)
+	if err == nil {
+		return false, activeState, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, "", err
+	}
+	id, err := newSupplyID()
+	if err != nil {
+		return false, "", err
+	}
+	var state string
+	err = repository.database.pool.QueryRow(ctx, `
+		INSERT INTO supply_account_propagations(
+			id, identity_id, workspace_external_id, warranty_id, hub_id, organization_id,
+			credential_fingerprint, idempotency_key, state, attempt, actor_username,
+			lease_until, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'updating_hub',1,$9,$10,$11,$11)
+		ON CONFLICT (idempotency_key) DO UPDATE
+		SET state='updating_hub', attempt=supply_account_propagations.attempt+1,
+		    actor_username=EXCLUDED.actor_username, last_error='', last_http_status=NULL,
+		    lease_until=EXCLUDED.lease_until, updated_at=EXCLUDED.updated_at, completed_at=NULL
+		WHERE supply_account_propagations.state IN ('retryable','failed','uncertain')
+		   OR (supply_account_propagations.state IN ('updating_hub','verifying')
+		       AND supply_account_propagations.lease_until <= $11)
+		RETURNING state`,
+		id, account.IdentityID, account.WorkspaceID, target.WarrantyID, target.HubID, target.OrganizationID,
+		fingerprint, idempotencyKey, strings.ToLower(strings.TrimSpace(actor.Username)),
+		now.UTC().Add(deliveryWarrantyLease), now.UTC()).Scan(&state)
+	if err == nil {
+		_, _ = repository.database.pool.Exec(ctx, `
+			UPDATE customer_delivery_warranties
+			SET state='updating_hub', current_credential_fingerprint=$2,
+			    lease_until=$3, updated_at=$4, version=version+1
+			WHERE id=$1 AND warranty_expires_at>$4`,
+			target.WarrantyID, fingerprint, now.UTC().Add(deliveryWarrantyLease), now.UTC())
+		return true, state, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, "", err
+	}
+	if err := repository.database.pool.QueryRow(ctx, `
+		SELECT state FROM supply_account_propagations WHERE idempotency_key=$1`, idempotencyKey).Scan(&state); err != nil {
+		return false, "", err
+	}
+	return false, state, nil
+}
+
+func (repository *CustomerRepository) markSupplyAccountPropagationVerifying(ctx context.Context, idempotencyKey, hubAccountID string, now time.Time) error {
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE supply_account_propagations
+		SET state='verifying', hub_account_id=$2, lease_until=$3, updated_at=$4
+		WHERE idempotency_key=$1 AND state='updating_hub'`,
+		idempotencyKey, hubAccountID, now.UTC().Add(deliveryWarrantyLease), now.UTC())
+	return err
+}
+
+func (repository *CustomerRepository) finishSupplyAccountPropagation(ctx context.Context, idempotencyKey, state, hubAccountID string, status int, message string, now time.Time) error {
+	completed := now.UTC()
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE supply_account_propagations
+		SET state=$2, hub_account_id=COALESCE(NULLIF($3,''),hub_account_id),
+		    last_http_status=NULLIF($4,0), last_error=$5, lease_until=NULL,
+		    updated_at=$6, completed_at=$6
+		WHERE idempotency_key=$1`,
+		idempotencyKey, state, hubAccountID, status, safeManualAccountError(message), completed)
+	return err
+}
+
+func (repository *CustomerRepository) setSupplyAccountState(ctx context.Context, identityID, state, message string, now time.Time, propagated bool) error {
+	tx, err := repository.database.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if propagated {
+		if _, err := tx.Exec(ctx, `
+			UPDATE supply_account_health
+			SET state=$2, last_error=$3, last_propagated_at=$4, lease_until=NULL,
+			    updated_at=$4, version=version+1
+			WHERE identity_id=$1`, identityID, state, safeManualAccountError(message), now.UTC()); err != nil {
+			return err
+		}
+	} else if _, err := tx.Exec(ctx, `
+		UPDATE supply_account_health
+		SET state=$2, last_error=$3, lease_until=NULL, updated_at=$4, version=version+1
+		WHERE identity_id=$1`, identityID, state, safeManualAccountError(message), now.UTC()); err != nil {
+		return err
+	}
+	if state == "healthy" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE supply_units unit
+			SET status='ready', updated_at=$2, version=version+1
+			FROM supply_account_health health
+			WHERE health.identity_id=$1 AND unit.identity_id=$1
+			  AND unit.id=ANY(health.quarantined_unit_ids)
+			  AND unit.status='quarantined' AND unit.expires_at>$2`, identityID, now.UTC()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE supply_account_health SET quarantined_unit_ids=ARRAY[]::uuid[], quarantined_at=NULL
+			WHERE identity_id=$1`, identityID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func mapPropagationWarrantyState(propagationState string) string {
+	if propagationState == "failed" {
+		return "manual_review"
+	}
+	return "retry_wait"
+}

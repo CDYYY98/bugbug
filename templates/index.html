@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Codex Flow · 管理面板</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/admin/static/app.css?v=portal1" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topnav">
+        <div class="brand-lockup">
+          <span class="brand-glyph" aria-hidden="true"></span>
+          <strong>管理面板</strong>
+        </div>
+        <nav class="top-tabs" aria-label="主模块">
+          <button type="button" class="top-tab" data-tab="team">Team开通</button>
+          <button type="button" class="top-tab is-active" data-tab="request">请求空间</button>
+          <button type="button" class="top-tab" data-tab="accounts">账号池</button>
+          <button type="button" class="top-tab" data-tab="proxies">代理池 / Seed池</button>
+          <button type="button" class="top-tab" data-tab="otp">接码设置</button>
+        </nav>
+        <div class="topnav-actions">
+          <div class="actor-chip" id="current-actor" aria-live="polite"><span>当前账号 <b id="current-username">加载中…</b> <em id="current-role">--</em></span><small id="current-capability">正在读取权限…</small></div>
+          <span class="live-pill" id="conn-pill"><i></i>Redis 在线</span>
+          <a class="btn btn-ghost" href="/admin/customers/">客户开通</a>
+          <button type="button" class="btn btn-ghost" id="global-refresh">刷新</button>
+        </div>
+      </header>
+
+      <main class="stage">
+        <!-- 请求空间 -->
+        <section class="page is-active" data-page="request" id="page-request">
+          <div class="page-head">
+            <div>
+              <h1>请求空间</h1>
+              <p class="lede">子号申请加入目标空间，并可在完成后自动提取凭证、按所选格式导出。支持 batch 与 barrier 齐射（最高 1000）。</p>
+            </div>
+            <button type="button" class="btn btn-cyan" id="request-refresh">刷新</button>
+          </div>
+
+          <article class="panel">
+            <header class="panel-head">
+              <h2>请求配置</h2>
+            </header>
+            <div class="panel-body form-grid">
+              <label class="field">
+                <span>目标空间 ID</span>
+                <input id="req-workspace" name="workspace_id" placeholder="Team Workspace ID" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>并发 / 齐射枪数</span>
+                <input id="req-concurrency" type="number" min="1" max="1000" value="100" />
+              </label>
+              <label class="field">
+                <span>执行模式</span>
+                <select id="req-mode">
+                  <option value="barrier" selected>齐射 barrier（预热后同一时刻开火）</option>
+                  <option value="batch">稳健批处理 batch</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>出口国家</span>
+                <select id="req-country">
+                  <option value="JP">JP 日本</option>
+                  <option value="US">US 美国</option>
+                  <option value="HK">HK 香港</option>
+                  <option value="SG">SG 新加坡</option>
+                  <option value="GB">GB 英国</option>
+                  <option value="DE">DE 德国</option>
+                  <option value="BR">BR 巴西</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>每枪最大 SID 尝试</span>
+                <input id="req-max-sid-attempts" type="number" min="1" max="20" value="5" />
+              </label>
+              <label class="field">
+                <span>导出格式</span>
+                <select id="req-export-format">
+                  <option value="sub2" selected>sub2 聚合 JSON</option>
+                  <option value="sub2-bundle">sub2 ZIP 包</option>
+                </select>
+              </label>
+              <label class="check-line full">
+                <input type="checkbox" id="req-auto-extract" />
+                <span>请求结束后自动提取导出（默认关闭；一般请用下方「仅提取导出」）</span>
+              </label>
+              <label class="check-line">
+                <input type="checkbox" id="req-use-stored" checked />
+                <span>使用 Redis 全部账号</span>
+              </label>
+              <label class="check-line">
+                <input type="checkbox" id="req-use-proxies" checked />
+                <span>使用 Redis 全部 Seed</span>
+              </label>
+              <label class="field full">
+                <span>补充 Free Access Token（可选，每行一个）</span>
+                <textarea id="req-tokens" rows="4" placeholder="每行一个 eyJ... access_token；可与 Redis 账号合并"></textarea>
+              </label>
+              <label class="field full">
+                <span>补充 Seed（可选）</span>
+                <textarea id="req-proxies" rows="3" placeholder="user:pass@host:port / host:port:user:pass / 带 SID URL 会自动 strip 为 seed"></textarea>
+              </label>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="btn btn-ghost" id="btn-save-config">保存配置</button>
+			  <button type="button" class="btn btn-ghost" id="btn-import-accounts">仅导入账号</button>
+              <button type="button" class="btn btn-ghost" id="btn-prepare">准备身份</button>
+              <button type="button" class="btn btn-ghost" id="btn-reassign">强制重新分配</button>
+              <button type="button" class="btn btn-ghost" id="btn-warm-test">预热测试</button>
+              <button type="button" class="btn btn-cyan" id="btn-start-request">开始请求</button>
+              <button type="button" class="btn btn-ghost" id="btn-extract-only">仅提取导出</button>
+              <button type="button" class="btn btn-ghost" id="btn-stop" disabled>停止</button>
+              <button type="button" class="btn btn-ghost" id="btn-download-zip" disabled>下载导出 ZIP</button>
+            </div>
+            <div class="prep-bar">
+              <div class="prep-track"><span id="prep-fill"></span></div>
+              <span id="prep-label">已准备 0 / 0</span>
+            </div>
+          </article>
+
+          <article class="panel collapsible" id="identity-panel">
+            <header class="panel-head clickable" id="identity-toggle">
+              <h2>账号身份预览 <small id="identity-count">已准备 0 / 0</small></h2>
+              <button type="button" class="btn btn-mini" id="identity-expand">展开</button>
+            </header>
+            <div class="panel-body is-collapsed" id="identity-body">
+              <div class="table-wrap">
+                <table class="data">
+                  <thead>
+					<tr><th>邮箱</th><th>账号 Workspace</th><th>接码</th><th>最近加入 Workspace</th><th>开通</th><th>授权</th><th>身份</th></tr>
+                  </thead>
+                  <tbody id="identity-tbody">
+					<tr><td class="empty" colspan="7">加载账号池后显示身份预览</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </article>
+
+          <article class="panel">
+            <header class="panel-head monitor-head">
+              <h2>执行监控</h2>
+              <div class="chips" id="monitor-chips">
+                <span class="chip">阶段 <b id="chip-phase">待命</b></span>
+                <span class="chip">进度 <b id="chip-progress">0/0</b></span>
+                <span class="chip ok">成功 <b id="chip-ok">0</b></span>
+                <span class="chip bad">失败 <b id="chip-bad">0</b></span>
+                <span class="chip run">进行中 <b id="chip-run">0</b></span>
+              </div>
+            </header>
+            <div class="monitor-progress"><span id="monitor-fill"></span></div>
+            <div class="monitor-grid">
+              <div class="monitor-pane">
+                <div class="pane-head">
+                  <strong>账号进度 · <span id="progress-count">0</span></strong>
+                  <button type="button" class="btn btn-mini" id="progress-collapse">收起</button>
+                </div>
+                <div class="table-wrap" id="progress-wrap">
+                  <table class="data">
+                    <thead><tr><th>邮箱</th><th>状态</th><th>说明</th><th>导出</th></tr></thead>
+                    <tbody id="progress-tbody">
+                      <tr><td class="empty" colspan="4">尚未开始请求</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <div class="monitor-pane">
+                <div class="pane-head">
+                  <strong>实时日志 · <span id="log-count">0/0</span></strong>
+                  <div class="log-tools">
+                    <div class="seg" id="log-filter">
+                      <button type="button" class="seg-btn is-active" data-filter="all">全部</button>
+                      <button type="button" class="seg-btn" data-filter="failed">失败</button>
+                      <button type="button" class="seg-btn" data-filter="success">成功</button>
+                    </div>
+                    <input type="search" id="log-search" placeholder="筛选关键词..." />
+                    <label class="check-inline"><input type="checkbox" id="log-follow" checked /> 跟随</label>
+                    <button type="button" class="btn btn-mini" id="log-copy">复制</button>
+                  </div>
+                </div>
+                <pre class="log-view" id="log-view">（暂无日志；任务开始后会写入 job logs）</pre>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- Team 开通 / 母号 -->
+        <section class="page" data-page="team" id="page-team">
+          <div class="page-head">
+            <div>
+              <h1>Team开通</h1>
+              <p class="lede">导入母号会话、开通自动授权、设置默认 ChatGPT 席位，并批量转换 usage_based → default。</p>
+            </div>
+            <button type="button" class="btn btn-ghost" id="team-refresh">刷新母号</button>
+          </div>
+          <article class="panel">
+            <div class="panel-body form-grid">
+              <label class="field full">
+                <span>母号会话 JSON 文件</span>
+                <input type="file" id="parent-file" accept=".json,application/json" />
+              </label>
+              <label class="field full">
+                <span>或粘贴会话 JSON</span>
+                <textarea id="parent-json" rows="8" placeholder='包含 user.email、account.id 和 accessToken 的完整会话 JSON'></textarea>
+                <em class="hint">自动绑定 Workspace；sessionToken 不会保存</em>
+              </label>
+              <div class="toolbar full">
+                <button type="button" class="btn btn-cyan" id="parent-import">导入并绑定母号</button>
+              </div>
+              <label class="field">
+                <span>已绑定 Workspace ID</span>
+                <input id="parent-workspace" readonly placeholder="导入会话 JSON 后自动绑定" />
+              </label>
+              <div class="toolbar wrap">
+                <button type="button" class="btn btn-cyan" id="enable-auto-auth">开通自动授权</button>
+                <button type="button" class="btn btn-ghost" id="set-default-seat">设置默认 ChatGPT 席位</button>
+                <button type="button" class="btn btn-ghost" id="change-seats">批量改为 ChatGPT 席位</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data">
+                <thead><tr><th></th><th>母号邮箱</th><th>绑定 Workspace</th><th>AT 更新时间</th><th>操作</th></tr></thead>
+                <tbody id="parent-tbody"><tr><td class="empty" colspan="5">暂无母号数据</td></tr></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- 账号池 -->
+        <section class="page" data-page="accounts" id="page-accounts">
+          <div class="page-head">
+            <div>
+              <h1>账号池</h1>
+              <p class="lede">Free / Team 账号库存、接码匹配、开通与授权状态；支持 Team 授权与 sub2 导出。</p>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="btn btn-ghost" id="accounts-refresh">刷新</button>
+              <button type="button" class="btn btn-danger" id="accounts-delete">批量删除已选</button>
+            </div>
+          </div>
+          <article class="panel">
+            <div class="panel-body form-grid">
+              <label class="field">
+                <span>Team Workspace ID（授权）</span>
+                <input id="team-auth-ws" placeholder="已加入的 Team 空间 ID" />
+              </label>
+              <label class="field">
+                <span>授权并发</span>
+                <input id="team-auth-conc" type="number" min="1" max="20" value="5" />
+              </label>
+              <label class="field">
+                <span>授权重试</span>
+                <input id="team-auth-retries" type="number" min="0" max="5" value="2" />
+              </label>
+              <div class="toolbar full">
+                <button type="button" class="btn btn-ghost" id="select-matched">选择全部已匹配</button>
+                <button type="button" class="btn btn-ghost" id="download-sub2">批量下载 sub2</button>
+                <button type="button" class="btn btn-cyan" id="start-team-auth">开始 Team 授权</button>
+              </div>
+              <label class="field">
+                <span>搜索</span>
+                <input type="search" id="account-search" placeholder="邮箱或 Workspace ID" />
+              </label>
+            </div>
+            <div class="table-wrap">
+              <table class="data">
+                <thead>
+                  <tr>
+                    <th><input type="checkbox" id="account-check-all" /></th>
+					<th>邮箱</th><th>账号 Workspace</th><th>接码令牌</th><th>最近加入 Workspace</th><th>开通状态</th><th>授权状态</th><th>操作</th>
+                  </tr>
+                </thead>
+			<tbody id="account-tbody"><tr><td class="empty" colspan="8">暂无账号数据</td></tr></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- Seed池 -->
+        <section class="page" data-page="proxies" id="page-proxies">
+          <div class="page-head">
+            <div>
+              <h1>Seed池</h1>
+              <p class="lede">只持久化代理 seed；导入带 SID 的完整 URL 会自动 strip 回 base seed，齐射时每枪派生新 SID。</p>
+            </div>
+            <button type="button" class="btn btn-ghost" id="proxies-refresh">刷新</button>
+          </div>
+          <article class="panel">
+            <div class="panel-body form-grid">
+              <label class="field full">
+                <span>批量 Seed</span>
+                <textarea id="proxy-import-text" rows="8" placeholder="每行一个：user:pass@host:port / host:port:user:pass / socks5://user:pass@host:port / 带 SID URL"></textarea>
+              </label>
+              <div class="toolbar full">
+                <button type="button" class="btn btn-cyan" id="proxy-import">导入 Seed 池</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data">
+                <thead><tr><th>ID</th><th>协议</th><th>Host</th><th>鉴权</th><th>Style</th><th>可轮换</th><th>更新时间</th><th>操作</th></tr></thead>
+                <tbody id="proxy-tbody"><tr><td class="empty" colspan="8">暂无 Seed</td></tr></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- 接码设置 -->
+        <section class="page" data-page="otp" id="page-otp">
+          <div class="page-head">
+            <div>
+              <h1>接码设置</h1>
+              <p class="lede">导入 Outlook 邮箱令牌，按邮箱自动匹配账号池，供 Team 授权 OTP 使用。</p>
+            </div>
+          </div>
+          <article class="panel">
+            <div class="panel-body form-grid">
+              <label class="field full">
+                <span>邮箱令牌文件路径</span>
+                <input id="mail-path" placeholder="服务器可读路径，或改用下方粘贴" />
+                <em class="hint">格式：email----password----client_id----mail_refresh_token；导入后按邮箱自动匹配账号</em>
+              </label>
+              <label class="field full">
+                <span>或直接粘贴邮箱令牌</span>
+                <textarea id="mail-text" rows="8" placeholder="每行一个 email----password----client_id----mail_refresh_token"></textarea>
+              </label>
+              <div class="toolbar full">
+                <button type="button" class="btn btn-cyan" id="mail-import">导入并匹配邮箱令牌</button>
+              </div>
+            </div>
+          </article>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="account-dialog" class="modal">
+      <div class="modal-head">
+        <div><p class="eyebrow">Account</p><h2 id="account-dialog-title">账号详情</h2></div>
+        <button type="button" class="icon-x" id="account-dialog-close" aria-label="关闭">×</button>
+      </div>
+      <div id="account-dialog-meta" class="modal-meta"></div>
+      <div class="table-wrap">
+        <table class="data">
+          <thead><tr><th>Workspace</th><th>状态</th><th>时间</th><th>详情</th></tr></thead>
+          <tbody id="account-history-body"></tbody>
+        </table>
+      </div>
+      <div class="modal-actions"><button type="button" class="btn btn-ghost" id="account-dialog-done">关闭</button></div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/admin/static/app.js?v=portal1" defer></script>
+  </body>
+</html>

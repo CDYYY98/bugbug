@@ -45,6 +45,11 @@ func main() {
 			}
 			log.Printf("Supply PostgreSQL migrations applied")
 		}
+		if copied, err := BackfillPersonSub2Secrets(context.Background(), supplyDatabase, store); err != nil {
+			log.Fatal(err)
+		} else if copied > 0 {
+			log.Printf("Backfilled %d person-scoped sub2 secrets from legacy workspace keys", copied)
+		}
 		log.Printf("Supply PostgreSQL connected")
 		if *migrateOnly {
 			return

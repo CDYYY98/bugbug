@@ -1,6 +1,6 @@
 # Codex Flow 文档索引
 
-> 更新：2026-07-31  
+> 更新：2026-08-11  
 > 读法：先分清 **已部署事实** / **目标架构** / **外部或离线调研**，避免把参考站或计划表当成线上行为。
 
 ---
@@ -42,6 +42,7 @@
 | [customer-hub-push-scheme.md](./customer-hub-push-scheme.md) | 客户 Sub2/CPA Hub 配置密存与推送方案（live 默认关） |
 | [team-auto-auth-old-package-integration-plan.md](./team-auto-auth-old-package-integration-plan.md) | **彻底开发计划**：旧包 auto-auth / Go Team OAuth / OTP / 授权 Seed 池合并到当前 barrier fire 后处理链 |
 | [gpt-register-reusable-engine-integration-plan.md](./gpt-register-reusable-engine-integration-plan.md) | **彻底开发计划**：GPT Register Go 引擎中可复用的 admission seat、Seed/SID、mailbox provider、Sentinel、fingerprint/transport 能力与代码位置 |
+| [knowledge/supply-identity-ttl/](./knowledge/supply-identity-ttl/) | **进行中**：成品号身份 `(workspace, email)`、WS TTL 首传锚定、售后按邮箱、与 teampro Live 联调门 |
 
 ---
 
@@ -100,7 +101,8 @@
 
 内部齐射
   admin-operations-api.md
-  → supply-upload-and-delivery.md（运营供货与客户真实交付）
+  → knowledge/supply-identity-ttl/（进行中：成品号身份 + TTL 锚点；权威）
+  → supply-upload-and-delivery.md（改造前手册，有漂移）
   → barrier-1000-concurrency.md
   → team-auto-auth-old-package-integration-plan.md
   → gpt-register-reusable-engine-integration-plan.md

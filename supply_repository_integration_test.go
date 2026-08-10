@@ -120,7 +120,8 @@ func resetSupplyTestData(t *testing.T, database *SupplyPostgres) {
 		TRUNCATE supply_adapter_operations, supply_artifact_items, supply_artifacts,
 			supply_allocations, supply_delivery_items, supply_delivery_batches,
 			supply_units, supply_credential_revisions, supply_identity_mailbox_links,
-			supply_identity_emails, supply_mailboxes, supply_identities CASCADE`)
+			supply_identity_emails, supply_mailboxes, supply_workspace_ttl_anchors,
+			supply_identities CASCADE`)
 	if err != nil {
 		t.Fatal(err)
 	}

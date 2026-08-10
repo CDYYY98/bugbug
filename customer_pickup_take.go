@@ -259,25 +259,29 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 		return CustomerPickupTakeResult{}, false, errors.New("sub2 credential store is not configured")
 	}
 	secretRefs := make([]string, len(items))
-	seenWorkspaces := make(map[string]struct{}, len(items))
+	seenSecrets := make(map[string]struct{}, len(items))
 	for index := range items {
 		item := &items[index]
 		item.WorkspaceID = strings.TrimSpace(item.WorkspaceID)
 		item.SecretRef = strings.TrimSpace(item.SecretRef)
+		item.Email = strings.ToLower(strings.TrimSpace(item.Email))
 		if item.WorkspaceID == "" || item.SecretRef == "" {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d is missing workspace or session credential", item.Ordinal)
 		}
-		secretWorkspace, err := parseSub2WorkspaceSecretRef(item.SecretRef)
+		secretWorkspace, secretEmail, err := parseSub2SecretRef(item.SecretRef)
 		if err != nil {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d has invalid secret_ref: %w", item.Ordinal, err)
 		}
 		if secretWorkspace != item.WorkspaceID {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d credential workspace does not match identity", item.Ordinal)
 		}
-		if _, exists := seenWorkspaces[item.WorkspaceID]; exists {
+		if secretEmail != "" && item.Email != "" && secretEmail != item.Email {
+			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d credential email does not match identity", item.Ordinal)
+		}
+		if _, exists := seenSecrets[item.SecretRef]; exists {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d duplicates another credential", item.Ordinal)
 		}
-		seenWorkspaces[item.WorkspaceID] = struct{}{}
+		seenSecrets[item.SecretRef] = struct{}{}
 		secretRefs[index] = item.SecretRef
 	}
 	secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, secretRefs)
@@ -292,8 +296,18 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 		if err != nil {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("validate allocated item %d credential: %w", items[index].Ordinal, err)
 		}
+		accountEmail, emailErr := emailFromSub2Account(secrets[index].Account)
+		if emailErr != nil {
+			return CustomerPickupTakeResult{}, false, fmt.Errorf("validate allocated item %d credential email: %w", items[index].Ordinal, emailErr)
+		}
 		if secrets[index].SecretRef != items[index].SecretRef || secrets[index].WorkspaceID != items[index].WorkspaceID || accountWorkspace != items[index].WorkspaceID {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d credential workspace mismatch", items[index].Ordinal)
+		}
+		if items[index].Email != "" && accountEmail != "" && accountEmail != items[index].Email {
+			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d credential email mismatch", items[index].Ordinal)
+		}
+		if secrets[index].Email != "" && items[index].Email != "" && secrets[index].Email != items[index].Email {
+			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d secret email mismatch", items[index].Ordinal)
 		}
 		items[index].Account = append(json.RawMessage(nil), secrets[index].Account...)
 	}

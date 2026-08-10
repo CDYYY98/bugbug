@@ -55,12 +55,16 @@ func (s *Server) adminCreateSupplyUpload(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	digest := sha256.Sum256(payload)
+	dryRun := strings.EqualFold(strings.TrimSpace(r.FormValue("dry_run")), "true") ||
+		r.FormValue("dry_run") == "1" ||
+		r.URL.Query().Get("dry_run") == "1"
 	batch, err := s.customers.ImportSupplyUpload(r.Context(), s.store, actor, SupplyUploadInput{
 		ProductCode:      r.FormValue("product_code"),
 		SourceFilename:   header.Filename,
 		SourceSHA256:     fmt.Sprintf("%x", digest[:]),
 		ServiceExpiresAt: serviceExpiresAt,
 		Payload:          payload,
+		DryRun:           dryRun,
 	}, time.Now())
 	if errors.Is(err, ErrAdminForbidden) {
 		writeError(w, errors.New("当前操作员没有账号供货权限"), http.StatusForbidden)
@@ -74,7 +78,11 @@ func (s *Server) adminCreateSupplyUpload(w http.ResponseWriter, r *http.Request)
 		writeError(w, errors.New("账号供货服务暂时不可用"), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, map[string]any{"batch": batch}, http.StatusCreated)
+	status := http.StatusCreated
+	if dryRun {
+		status = http.StatusOK
+	}
+	writeJSON(w, map[string]any{"batch": batch, "dry_run": dryRun}, status)
 }
 
 func (s *Server) adminListSupplyUploads(w http.ResponseWriter, r *http.Request) {

@@ -54,6 +54,7 @@ type SupplyUploadInput struct {
 	SourceSHA256     string
 	ServiceExpiresAt time.Time
 	Payload          []byte
+	DryRun           bool
 }
 
 type SupplyUploadBatch struct {
@@ -83,6 +84,7 @@ type SupplyUploadItem struct {
 	Status                string    `json:"status"`
 	RejectReason          string    `json:"reject_reason,omitempty"`
 	CredentialFingerprint string    `json:"credential_fingerprint,omitempty"`
+	TTLInherited          bool      `json:"ttl_inherited,omitempty"`
 	CreatedAt             time.Time `json:"created_at"`
 }
 
@@ -402,6 +404,10 @@ func (repository *CustomerRepository) ImportSupplyUpload(ctx context.Context, st
 		batch.WorkspaceIDs = append(batch.WorkspaceIDs, workspaceID)
 	}
 
+	if input.DryRun {
+		return repository.dryRunSupplyUpload(ctx, productCode, input.ServiceExpiresAt.UTC(), filename, sourceSHA256, operator, items, now)
+	}
+
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return SupplyUploadBatch{}, fmt.Errorf("begin supply upload: %w", err)
@@ -453,10 +459,10 @@ func (repository *CustomerRepository) ImportSupplyUpload(ctx context.Context, st
 			} else if _, idErr = tx.Exec(ctx, `
 				INSERT INTO supply_upload_items(
 					id, batch_id, item_index, workspace_id, email_normalized, identity_id,
-					supply_unit_id, status, reject_reason, credential_fingerprint, created_at)
-				VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::uuid, $8, NULL, $9, $10)`,
+					supply_unit_id, status, reject_reason, credential_fingerprint, ttl_inherited, created_at)
+				VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::uuid, $8, NULL, $9, $10, $11)`,
 				itemID, batch.ID, item.Index, item.WorkspaceID, item.Email, result.identityID,
-				result.supplyUnitID, result.status, item.CredentialFingerprint, now); idErr != nil {
+				result.supplyUnitID, result.status, item.CredentialFingerprint, result.ttlInherited, now); idErr != nil {
 				itemErr = fmt.Errorf("record supply upload item %d: %w", item.Index, idErr)
 			}
 		}
@@ -517,11 +523,50 @@ type supplyUploadImportResult struct {
 	status       string
 	identityID   string
 	supplyUnitID string
+	ttlInherited bool
+}
+
+func supplyIdentityLockKey(workspaceID, email string) string {
+	return strings.TrimSpace(workspaceID) + "|" + strings.ToLower(strings.TrimSpace(email))
+}
+
+func supplyWorkspaceTTLLockKey(workspaceID string) string {
+	return "ttl|" + strings.TrimSpace(workspaceID)
+}
+
+func supplyIdentityProviderSubject(workspaceID, email string) string {
+	return strings.TrimSpace(workspaceID) + ":" + strings.ToLower(strings.TrimSpace(email))
+}
+
+func (repository *CustomerRepository) ensureSupplyUploadIdentityOwner(ctx context.Context, tx pgx.Tx, identityID, operator string) error {
+	var owner string
+	err := tx.QueryRow(ctx, `
+		SELECT batch.operator_username
+		FROM supply_upload_items item
+		JOIN supply_upload_batches batch ON batch.id = item.batch_id
+		WHERE item.identity_id = $1::uuid AND item.status = 'inserted'
+		ORDER BY batch.created_at, item.created_at, item.item_index
+		LIMIT 1`, identityID).Scan(&owner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrAdminForbidden
+	}
+	if err != nil {
+		return fmt.Errorf("load identity upload owner: %w", err)
+	}
+	if strings.ToLower(strings.TrimSpace(owner)) != strings.ToLower(strings.TrimSpace(operator)) {
+		return ErrAdminForbidden
+	}
+	return nil
 }
 
 func (repository *CustomerRepository) importSupplyUploadAccount(ctx context.Context, tx pgx.Tx, store *Store, batch SupplyUploadBatch, item SupplyUploadAccountCandidate, now time.Time) (supplyUploadImportResult, error) {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, item.WorkspaceID); err != nil {
-		return supplyUploadImportResult{}, fmt.Errorf("lock workspace %s: %w", item.WorkspaceID, err)
+	email := strings.ToLower(strings.TrimSpace(item.Email))
+	if strings.TrimSpace(item.WorkspaceID) == "" || email == "" {
+		return supplyUploadImportResult{}, invalidSupplyUploadInput(errors.New("workspace_id and email are required"))
+	}
+	lockKey := supplyAccountMutationLockKey(item.WorkspaceID, email)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, lockKey); err != nil {
+		return supplyUploadImportResult{}, fmt.Errorf("lock identity %s: %w", lockKey, err)
 	}
 
 	var identityID string
@@ -529,12 +574,17 @@ func (repository *CustomerRepository) importSupplyUploadAccount(ctx context.Cont
 		SELECT id
 		FROM supply_identities
 		WHERE workspace_external_id = $1
-		FOR UPDATE`, item.WorkspaceID).Scan(&identityID)
+		  AND canonical_email_normalized = $2
+		  AND status <> 'retired'
+		FOR UPDATE`, item.WorkspaceID, email).Scan(&identityID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return supplyUploadImportResult{}, fmt.Errorf("load workspace %s: %w", item.WorkspaceID, err)
+		return supplyUploadImportResult{}, fmt.Errorf("load identity %s/%s: %w", item.WorkspaceID, email, err)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return repository.insertSupplyUploadAccount(ctx, tx, store, batch, item, now)
+	}
+	if err := repository.ensureSupplyUploadIdentityOwner(ctx, tx, identityID, batch.Operator); err != nil {
+		return supplyUploadImportResult{}, err
 	}
 
 	var activeFingerprint string
@@ -546,7 +596,7 @@ func (repository *CustomerRepository) importSupplyUploadAccount(ctx context.Cont
 			ORDER BY observed_at DESC, created_at DESC
 			LIMIT 1
 		), '')`, identityID).Scan(&activeFingerprint); err != nil {
-		return supplyUploadImportResult{}, fmt.Errorf("load credential fingerprint for workspace %s: %w", item.WorkspaceID, err)
+		return supplyUploadImportResult{}, fmt.Errorf("load credential fingerprint for %s/%s: %w", item.WorkspaceID, email, err)
 	}
 	supplyUnitID, err := supplyUploadUnitID(ctx, tx, identityID)
 	if err != nil {
@@ -559,20 +609,33 @@ func (repository *CustomerRepository) importSupplyUploadAccount(ctx context.Cont
 		return supplyUploadImportResult{status: supplyUploadStatusDuplicate, identityID: identityID, supplyUnitID: supplyUnitID}, nil
 	}
 
+	var previousAccount json.RawMessage
+	if secrets, loadErr := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef(item.WorkspaceID, email)}); loadErr == nil && len(secrets) == 1 {
+		previousAccount = append(json.RawMessage(nil), secrets[0].Account...)
+	}
 	if err := persistSupplyUploadSecret(ctx, store, item, now); err != nil {
 		return supplyUploadImportResult{}, err
 	}
+	rollbackRedis := len(previousAccount) > 0
+	defer func() {
+		if !rollbackRedis {
+			return
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = store.UpsertAuthorizedSub2Account(rollbackCtx, item.WorkspaceID, email, previousAccount, time.Now().UTC().Format(time.RFC3339Nano))
+	}()
 	if _, err := tx.Exec(ctx, `
 		UPDATE supply_credential_revisions
 		SET revoked_at = $2
 		WHERE identity_id = $1 AND kind = 'session' AND revoked_at IS NULL`, identityID, now); err != nil {
-		return supplyUploadImportResult{}, fmt.Errorf("revoke old credential for workspace %s: %w", item.WorkspaceID, err)
+		return supplyUploadImportResult{}, fmt.Errorf("revoke old credential for %s/%s: %w", item.WorkspaceID, email, err)
 	}
 	revisionID, err := newSupplyID()
 	if err != nil {
 		return supplyUploadImportResult{}, err
 	}
-	secretRef := sub2WorkspaceSecretRefPrefix + item.WorkspaceID
+	secretRef := sub2PersonSecretRef(item.WorkspaceID, email)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_credential_revisions(
 			id, identity_id, kind, secret_ref, fingerprint, expires_at, observed_at, revoked_at, created_at)
@@ -581,23 +644,153 @@ func (repository *CustomerRepository) importSupplyUploadAccount(ctx context.Cont
 		SET secret_ref = EXCLUDED.secret_ref, expires_at = EXCLUDED.expires_at,
 			observed_at = EXCLUDED.observed_at, revoked_at = NULL`,
 		revisionID, identityID, secretRef, item.CredentialFingerprint, item.CredentialExpiresAt, now); err != nil {
-		return supplyUploadImportResult{}, fmt.Errorf("record credential revision for workspace %s: %w", item.WorkspaceID, err)
+		return supplyUploadImportResult{}, fmt.Errorf("record credential revision for %s/%s: %w", item.WorkspaceID, email, err)
 	}
+	subject := supplyIdentityProviderSubject(item.WorkspaceID, email)
 	if _, err := tx.Exec(ctx, `
 		UPDATE supply_identities
 		SET canonical_email_normalized = $2, plan_type = NULLIF($3, ''),
-			provider_account_id = $4, updated_at = $5, version = version + 1
-		WHERE id = $1`, identityID, item.Email, item.PlanType, item.WorkspaceID, now); err != nil {
-		return supplyUploadImportResult{}, fmt.Errorf("update identity for workspace %s: %w", item.WorkspaceID, err)
+			provider_subject_id = $4, provider_account_id = $4, updated_at = $5, version = version + 1
+		WHERE id = $1`, identityID, email, item.PlanType, subject, now); err != nil {
+		return supplyUploadImportResult{}, fmt.Errorf("update identity for %s/%s: %w", item.WorkspaceID, email, err)
 	}
+	rollbackRedis = false
 	// Pinned clock: never extend/shorten expires_at on credential refresh.
 	return supplyUploadImportResult{status: supplyUploadStatusUpdated, identityID: identityID, supplyUnitID: supplyUnitID}, nil
 }
 
-func (repository *CustomerRepository) insertSupplyUploadAccount(ctx context.Context, tx pgx.Tx, store *Store, batch SupplyUploadBatch, item SupplyUploadAccountCandidate, now time.Time) (supplyUploadImportResult, error) {
-	if err := persistSupplyUploadSecret(ctx, store, item, now); err != nil {
-		return supplyUploadImportResult{}, err
+func (repository *CustomerRepository) dryRunSupplyUpload(ctx context.Context, productCode string, serviceExpiresAt time.Time, filename, sourceSHA256, operator string, items []SupplyUploadAccountCandidate, now time.Time) (SupplyUploadBatch, error) {
+	var fulfillmentKind string
+	if err := repository.database.pool.QueryRow(ctx, `
+		SELECT fulfillment_kind
+		FROM customer_products
+		WHERE code = $1 AND enabled`, productCode).Scan(&fulfillmentKind); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SupplyUploadBatch{}, invalidSupplyUploadInput(errors.New("product is unavailable"))
+		}
+		return SupplyUploadBatch{}, fmt.Errorf("load upload product: %w", err)
 	}
+	if fulfillmentKind != "sub2_bundle_v1" {
+		return SupplyUploadBatch{}, invalidSupplyUploadInput(errors.New("product does not accept team-sub2 accounts"))
+	}
+	batch := SupplyUploadBatch{
+		PublicID:         "dry_run",
+		Operator:         operator,
+		ProductCode:      productCode,
+		SourceFilename:   filename,
+		SourceSHA256:     sourceSHA256,
+		ServiceExpiresAt: serviceExpiresAt,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	seenWorkspaceIDs := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		batch.Total++
+		if item.RejectReason != "" {
+			batch.Rejected++
+			continue
+		}
+		workspaceID := strings.TrimSpace(item.WorkspaceID)
+		email := strings.ToLower(strings.TrimSpace(item.Email))
+		if workspaceID != "" {
+			if _, exists := seenWorkspaceIDs[workspaceID]; !exists {
+				seenWorkspaceIDs[workspaceID] = struct{}{}
+				batch.WorkspaceIDs = append(batch.WorkspaceIDs, workspaceID)
+			}
+		}
+		var identityID, owner string
+		err := repository.database.pool.QueryRow(ctx, `
+			SELECT identity.id, ownership.operator_username
+			FROM supply_identities identity
+			JOIN LATERAL (
+			    SELECT batch.operator_username
+			    FROM supply_upload_items item
+			    JOIN supply_upload_batches batch ON batch.id = item.batch_id
+			    WHERE item.identity_id = identity.id AND item.status = 'inserted'
+			    ORDER BY batch.created_at, item.created_at, item.item_index
+			    LIMIT 1
+			) ownership ON TRUE
+			WHERE identity.workspace_external_id = $1
+			  AND identity.canonical_email_normalized = $2
+			  AND identity.status <> 'retired'`, workspaceID, email).Scan(&identityID, &owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			batch.Inserted++
+			continue
+		}
+		if err != nil {
+			return SupplyUploadBatch{}, fmt.Errorf("dry-run load identity: %w", err)
+		}
+		if strings.ToLower(strings.TrimSpace(owner)) != strings.ToLower(strings.TrimSpace(operator)) {
+			batch.Inserted++
+			continue
+		}
+		var fingerprint string
+		if err := repository.database.pool.QueryRow(ctx, `
+			SELECT COALESCE((
+				SELECT fingerprint
+				FROM supply_credential_revisions
+				WHERE identity_id = $1 AND kind = 'session' AND revoked_at IS NULL
+				ORDER BY observed_at DESC, created_at DESC
+				LIMIT 1
+			), '')`, identityID).Scan(&fingerprint); err != nil {
+			return SupplyUploadBatch{}, fmt.Errorf("dry-run load fingerprint: %w", err)
+		}
+		if fingerprint == item.CredentialFingerprint {
+			batch.Duplicates++
+		} else {
+			batch.Updated++
+		}
+	}
+	return batch, nil
+}
+
+func (repository *CustomerRepository) resolveWorkspaceTTLAnchor(ctx context.Context, tx pgx.Tx, batch SupplyUploadBatch, workspaceID string, now time.Time) (expiresAt time.Time, inherited bool, err error) {
+	// Serialize first-pin across different emails in the same workspace.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, supplyWorkspaceTTLLockKey(workspaceID)); err != nil {
+		return time.Time{}, false, fmt.Errorf("lock ttl anchor for %s: %w", workspaceID, err)
+	}
+	err = tx.QueryRow(ctx, `
+		SELECT expires_at
+		FROM supply_workspace_ttl_anchors
+		WHERE workspace_external_id = $1
+		FOR UPDATE`, workspaceID).Scan(&expiresAt)
+	if err == nil {
+		return expiresAt.UTC(), true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, fmt.Errorf("load ttl anchor for %s: %w", workspaceID, err)
+	}
+	expiresAt = batch.ServiceExpiresAt.UTC()
+	if !expiresAt.After(now) {
+		return time.Time{}, false, invalidSupplyUploadInput(errors.New("service_expires_at must be in the future"))
+	}
+	var insertedExpires time.Time
+	err = tx.QueryRow(ctx, `
+		INSERT INTO supply_workspace_ttl_anchors(
+			workspace_external_id, expires_at, source_batch_id, source_product_code, created_at, updated_at)
+		VALUES ($1, $2, $3::uuid, $4, $5, $5)
+		ON CONFLICT (workspace_external_id) DO NOTHING
+		RETURNING expires_at`,
+		workspaceID, expiresAt, batch.ID, batch.ProductCode, now).Scan(&insertedExpires)
+	if err == nil {
+		return insertedExpires.UTC(), false, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, fmt.Errorf("create ttl anchor for %s: %w", workspaceID, err)
+	}
+	err = tx.QueryRow(ctx, `
+		SELECT expires_at
+		FROM supply_workspace_ttl_anchors
+		WHERE workspace_external_id = $1
+		FOR UPDATE`, workspaceID).Scan(&expiresAt)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("reload ttl anchor for %s: %w", workspaceID, err)
+	}
+	return expiresAt.UTC(), true, nil
+}
+
+func (repository *CustomerRepository) insertSupplyUploadAccount(ctx context.Context, tx pgx.Tx, store *Store, batch SupplyUploadBatch, item SupplyUploadAccountCandidate, now time.Time) (supplyUploadImportResult, error) {
+	email := strings.ToLower(strings.TrimSpace(item.Email))
 	identityID, err := newSupplyID()
 	if err != nil {
 		return supplyUploadImportResult{}, err
@@ -610,39 +803,53 @@ func (repository *CustomerRepository) insertSupplyUploadAccount(ctx context.Cont
 	if err != nil {
 		return supplyUploadImportResult{}, err
 	}
+	subject := supplyIdentityProviderSubject(item.WorkspaceID, email)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_identities(
 			id, provider_code, provider_subject_id, provider_account_id, status,
 			canonical_email_normalized, plan_type, workspace_external_id, first_seen_at, created_at, updated_at)
-		VALUES ($1, 'openai', $2, $2, 'ready', $3, NULLIF($4, ''), $2, $5, $5, $5)`,
-		identityID, item.WorkspaceID, item.Email, item.PlanType, now); err != nil {
-		return supplyUploadImportResult{}, fmt.Errorf("create identity for workspace %s: %w", item.WorkspaceID, err)
+		VALUES ($1, 'openai', $2, $2, 'ready', $3, NULLIF($4, ''), $5, $6, $6, $6)`,
+		identityID, subject, email, item.PlanType, item.WorkspaceID, now); err != nil {
+		return supplyUploadImportResult{}, fmt.Errorf("create identity for %s/%s: %w", item.WorkspaceID, email, err)
 	}
-	secretRef := sub2WorkspaceSecretRefPrefix + item.WorkspaceID
+	secretRef := sub2PersonSecretRef(item.WorkspaceID, email)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_credential_revisions(
 			id, identity_id, kind, secret_ref, fingerprint, expires_at, observed_at, created_at)
 		VALUES ($1, $2, 'session', $3, $4, $5, $6, $6)`,
 		revisionID, identityID, secretRef, item.CredentialFingerprint, item.CredentialExpiresAt, now); err != nil {
-		return supplyUploadImportResult{}, fmt.Errorf("create credential revision for workspace %s: %w", item.WorkspaceID, err)
+		return supplyUploadImportResult{}, fmt.Errorf("create credential revision for %s/%s: %w", item.WorkspaceID, email, err)
 	}
-	qualitySnapshot, _ := json.Marshal(map[string]string{
-		"source":       "operator_upload",
-		"upload_batch": batch.PublicID,
-		"workspace_id": item.WorkspaceID,
-		"clock_rule":   "first_seen_plus_1h",
+	unitExpiresAt, ttlInherited, err := repository.resolveWorkspaceTTLAnchor(ctx, tx, batch, item.WorkspaceID, now)
+	if err != nil {
+		return supplyUploadImportResult{}, err
+	}
+	qualitySnapshot, _ := json.Marshal(map[string]any{
+		"source":        "operator_upload",
+		"upload_batch":  batch.PublicID,
+		"workspace_id":  item.WorkspaceID,
+		"email":         email,
+		"clock_rule":    "workspace_ttl_anchor",
+		"ttl_inherited": ttlInherited,
 	})
-	// Commercial shelf clock is pinned at first warehouse sighting, not the upload form timestamp.
-	unitExpiresAt := now.UTC().Add(time.Hour)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_units(
 			id, identity_id, capability_code, status, effective_from, expires_at,
 			quality_snapshot, created_at, updated_at)
 		VALUES ($1, $2, $3, 'ready', $4, $5, $6::jsonb, $4, $4)`,
 		unitID, identityID, batch.ProductCode, now, unitExpiresAt, string(qualitySnapshot)); err != nil {
-		return supplyUploadImportResult{}, fmt.Errorf("create supply unit for workspace %s: %w", item.WorkspaceID, err)
+		return supplyUploadImportResult{}, fmt.Errorf("create supply unit for %s/%s: %w", item.WorkspaceID, email, err)
 	}
-	return supplyUploadImportResult{status: supplyUploadStatusInserted, identityID: identityID, supplyUnitID: unitID}, nil
+	// Persist Redis after PG rows so savepoint rollback cannot orphan a secret for a failed insert.
+	if err := persistSupplyUploadSecret(ctx, store, item, now); err != nil {
+		return supplyUploadImportResult{}, err
+	}
+	return supplyUploadImportResult{
+		status:       supplyUploadStatusInserted,
+		identityID:   identityID,
+		supplyUnitID: unitID,
+		ttlInherited: ttlInherited,
+	}, nil
 }
 
 func persistSupplyUploadSecret(ctx context.Context, store *Store, item SupplyUploadAccountCandidate, now time.Time) error {
@@ -797,7 +1004,7 @@ func (repository *CustomerRepository) GetSupplyUploadBatch(ctx context.Context, 
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT item_index, COALESCE(workspace_id, ''), COALESCE(email_normalized, ''),
 			COALESCE(identity_id::text, ''), COALESCE(supply_unit_id::text, ''), status,
-			COALESCE(reject_reason, ''), COALESCE(credential_fingerprint, ''), created_at
+			COALESCE(reject_reason, ''), COALESCE(credential_fingerprint, ''), ttl_inherited, created_at
 		FROM supply_upload_items
 		WHERE batch_id = $1
 		ORDER BY item_index`, batch.ID)
@@ -810,7 +1017,7 @@ func (repository *CustomerRepository) GetSupplyUploadBatch(ctx context.Context, 
 		var item SupplyUploadItem
 		if err := rows.Scan(&item.Index, &item.WorkspaceID, &item.Email, &item.IdentityID,
 			&item.SupplyUnitID, &item.Status, &item.RejectReason,
-			&item.CredentialFingerprint, &item.CreatedAt); err != nil {
+			&item.CredentialFingerprint, &item.TTLInherited, &item.CreatedAt); err != nil {
 			return SupplyUploadBatchDetail{}, fmt.Errorf("scan supply upload item: %w", err)
 		}
 		items = append(items, item)

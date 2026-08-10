@@ -14,6 +14,8 @@
 | 8 | S-API-02 | dry_run | 无 PG/Redis 副作用 | `TestSupply_API_S_API_02_DryRun` |
 | 9 | S-API-03 | scan/propagate 带 email | 只影响目标成品号 | `TestSupply_API_S_API_03_TargetsEmail` |
 | 10 | S-E2E-01 | teampro Live 小车联调 | 面板 Auto 开、Live 开；推送后 ready 增量 = 本地首供成功数 | 手工/联调清单（提链后） |
+| 11 | S-RACE-02 | 同 WS 两邮箱并发首插 | 两 unit 共一锚点 | `TestSupply_Race_S_RACE_02_ConcurrentFirstInsertDifferentEmails` |
+| 12 | S-RACE-05 | legacy 双读 email 不符 | 拒绝串号 | `TestSupply_Race_S_RACE_05_DualReadRejectsForeignEmail` |
 
 ## 首传锚点专项
 

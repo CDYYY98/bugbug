@@ -37,8 +37,17 @@
 | 售后 PUT | `PUT /admin/api/supply/accounts/{workspace_id}/credentials?email=` |
 | scan/propagate | body 可 `targets:[{workspace_id,email}]`；仅 `workspace_ids` = 该 WS 下全部账号；批上限按账号数 ≤50 |
 
-## 联调门
+## 审计修复回传（同分支后续提交）
 
-- Ops：Base URL + Admin Key → Probe（`GET /admin/api/products`）
-- 小车：Auto + Live；验收 ready 增量 = 本地首供成功数
-- 生产 Auto/Live 仍建议默认关、按需开
+安全/缺陷审计 + 竞态矩阵后已合入：
+
+- take 去重改为 `secret_ref`（同 WS 多邮箱 qty>1 可交付）
+- TTL 首锚：`ttl|ws` advisory + `ON CONFLICT`
+- targets/exists：按 `(ws,email)` 直查，不再 LIMIT 500 后过滤
+- upload `updated`/`duplicate` 与 dry_run：ownership 对齐
+- dual-read：person miss 时 legacy 必须 email 匹配；启动回填 person Redis
+- upload/PUT/propagate 共用 `supply-account:ws|email` 锁
+- migration `027`：退休无邮箱 identity 的 unit，并清理 health
+
+竞态矩阵（extract `codexflow_test`）：S-ID-01/03、S-TTL-01/02、S-API-01/02、S-RACE-02/05 全绿。
+

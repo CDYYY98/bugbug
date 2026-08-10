@@ -36,10 +36,11 @@ func (repository *CustomerRepository) SupplyAccountExists(ctx context.Context, a
 		WorkspaceID: workspaceID,
 		Email:       email,
 	}}, false)
-	if errors.Is(err, ErrSupplyAccountNotFound) || errors.Is(err, ErrAdminForbidden) {
+	if errors.Is(err, ErrSupplyAccountNotFound) {
 		return result, nil
 	}
 	if err != nil {
+		// Preserve ErrAdminForbidden / other authz failures — do not mask as exists=false.
 		return result, err
 	}
 	if len(accounts) == 0 {

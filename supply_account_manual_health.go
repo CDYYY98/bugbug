@@ -188,12 +188,23 @@ func (repository *CustomerRepository) loadCentralSupplyAccounts(ctx context.Cont
 	return accounts, nil
 }
 
+func supplyAccountMutationLockKey(workspaceID, email string) string {
+	return "supply-account:" + supplyIdentityLockKey(workspaceID, email)
+}
+
 func (repository *CustomerRepository) loadCentralSupplyAccountsByTargets(ctx context.Context, actor AdminActor, targets []supplyAccountTarget, mutate bool) ([]centralSupplyAccount, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return nil, errors.New("customer repository is not initialized")
+	}
 	if len(targets) == 0 {
 		return nil, errors.New("targets is required")
 	}
 	if len(targets) > manualSupplyAccountBatchLimit {
 		return nil, fmt.Errorf("targets cannot exceed %d items", manualSupplyAccountBatchLimit)
+	}
+	operator, all, err := manualSupplyAccountScope(actor, mutate)
+	if err != nil {
+		return nil, err
 	}
 	accounts := make([]centralSupplyAccount, 0, len(targets))
 	seen := make(map[string]struct{}, len(targets))
@@ -208,24 +219,48 @@ func (repository *CustomerRepository) loadCentralSupplyAccountsByTargets(ctx con
 			continue
 		}
 		seen[key] = struct{}{}
-		loaded, err := repository.loadCentralSupplyAccounts(ctx, actor, []string{workspaceID}, mutate)
-		if err != nil {
-			return nil, err
-		}
-		var match *centralSupplyAccount
-		for index := range loaded {
-			if strings.EqualFold(loaded[index].Email, email) {
-				match = &loaded[index]
-				break
+		var account centralSupplyAccount
+		err := repository.database.pool.QueryRow(ctx, `
+			SELECT identity.id, identity.workspace_external_id,
+			       identity.canonical_email_normalized,
+			       revision.secret_ref, revision.fingerprint,
+			       ownership.operator_username
+			FROM supply_identities identity
+			JOIN LATERAL (
+			    SELECT credential.secret_ref, credential.fingerprint
+			    FROM supply_credential_revisions credential
+			    WHERE credential.identity_id=identity.id
+			      AND credential.kind='session'
+			      AND credential.revoked_at IS NULL
+			    ORDER BY credential.observed_at DESC, credential.created_at DESC
+			    LIMIT 1
+			) revision ON TRUE
+			JOIN LATERAL (
+			    SELECT batch.operator_username
+			    FROM supply_upload_items item
+			    JOIN supply_upload_batches batch ON batch.id=item.batch_id
+			    WHERE item.identity_id=identity.id
+			      AND item.status='inserted'
+			    ORDER BY batch.created_at, item.created_at, item.item_index
+			    LIMIT 1
+			) ownership ON TRUE
+			WHERE identity.status <> 'retired'
+			  AND identity.workspace_external_id = $1
+			  AND identity.canonical_email_normalized = $2
+			  AND ($3::boolean OR ownership.operator_username=$4)`,
+			workspaceID, email, all, operator).Scan(
+			&account.IdentityID, &account.WorkspaceID, &account.Email, &account.SecretRef, &account.Fingerprint, &account.Owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if all {
+				return nil, ErrSupplyAccountNotFound
 			}
-		}
-		if match == nil {
-			if _, _, scopeErr := manualSupplyAccountScope(actor, mutate); scopeErr != nil {
-				return nil, scopeErr
-			}
+			// Distinguish "not visible to this operator" from hard authz failures already handled above.
 			return nil, ErrSupplyAccountNotFound
 		}
-		accounts = append(accounts, *match)
+		if err != nil {
+			return nil, fmt.Errorf("load central supply account %s/%s: %w", workspaceID, email, err)
+		}
+		accounts = append(accounts, account)
 	}
 	return accounts, nil
 }
@@ -657,13 +692,17 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		if loadErr != nil {
 			return receipt, loadErr
 		}
-		if len(loaded) != 1 {
+		switch len(loaded) {
+		case 0:
+			return receipt, ErrSupplyAccountNotFound
+		case 1:
+			email = strings.ToLower(strings.TrimSpace(loaded[0].Email))
+		default:
 			return receipt, errors.New("email is required when the workspace has multiple finished accounts")
 		}
-		email = strings.ToLower(strings.TrimSpace(loaded[0].Email))
 	}
 
-	lockKey := "supply-account:" + supplyIdentityLockKey(workspaceIDs[0], email)
+	lockKey := supplyAccountMutationLockKey(workspaceIDs[0], email)
 	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, lockKey); err != nil {
 		return receipt, err
 	}

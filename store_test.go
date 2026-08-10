@@ -103,6 +103,30 @@ func TestAuthorizedSub2AccountsBySecretRefs(t *testing.T) {
 	if err != nil || len(legacyLoaded) != 1 {
 		t.Fatalf("legacy dual-read failed: %#v err=%v", legacyLoaded, err)
 	}
+	// Person-scoped dual-read must not accept a legacy WS cipher tagged to another email.
+	if err := store.client.HSet(ctx, store.key("sub2:workspace:"+workspaceID),
+		"workspace_id", workspaceID,
+		"email", "other@example.test",
+		"account_cipher", ciphertext,
+		"updated_at", nowISO(),
+	).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef(workspaceID, "delivery@example.test")}); err == nil {
+		t.Fatal("legacy dual-read accepted cipher for a different email")
+	}
+	// Empty email on legacy WS key is also rejected for person-scoped refs.
+	if err := store.client.HSet(ctx, store.key("sub2:workspace:"+workspaceID),
+		"workspace_id", workspaceID,
+		"email", "",
+		"account_cipher", ciphertext,
+		"updated_at", nowISO(),
+	).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef(workspaceID, "delivery@example.test")}); err == nil {
+		t.Fatal("legacy dual-read accepted cipher without email tag")
+	}
 	for _, invalid := range []string{
 		"sub2:workspace:" + workspaceID,
 		"redis:sub2:workspace:",

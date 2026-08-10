@@ -19,6 +19,7 @@
 | 7 | [07-acceptance.md](07-acceptance.md) | 验收矩阵与测试名映射 |
 | 8 | [08-handoff-from-teampro.md](08-handoff-from-teampro.md) | teampro 原文归档（只读） |
 | 9 | [09-deploy-extract.md](09-deploy-extract.md) | 提链部署回传与联调门 |
+| 10 | [10-race-matrix.md](10-race-matrix.md) | 并发 / 双读竞态矩阵 |
 
 ## 工程入口（实现后）
 

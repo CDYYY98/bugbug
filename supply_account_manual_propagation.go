@@ -82,7 +82,7 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 		return result, err
 	}
 	defer connection.Release()
-	lockKey := "supply-account:" + account.WorkspaceID
+	lockKey := supplyAccountMutationLockKey(account.WorkspaceID, account.Email)
 	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, lockKey); err != nil {
 		return result, err
 	}

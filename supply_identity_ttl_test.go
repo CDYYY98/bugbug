@@ -34,22 +34,31 @@ func TestSupply_Identity_S_ID_01_ManyEmailsOneWS(t *testing.T) {
 	repository := NewCustomerRepository(database)
 	actor := AdminActor{Username: "alice", Role: adminRoleOperator}
 	ws := "workspace-multi-email"
-	accounts := make([]byte, 0, 512)
-	accounts = append(accounts, []byte(`{"accounts":[`)...)
+	accounts := make([]map[string]any, 0, 3)
 	for i := 0; i < 3; i++ {
-		if i > 0 {
-			accounts = append(accounts, ',')
-		}
 		email := fmt.Sprintf("user%d@example.com", i+1)
-		accounts = append(accounts, supplyUploadIntegrationPayloadAccount(t, ws, email, "cred-"+email)...)
+		token := supplyUploadTestJWT(t, map[string]any{
+			"email":                       email,
+			"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": ws},
+		})
+		accounts = append(accounts, map[string]any{
+			"credentials": map[string]any{
+				"access_token":  token + "cred-" + email,
+				"refresh_token": "refresh-cred-" + email,
+				"id_token":      "id-cred-" + email,
+				"email":         email,
+				"expires_at":    now.Add(24 * time.Hour).Unix(),
+				"plan_type":     "self_serve_business_usage_based",
+			},
+		})
 	}
-	accounts = append(accounts, ']', '}')
+	payload := supplyUploadTestPayload(t, accounts)
 
 	batch, err := repository.ImportSupplyUpload(ctx, store, actor, SupplyUploadInput{
 		ProductCode:      productCode,
 		SourceFilename:   "multi.json",
 		ServiceExpiresAt: now.Add(2 * time.Hour),
-		Payload:          accounts,
+		Payload:          payload,
 	}, now)
 	if err != nil {
 		t.Fatal(err)
@@ -199,17 +208,4 @@ func seedUploadProduct(t *testing.T, database *SupplyPostgres, productCode strin
 			enabled = true, updated_at = EXCLUDED.updated_at`, productID, productCode, now); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func supplyUploadIntegrationPayloadAccount(t *testing.T, workspaceID, email, fingerprintSeed string) []byte {
-	t.Helper()
-	full := supplyUploadIntegrationPayload(t, workspaceID, email, fingerprintSeed)
-	// strip outer {"accounts":[ ... ]}
-	const prefix = `{"accounts":[`
-	const suffix = `]}`
-	s := string(full)
-	if len(s) < len(prefix)+len(suffix) {
-		t.Fatal("payload too short")
-	}
-	return []byte(s[len(prefix) : len(s)-len(suffix)])
 }

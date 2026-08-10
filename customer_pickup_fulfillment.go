@@ -289,3 +289,26 @@ func workspaceFromSub2Account(account json.RawMessage) (string, error) {
 	}
 	return workspaceID, nil
 }
+
+func emailFromSub2Account(account json.RawMessage) (string, error) {
+	var metadata struct {
+		Name        string `json:"name"`
+		Credentials struct {
+			Email       string `json:"email"`
+			AccessToken string `json:"access_token"`
+		} `json:"credentials"`
+	}
+	if !json.Valid(account) || json.Unmarshal(account, &metadata) != nil {
+		return "", errors.New("sub2 account is invalid JSON")
+	}
+	email := normalizedEmail(metadata.Credentials.Email)
+	if email == "" {
+		email = normalizedEmail(metadata.Name)
+	}
+	if email == "" && strings.TrimSpace(metadata.Credentials.AccessToken) != "" {
+		if tokenEmail, err := EmailFromAccessToken(metadata.Credentials.AccessToken); err == nil {
+			email = normalizedEmail(tokenEmail)
+		}
+	}
+	return email, nil
+}

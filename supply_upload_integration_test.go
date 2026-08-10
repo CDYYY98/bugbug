@@ -277,7 +277,7 @@ func resetSupplyUploadIntegrationData(t *testing.T, database *SupplyPostgres) {
 		t.Fatal(err)
 	}
 	resetSupplyTestData(t, database)
-	if _, err := database.pool.Exec(ctx, `DELETE FROM customer_products WHERE code LIKE 'test-upload-sub2' OR code LIKE 'test-identity-%' OR code LIKE 'test-ttl-%' OR code LIKE 'test-dry-run'`); err != nil {
+	if _, err := database.pool.Exec(ctx, `DELETE FROM customer_products WHERE code LIKE 'test-upload-sub2' OR code LIKE 'test-identity-%' OR code LIKE 'test-ttl-%' OR code LIKE 'test-dry-run' OR code LIKE 'test-race-%' OR code LIKE 'test-exists-%'`); err != nil {
 		t.Fatal(err)
 	}
 }

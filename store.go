@@ -887,6 +887,26 @@ func (s *Store) UpsertAuthorizedSub2Account(ctx context.Context, workspaceID, em
 	return err
 }
 
+func pickAuthorizedSub2Fields(person, legacy map[string]string, wantEmail string) map[string]string {
+	if person["account_cipher"] != "" {
+		return person
+	}
+	if legacy["account_cipher"] == "" {
+		return nil
+	}
+	wantEmail = strings.ToLower(strings.TrimSpace(wantEmail))
+	if wantEmail == "" {
+		// Pure workspace secret_ref: legacy workspace key is authoritative during dual-read.
+		return legacy
+	}
+	stored := strings.ToLower(strings.TrimSpace(legacy["email"]))
+	// Person-scoped refs must not inherit a shared WS cipher belonging to another (or unknown) email.
+	if stored == "" || stored != wantEmail {
+		return nil
+	}
+	return legacy
+}
+
 func (s *Store) AuthorizedSub2AccountsByIDs(ctx context.Context, ids []int64) ([]json.RawMessage, []string, error) {
 	accounts, err := s.AccountsByIDs(ctx, ids)
 	if err != nil {
@@ -910,14 +930,17 @@ func (s *Store) AuthorizedSub2AccountsByIDs(ctx context.Context, ids []int64) ([
 	result := make([]json.RawMessage, 0, len(accounts))
 	missing := make([]string, 0)
 	for index := range accounts {
-		fields := personCommands[index].Val()
-		if fields["account_cipher"] == "" {
-			fields = legacyWorkspaceCommands[index].Val()
-		}
-		if fields["account_cipher"] == "" {
+		lowerEmail := strings.ToLower(strings.TrimSpace(accounts[index].Email))
+		fields := pickAuthorizedSub2Fields(personCommands[index].Val(), legacyWorkspaceCommands[index].Val(), lowerEmail)
+		if fields == nil || fields["account_cipher"] == "" {
 			fields = legacyEmailCommands[index].Val()
+			if fields["account_cipher"] != "" {
+				if stored := strings.ToLower(strings.TrimSpace(fields["email"])); stored != "" && stored != lowerEmail {
+					fields = nil
+				}
+			}
 		}
-		if fields["account_cipher"] == "" {
+		if fields == nil || fields["account_cipher"] == "" {
 			missing = append(missing, accounts[index].WorkspaceID)
 			continue
 		}
@@ -965,13 +988,10 @@ func (s *Store) AuthorizedSub2AccountsBySecretRefs(ctx context.Context, secretRe
 	}
 	result := make([]AuthorizedSub2Secret, 0, len(secretRefs))
 	for index, command := range commands {
-		fields := command.Val()
-		if len(fields) == 0 || fields["account_cipher"] == "" {
-			fields = legacyCommands[index].Val()
-		}
 		workspaceID := workspaces[index]
 		email := emails[index]
-		if len(fields) == 0 || fields["account_cipher"] == "" {
+		fields := pickAuthorizedSub2Fields(command.Val(), legacyCommands[index].Val(), email)
+		if fields == nil || fields["account_cipher"] == "" {
 			return nil, fmt.Errorf("sub2 credential %d was not found", index+1)
 		}
 		if strings.TrimSpace(fields["workspace_id"]) != workspaceID {
@@ -1094,8 +1114,15 @@ func (s *Store) ListAccountDetails(ctx context.Context) ([]AccountDetail, error)
 				detail.MailUpdatedAt = mailFields["updated_at"]
 			}
 		}
-		if (authCommands[i] != nil && len(authCommands[i].Val()) > 0) || (legacyAuthCommands[i] != nil && len(legacyAuthCommands[i].Val()) > 0) {
-			detail.Authorized = true
+		if authCommands[i] != nil {
+			personFields := authCommands[i].Val()
+			var legacyFields map[string]string
+			if legacyAuthCommands[i] != nil {
+				legacyFields = legacyAuthCommands[i].Val()
+			}
+			if pickAuthorizedSub2Fields(personFields, legacyFields, strings.ToLower(strings.TrimSpace(fields["email"]))) != nil {
+				detail.Authorized = true
+			}
 		}
 		detail.StatusLabel = resultStatusLabel(detail.LatestStatus)
 		details = append(details, detail)
@@ -1136,19 +1163,21 @@ func (s *Store) GetAccountProfile(ctx context.Context, accountID int64) (Account
 	if err != nil {
 		return AccountProfile{}, err
 	}
-	if len(authFields) == 0 {
-		authFields, err = s.client.HGetAll(ctx, s.key("sub2:workspace:"+fields["workspace_id"])).Result()
+	legacyAuthFields, err := s.client.HGetAll(ctx, s.key("sub2:workspace:"+fields["workspace_id"])).Result()
+	if err != nil {
+		return AccountProfile{}, err
+	}
+	picked := pickAuthorizedSub2Fields(authFields, legacyAuthFields, strings.ToLower(strings.TrimSpace(fields["email"])))
+	if picked == nil {
+		picked, err = s.client.HGetAll(ctx, s.key("sub2:"+strings.ToLower(fields["email"]))).Result()
 		if err != nil {
 			return AccountProfile{}, err
 		}
-	}
-	if len(authFields) == 0 {
-		authFields, err = s.client.HGetAll(ctx, s.key("sub2:"+strings.ToLower(fields["email"]))).Result()
-		if err != nil {
-			return AccountProfile{}, err
+		if stored := strings.ToLower(strings.TrimSpace(picked["email"])); stored != "" && stored != strings.ToLower(strings.TrimSpace(fields["email"])) {
+			picked = nil
 		}
 	}
-	profile.Account.Authorized = len(authFields) > 0
+	profile.Account.Authorized = picked != nil && picked["account_cipher"] != ""
 	resultIDs, err := s.client.LRange(ctx, s.key("account:results:"+id), 0, 199).Result()
 	if err != nil {
 		return AccountProfile{}, err

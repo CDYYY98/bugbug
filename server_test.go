@@ -124,8 +124,8 @@ func TestCustomerPortalAndPublicStatus(t *testing.T) {
 	}
 	page := httptest.NewRecorder()
 	server.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "CUSTOMER ACCESS") || !strings.Contains(page.Body.String(), "自动补池") || !strings.Contains(page.Body.String(), "/api/customer/register") {
-		t.Fatalf("customer portal response = %d %q", page.Code, page.Body.String())
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "BUGTEAM ACCESS") || !strings.Contains(page.Body.String(), "自动补池") || !strings.Contains(page.Body.String(), "/api/customer/register") {
+		t.Fatalf("customer portal response = %d", page.Code)
 	}
 	status := httptest.NewRecorder()
 	server.Handler().ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/api/public/status", nil))

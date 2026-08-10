@@ -208,8 +208,8 @@ func (repository *CustomerRepository) SendEmailOTP(ctx context.Context, email, s
 		repository.lastDevOTP = code
 		repository.lastDevOTPEmail = normalized
 	}
-	subject := "注册验证码"
-	body := fmt.Sprintf("您的验证码是 %s，%d 分钟内有效。如非本人操作请忽略。", code, cfg.ExpireMinutes)
+	subject := "【BugTeam】注册验证码"
+	body := fmt.Sprintf("您的验证码是 %s，%d 分钟内有效。如非本人操作请忽略。\n\n— BugTeam 爆炸车 Team 补货运营台", code, cfg.ExpireMinutes)
 	if mailer == nil || !mailer.Enabled() {
 		if cfg.DevCodeCapture {
 			return cfg.IntervalSec, nil

@@ -44,7 +44,7 @@ func loadSMTPMailerConfig() SMTPMailerConfig {
 		cfg.From = "noreply@akkkkk.top"
 	}
 	if cfg.FromName == "" {
-		cfg.FromName = "Shop"
+		cfg.FromName = "BugTeam"
 	}
 	return cfg
 }

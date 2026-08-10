@@ -26,10 +26,12 @@ var (
 )
 
 type CustomerRepository struct {
-	database    *SupplyPostgres
-	store       *Store
-	artifacts   *R2ArtifactStore
-	artifactKey ArtifactEncryptionKey
+	database       *SupplyPostgres
+	store          *Store
+	artifacts      *R2ArtifactStore
+	artifactKey    ArtifactEncryptionKey
+	lastDevOTP     string
+	lastDevOTPEmail string
 }
 
 type CustomerPrincipal struct {
@@ -38,7 +40,8 @@ type CustomerPrincipal struct {
 	OrganizationPublic string `json:"organization_id"`
 	OrganizationName   string `json:"organization_name"`
 	Account            string `json:"account"`
-	Email              string `json:"-"`
+	Email              string `json:"email"`
+	EmailVerified      bool   `json:"email_verified,omitempty"`
 	DisplayName        string `json:"display_name"`
 	Role               string `json:"role"`
 }
@@ -120,8 +123,8 @@ func (repository *CustomerRepository) CreateCustomer(ctx context.Context, input 
 	if organizationName == "" || len(organizationName) > 120 || displayName == "" || len(displayName) > 120 {
 		return CustomerPrincipal{}, errors.New("organization and display names are required and limited to 120 characters")
 	}
-	if len(input.Password) < 12 || len(input.Password) > 256 {
-		return CustomerPrincipal{}, errors.New("customer password must be between 12 and 256 characters")
+	if len(input.Password) < 8 || len(input.Password) > 256 {
+		return CustomerPrincipal{}, errors.New("customer password must be between 8 and 256 characters")
 	}
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
 	if err != nil {
@@ -178,7 +181,7 @@ func (repository *CustomerRepository) Authenticate(ctx context.Context, account,
 			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code, user_account.password_hash
 		FROM customer_users AS user_account
 		JOIN customer_organizations AS organization ON organization.id = user_account.organization_id
-		WHERE user_account.login_normalized = $1
+		WHERE (user_account.login_normalized = $1 OR user_account.email_normalized = $1)
 			AND user_account.status = 'active'
 			AND organization.status = 'active'`, normalized).Scan(
 		&principal.UserID, &principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,

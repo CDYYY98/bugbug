@@ -26,13 +26,15 @@ func TestCustomerRegistrationLimiter(t *testing.T) {
 }
 
 func TestCustomerRegistrationClient(t *testing.T) {
+	t.Setenv("CODEXFLOW_TRUST_PROXY", "")
 	request := httptest.NewRequest("POST", "https://example.com/api/customer/register", nil)
 	request.RemoteAddr = "198.51.100.20:443"
-	if got := customerRegistrationClient(request); got != "198.51.100.20" {
-		t.Fatalf("client address = %q", got)
-	}
 	request.Header.Set("X-Real-IP", "203.0.113.12")
+	if got := customerRegistrationClient(request); got != "198.51.100.20" {
+		t.Fatalf("untrusted proxy header must be ignored, got %q", got)
+	}
+	t.Setenv("CODEXFLOW_TRUST_PROXY", "1")
 	if got := customerRegistrationClient(request); got != "203.0.113.12" {
-		t.Fatalf("real client address = %q", got)
+		t.Fatalf("trusted real client address = %q", got)
 	}
 }

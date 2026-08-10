@@ -590,18 +590,7 @@ func (repository *CustomerRepository) importSupplyUploadAccount(ctx context.Cont
 		WHERE id = $1`, identityID, item.Email, item.PlanType, item.WorkspaceID, now); err != nil {
 		return supplyUploadImportResult{}, fmt.Errorf("update identity for workspace %s: %w", item.WorkspaceID, err)
 	}
-	var updatedUnitID string
-	err = tx.QueryRow(ctx, `
-		UPDATE supply_units
-		SET expires_at = $3, updated_at = $4, version = version + 1
-		WHERE identity_id = $1 AND capability_code = $2 AND status = 'ready'
-		RETURNING id`, identityID, batch.ProductCode, batch.ServiceExpiresAt, now).Scan(&updatedUnitID)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return supplyUploadImportResult{}, fmt.Errorf("update supply unit for workspace %s: %w", item.WorkspaceID, err)
-	}
-	if updatedUnitID != "" {
-		supplyUnitID = updatedUnitID
-	}
+	// Pinned clock: never extend/shorten expires_at on credential refresh.
 	return supplyUploadImportResult{status: supplyUploadStatusUpdated, identityID: identityID, supplyUnitID: supplyUnitID}, nil
 }
 
@@ -624,8 +613,8 @@ func (repository *CustomerRepository) insertSupplyUploadAccount(ctx context.Cont
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_identities(
 			id, provider_code, provider_subject_id, provider_account_id, status,
-			canonical_email_normalized, plan_type, workspace_external_id, created_at, updated_at)
-		VALUES ($1, 'openai', $2, $2, 'ready', $3, NULLIF($4, ''), $2, $5, $5)`,
+			canonical_email_normalized, plan_type, workspace_external_id, first_seen_at, created_at, updated_at)
+		VALUES ($1, 'openai', $2, $2, 'ready', $3, NULLIF($4, ''), $2, $5, $5, $5)`,
 		identityID, item.WorkspaceID, item.Email, item.PlanType, now); err != nil {
 		return supplyUploadImportResult{}, fmt.Errorf("create identity for workspace %s: %w", item.WorkspaceID, err)
 	}
@@ -641,13 +630,16 @@ func (repository *CustomerRepository) insertSupplyUploadAccount(ctx context.Cont
 		"source":       "operator_upload",
 		"upload_batch": batch.PublicID,
 		"workspace_id": item.WorkspaceID,
+		"clock_rule":   "first_seen_plus_1h",
 	})
+	// Commercial shelf clock is pinned at first warehouse sighting, not the upload form timestamp.
+	unitExpiresAt := now.UTC().Add(time.Hour)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_units(
 			id, identity_id, capability_code, status, effective_from, expires_at,
 			quality_snapshot, created_at, updated_at)
 		VALUES ($1, $2, $3, 'ready', $4, $5, $6::jsonb, $4, $4)`,
-		unitID, identityID, batch.ProductCode, now, batch.ServiceExpiresAt, string(qualitySnapshot)); err != nil {
+		unitID, identityID, batch.ProductCode, now, unitExpiresAt, string(qualitySnapshot)); err != nil {
 		return supplyUploadImportResult{}, fmt.Errorf("create supply unit for workspace %s: %w", item.WorkspaceID, err)
 	}
 	return supplyUploadImportResult{status: supplyUploadStatusInserted, identityID: identityID, supplyUnitID: unitID}, nil

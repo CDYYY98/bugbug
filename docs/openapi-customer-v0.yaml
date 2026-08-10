@@ -86,6 +86,27 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /api/customer/auth/send-verify-code:
+    post:
+      tags: [auth]
+      summary: Send email OTP for register/reset
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: {type: string, format: email}
+                scene: {type: string, enum: [register, reset], default: register}
+      responses:
+        "200":
+          description: OTP accepted for delivery
+        "400":
+          $ref: "#/components/responses/Error"
+        "429":
+          $ref: "#/components/responses/Error"
   /api/customer/login:
     post:
       tags: [auth]
@@ -219,6 +240,40 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Inventory"
+        "404":
+          $ref: "#/components/responses/Error"
+  /api/customer/inventory/shelves:
+    get:
+      tags: [pickup]
+      summary: Sellable expiry buckets (>=10m remaining)
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - name: product
+          in: query
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Aggregated shelf counts only
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [product, buckets, as_of]
+                properties:
+                  product: {type: string}
+                  as_of: {type: string, format: date-time}
+                  buckets:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        bucket_start: {type: string, format: date-time}
+                        available: {type: integer}
+                        minimum_remaining_seconds: {type: integer}
+                        maximum_remaining_seconds: {type: integer}
         "404":
           $ref: "#/components/responses/Error"
   /api/customer/pickup/orders:
@@ -539,27 +594,36 @@ components:
     RegisterRequest:
       type: object
       additionalProperties: false
-      required: [account, password, password_confirmation]
+      required: [email, username, password, password_confirmation, verify_code]
       properties:
-        account:
+        email:
+          type: string
+          format: email
+        username:
           type: string
           minLength: 3
           maxLength: 64
           pattern: "^[A-Za-z0-9._-]+$"
         password:
           type: string
-          minLength: 12
+          minLength: 8
           maxLength: 256
         password_confirmation:
           type: string
-          minLength: 12
+          minLength: 8
           maxLength: 256
+        verify_code:
+          type: string
+          minLength: 6
+          maxLength: 6
     LoginRequest:
       type: object
       additionalProperties: false
       required: [password]
       properties:
         account:
+          type: string
+        login:
           type: string
         email:
           type: string
@@ -691,6 +755,11 @@ components:
           type: integer
           minimum: 1
           maximum: 100
+        expiry_bucket_start:
+          type: string
+          format: date-time
+          nullable: true
+          description: When set, immediate slot buy for that 10m expiry bucket
     PickupOrder:
       type: object
       properties:
@@ -700,6 +769,17 @@ components:
           type: string
         quantity:
           type: integer
+        delivered_quantity:
+          type: integer
+        outstanding_quantity:
+          type: integer
+        source:
+          type: string
+          enum: [manual, auto_replenish]
+        expiry_bucket_start:
+          type: string
+          format: date-time
+          nullable: true
         quoted_total_fen:
           type: integer
           format: int64
@@ -711,7 +791,7 @@ components:
           format: int64
         state:
           type: string
-          enum: [waiting_inventory, ready, completed, cancelled, uncertain]
+          enum: [waiting_inventory, ready, partial, completed, cancelled, uncertain]
         created_at:
           type: string
           format: date-time
@@ -726,7 +806,7 @@ components:
           $ref: "#/components/schemas/PickupOrder"
         status:
           type: string
-          enum: [completed, waiting_inventory, ready]
+          enum: [completed, partial, waiting_inventory, ready]
         charged_fen:
           type: integer
           format: int64
@@ -822,6 +902,14 @@ components:
           type: integer
         poll_interval_seconds:
           type: integer
+        prefer_fresh_queue:
+          type: boolean
+          default: true
+        fresh_window_minutes:
+          type: integer
+          minimum: 1
+          maximum: 60
+          default: 20
         policy_state:
           type: string
         last_trigger_reason:

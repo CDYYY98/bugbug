@@ -61,6 +61,8 @@ type CustomerAutoReplenishSettings struct {
 	NextEvaluationAt        *time.Time `json:"next_evaluation_at,omitempty"`
 	LastError               string     `json:"last_error,omitempty"`
 	ExecutionNote           string     `json:"execution_note"`
+	PreferFreshQueue        bool       `json:"prefer_fresh_queue"`
+	FreshWindowMinutes      int        `json:"fresh_window_minutes"`
 }
 
 func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSettings {
@@ -72,7 +74,7 @@ func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSe
 		ReplenishOnETA:          true,
 		ForecastLeadMinutes:     30,
 		ReplenishOnSchedule:     false,
-		ScheduleIntervalMinutes: 60,
+		ScheduleIntervalMinutes: 50,
 		ScheduleQuantity:        1,
 		PollIntervalSeconds:     60,
 		PolicyState:             "disabled",
@@ -81,6 +83,8 @@ func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSe
 		TargetWatermark:         5,
 		CooldownMinutes:         15,
 		ExecutionMode:           "shadow",
+		PreferFreshQueue:        true,
+		FreshWindowMinutes:      20,
 		ExecutionNote:           "策略可保存并回读；当前不会自动创建订单或访问外部 Hub。",
 	}
 }

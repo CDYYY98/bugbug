@@ -369,8 +369,9 @@ func liveAutoReplenishTestSettings(productCode, hubID string, maxBudgetFen int64
 	return CustomerAutoReplenishSettings{
 		Enabled: true, ProductCode: productCode, LowWatermark: 0, TargetWatermark: 1,
 		ReplenishLimit: 1, ReplenishOnETA: true, ForecastLeadMinutes: 1,
-		ReplenishOnSchedule: false, ScheduleIntervalMinutes: 5, ScheduleQuantity: 1,
+		ReplenishOnSchedule: false, ScheduleIntervalMinutes: 50, ScheduleQuantity: 1,
 		PollIntervalSeconds: 5, ExecutionMode: "live", HubID: hubID, LivePush: true,
 		CooldownMinutes: 1, MaxBudgetFen: maxBudgetFen,
+		PreferFreshQueue: true, FreshWindowMinutes: 20,
 	}
 }

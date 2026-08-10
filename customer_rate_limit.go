@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	customerAPIWindow = time.Minute
-	customerAPILimit  = 120
+	customerAPIWindow     = time.Minute
+	customerAPILimit      = 120
+	customerOTPSendWindow = time.Minute
+	customerOTPSendLimit  = 3
 )
 
 type customerAPILimiter struct {
@@ -22,10 +24,18 @@ func newCustomerAPILimiter() *customerAPILimiter {
 }
 
 func (limiter *customerAPILimiter) allow(key string, now time.Time) (bool, time.Duration) {
+	return limiter.allowLimit(key, now, customerAPIWindow, customerAPILimit)
+}
+
+func (limiter *customerAPILimiter) allowOTPSend(ip string, now time.Time) (bool, time.Duration) {
+	return limiter.allowLimit("otp-send:"+ip, now, customerOTPSendWindow, customerOTPSendLimit)
+}
+
+func (limiter *customerAPILimiter) allowLimit(key string, now time.Time, window time.Duration, limit int) (bool, time.Duration) {
 	if limiter == nil || key == "" {
 		return true, 0
 	}
-	cutoff := now.Add(-customerAPIWindow)
+	cutoff := now.Add(-window)
 	limiter.mu.Lock()
 	defer limiter.mu.Unlock()
 
@@ -44,8 +54,8 @@ func (limiter *customerAPILimiter) allow(key string, now time.Time) (bool, time.
 	}
 
 	timestamps := limiter.attempts[key]
-	if len(timestamps) >= customerAPILimit {
-		retry := customerAPIWindow - now.Sub(timestamps[0])
+	if len(timestamps) >= limit {
+		retry := window - now.Sub(timestamps[0])
 		if retry < time.Second {
 			retry = time.Second
 		}

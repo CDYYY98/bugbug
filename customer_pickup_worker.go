@@ -33,10 +33,11 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 		WITH fifo AS (
 			SELECT DISTINCT ON (pickup.product_id)
 			       pickup.public_id, pickup.organization_id, pickup.requested_by_user_id,
-			       pickup.created_at
+			       pickup.priority_class, pickup.created_at
 			FROM customer_pickup_orders AS pickup
-			WHERE pickup.state IN ('waiting_inventory', 'ready')
-			ORDER BY pickup.product_id, pickup.created_at, pickup.public_id
+			WHERE pickup.state IN ('waiting_inventory', 'partial', 'ready')
+			  AND pickup.outstanding_quantity > 0
+			ORDER BY pickup.product_id, pickup.priority_class, pickup.created_at, pickup.public_id
 		)
 		SELECT fifo.public_id,
 		       organization.id, organization.public_id, organization.display_name,
@@ -47,7 +48,7 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 		JOIN customer_users AS user_account
 		  ON user_account.id = fifo.requested_by_user_id
 		 AND user_account.organization_id = fifo.organization_id
-		ORDER BY fifo.created_at, fifo.public_id
+		ORDER BY fifo.priority_class, fifo.created_at, fifo.public_id
 		LIMIT $1`, limit)
 	if err != nil {
 		return 0, fmt.Errorf("load automatic pickup product FIFO heads: %w", err)
@@ -84,7 +85,7 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 			processErrors = append(processErrors, fmt.Errorf("auto-fulfill pickup %s: %w", candidate.PublicID, err))
 			continue
 		}
-		if result.Status == "completed" {
+		if result.Status == "completed" || result.Status == "partial" {
 			progressed++
 		}
 	}

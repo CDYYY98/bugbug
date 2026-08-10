@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	customerRegistrationWindow = 15 * time.Minute
-	customerRegistrationLimit  = 5
+	// Soft ceiling only — registration is gated by email OTP, not IP throttling.
+	customerRegistrationWindow = time.Minute
+	customerRegistrationLimit  = 120
 )
 
 type customerRegistrationRequest struct {
@@ -149,11 +150,11 @@ func (s *Server) customerRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("密码至少 8 位，需包含大小写字母和数字"), http.StatusBadRequest)
 		return
 	}
+	if errors.Is(err, errCustomerAlreadyRegistered) || (err != nil && strings.Contains(err.Error(), "duplicate key")) {
+		writeError(w, errors.New("该邮箱或用户名已注册，请直接登录"), http.StatusConflict)
+		return
+	}
 	if err != nil {
-		if strings.Contains(err.Error(), "duplicate key") {
-			writeError(w, errors.New("该邮箱或用户名已注册，请直接登录"), http.StatusConflict)
-			return
-		}
 		writeError(w, errors.New("注册信息无效"), http.StatusBadRequest)
 		return
 	}

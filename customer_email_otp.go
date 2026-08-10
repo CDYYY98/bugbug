@@ -21,10 +21,11 @@ import (
 )
 
 var (
-	ErrEmailOTPRateLimited = errors.New("email otp send rate limited")
-	ErrEmailOTPInvalid     = errors.New("email otp is invalid")
-	ErrEmailOTPExhausted   = errors.New("email otp attempts exhausted")
-	ErrWeakPassword        = errors.New("password does not meet complexity requirements")
+	ErrEmailOTPRateLimited      = errors.New("email otp send rate limited")
+	ErrEmailOTPInvalid          = errors.New("email otp is invalid")
+	ErrEmailOTPExhausted        = errors.New("email otp attempts exhausted")
+	ErrWeakPassword             = errors.New("password does not meet complexity requirements")
+	errCustomerAlreadyRegistered = errors.New("customer email or username already registered")
 )
 
 type emailOTPConfig struct {
@@ -44,7 +45,7 @@ func loadEmailOTPConfig() emailOTPConfig {
 		expire = 10
 	}
 	if interval <= 0 {
-		interval = 60
+		interval = 15
 	}
 	if attempts <= 0 {
 		attempts = 5
@@ -301,6 +302,17 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 		return CustomerPrincipal{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	var taken bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM customer_users
+			WHERE login_normalized = $1 OR email_normalized = $2
+		)`, login, normalizedEmail).Scan(&taken); err != nil {
+		return CustomerPrincipal{}, fmt.Errorf("check customer uniqueness: %w", err)
+	}
+	if taken {
+		return CustomerPrincipal{}, errCustomerAlreadyRegistered
+	}
 	if err := repository.consumeEmailOTPTx(ctx, tx, normalizedEmail, "register", verifyCode, now); err != nil {
 		_ = tx.Commit(ctx)
 		return CustomerPrincipal{}, err

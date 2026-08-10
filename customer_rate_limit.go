@@ -9,9 +9,9 @@ import (
 
 const (
 	customerAPIWindow     = time.Minute
-	customerAPILimit      = 120
+	customerAPILimit      = 300
 	customerOTPSendWindow = time.Minute
-	customerOTPSendLimit  = 3
+	customerOTPSendLimit  = 30
 )
 
 type customerAPILimiter struct {

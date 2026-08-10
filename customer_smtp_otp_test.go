@@ -16,7 +16,7 @@ func TestLoadSMTPMailerConfigDefaults(t *testing.T) {
 	if !cfg.Enabled || cfg.Host != "smtp.resend.com" || cfg.Port != 465 {
 		t.Fatalf("unexpected cfg %#v", cfg)
 	}
-	if cfg.From != "noreply@akkkkk.top" || cfg.FromName != "Shop" {
+	if cfg.From != "noreply@akkkkk.top" || cfg.FromName != "BugTeam" {
 		t.Fatalf("unexpected from %#v", cfg)
 	}
 	if !cfg.SSL {

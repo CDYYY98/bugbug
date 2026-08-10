@@ -178,14 +178,17 @@ func (repository *CustomerRepository) Authenticate(ctx context.Context, account,
 	var passwordHash string
 	err = repository.database.pool.QueryRow(ctx, `
 		SELECT user_account.id, organization.id, organization.public_id, organization.display_name,
-			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code, user_account.password_hash
+			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code, user_account.password_hash,
+			user_account.email_verified_at IS NOT NULL
 		FROM customer_users AS user_account
 		JOIN customer_organizations AS organization ON organization.id = user_account.organization_id
 		WHERE (user_account.login_normalized = $1 OR user_account.email_normalized = $1)
 			AND user_account.status = 'active'
-			AND organization.status = 'active'`, normalized).Scan(
+			AND organization.status = 'active'
+			AND user_account.email_verified_at IS NOT NULL
+			AND user_account.email_normalized NOT LIKE '%@customer.invalid'`, normalized).Scan(
 		&principal.UserID, &principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,
-		&principal.Account, &principal.Email, &principal.DisplayName, &principal.Role, &passwordHash,
+		&principal.Account, &principal.Email, &principal.DisplayName, &principal.Role, &passwordHash, &principal.EmailVerified,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

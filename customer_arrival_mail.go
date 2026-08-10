@@ -54,14 +54,14 @@ func (repository *CustomerRepository) NotifyPickupArrivalEmails(ctx context.Cont
 	}
 	sent := 0
 	for _, row := range items {
-		subject := "提货到货通知"
+		subject := "【BugTeam】提货到货通知"
 		progress := fmt.Sprintf("%d/%d", row.Delivered, row.Quantity)
 		if row.State == "completed" {
-			subject = "提货已全部到货"
+			subject = "【BugTeam】提货已全部到货"
 		} else {
-			subject = "提货部分到货"
+			subject = "【BugTeam】提货部分到货"
 		}
-		body := fmt.Sprintf("订单 %s 已交付 %s。\n下载链接（需登录）：/api/customer/pickup/orders/%s/download?format=sub2\n",
+		body := fmt.Sprintf("订单 %s 已交付 %s。\n请登录 BugTeam 客户控制台下载：https://bugteam.team/ （订单下载需登录）\nAPI：/api/customer/pickup/orders/%s/download?format=sub2\n\n— BugTeam 爆炸车 Team 补货运营台\n",
 			row.PublicID, progress, row.PublicID)
 		if err := mailer.Send(row.Email, subject, body); err != nil {
 			log.Printf("arrival mail %s: %v", row.PublicID, err)

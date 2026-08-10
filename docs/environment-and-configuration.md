@@ -32,7 +32,7 @@
 | `CODEXFLOW_SMTP_USERNAME` | SMTP | 空 | 如 `resend` |
 | `CODEXFLOW_SMTP_PASSWORD` | SMTP | 空 | **仅部署机**；勿入库 |
 | `CODEXFLOW_SMTP_FROM` | SMTP | `noreply@akkkkk.top` | From 地址 |
-| `CODEXFLOW_SMTP_FROM_NAME` | SMTP | `Shop` | From 显示名 |
+| `CODEXFLOW_SMTP_FROM_NAME` | SMTP | `BugTeam` | From 显示名（爆炸车 Team 补货运营台） |
 | `CODEXFLOW_SMTP_SSL` | SMTP | `1` | 隐式 TLS（465） |
 | `CODEXFLOW_SMTP_STARTTLS` | SMTP | `0` | STARTTLS |
 | `CODEXFLOW_EMAIL_OTP_EXPIRE_MIN` | OTP | `10` | 验证码有效分钟 |

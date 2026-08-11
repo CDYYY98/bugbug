@@ -16,7 +16,6 @@ var (
 	ErrAgentInviteRequired        = errors.New("invite code is required")
 	ErrAgentInviteInvalid         = errors.New("invite code is invalid")
 	ErrAgentInviteRateUnset       = errors.New("invite default rate is not set")
-	ErrAgentInviteExhausted       = errors.New("invite code redemptions exhausted")
 	ErrAgentRateInvalid           = errors.New("agent rate is invalid")
 	ErrAgentNotDirectChild        = errors.New("target is not a direct child organization")
 	ErrAgentInsufficientBalance   = errors.New("insufficient available balance")
@@ -26,7 +25,13 @@ var (
 	ErrAgentIdempotencyConflict   = errors.New("agent topup idempotency conflict")
 	ErrAgentNotTopAgent           = errors.New("only top agents may redeem platform codes")
 	ErrAgentTierInvalid           = errors.New("rate tier is invalid")
-	ErrAgentRateDecreaseForbidden = errors.New("agent rate decrease requires controlled asset migration")
+	ErrAgentRateResidualHold      = errors.New("rate decrease blocked by residual wallet hold")
+	ErrAgentRateUnusedCDK         = errors.New("rate decrease blocked by unused self-issued CDK")
+	ErrAgentRateCooldown          = errors.New("rate change is cooling down")
+	ErrAgentExpectedStateConflict = errors.New("agent rate expected state conflict")
+	ErrAgentTopupExpectedRequired = errors.New("agent topup expected debit is required")
+	ErrAgentTopupExpectedConflict = errors.New("agent topup expected debit conflict")
+	ErrAgentCDKRateInversion      = errors.New("agent CDK cannot be redeemed into a lower-rate organization")
 )
 
 type AgentRateTier struct {
@@ -50,12 +55,66 @@ type AgentChildSummary struct {
 	IsTopAgent         bool    `json:"is_top_agent"`
 }
 
+type AgentOrganizationPortalMeta struct {
+	Rate              float64  `json:"rate"`
+	IsTopAgent        bool     `json:"is_top_agent"`
+	InviteCode        string   `json:"invite_code"`
+	InviteDefaultRate *float64 `json:"invite_default_rate"`
+}
+
+type CustomerAgentChildrenResponse struct {
+	Children []AgentChildSummary `json:"children"`
+	AgentOrganizationPortalMeta
+}
+
 type AgentTopupResult struct {
 	ChildOrganizationPublic string `json:"child_organization_id"`
 	CreditFen               int64  `json:"credit_fen"`
 	DebitFen                int64  `json:"debit_fen"`
 	ParentAvailableFen      int64  `json:"parent_available_fen"`
 	ChildAvailableFen       int64  `json:"child_available_fen"`
+}
+
+type AgentTopupPreview struct {
+	ChildOrganizationPublic string  `json:"child_organization_id"`
+	CreditFen               int64   `json:"credit_fen"`
+	DebitFen                int64   `json:"debit_fen"`
+	ParentRate              float64 `json:"parent_rate"`
+	ChildRate               float64 `json:"child_rate"`
+	EstimatedSpreadFen      int64   `json:"estimated_spread_fen"`
+}
+
+type AgentRateChangePreview struct {
+	ChildOrganizationPublic string     `json:"child_organization_id"`
+	CurrentRate             float64    `json:"current_rate"`
+	NewRate                 float64    `json:"new_rate"`
+	PostedFen               int64      `json:"posted_fen"`
+	HeldFen                 int64      `json:"held_fen"`
+	AvailableFen            int64      `json:"available_fen"`
+	NewAvailableFen         int64      `json:"new_available_fen"`
+	BurnedFen               int64      `json:"burned_fen"`
+	WalletVersion           int64      `json:"wallet_version"`
+	CanCommit               bool       `json:"can_commit"`
+	Blockers                []string   `json:"blockers"`
+	CooldownUntil           *time.Time `json:"cooldown_until,omitempty"`
+}
+
+type AgentRateChangeInput struct {
+	ChildOrganizationPublic string  `json:"child_organization_id"`
+	NewRate                 float64 `json:"new_rate"`
+	ExpectedRate            float64 `json:"expected_rate"`
+	ExpectedAvailableFen    int64   `json:"expected_available_fen"`
+	ExpectedWalletVersion   int64   `json:"expected_wallet_version"`
+	IdempotencyKey          string  `json:"idempotency_key"`
+}
+
+type AgentRateChangeResult struct {
+	ChildOrganizationPublic string  `json:"child_organization_id"`
+	OldRate                 float64 `json:"old_rate"`
+	NewRate                 float64 `json:"new_rate"`
+	OldAvailableFen         int64   `json:"old_available_fen"`
+	NewAvailableFen         int64   `json:"new_available_fen"`
+	BurnedFen               int64   `json:"burned_fen"`
 }
 
 type AgentOpenChildInput struct {
@@ -152,21 +211,20 @@ func (repository *CustomerRepository) resolveInviteCode(ctx context.Context, tx 
 	}
 	var platformID string
 	var defaultRate float64
-	var maxRedemptions, redemptionCount int
 	err := tx.QueryRow(ctx, `
-		SELECT id::text, default_rate::float8, max_redemptions, redemption_count
+		SELECT id::text, default_rate::float8
 		FROM agent_platform_invite_codes
 		WHERE upper(code) = $1 AND active AND revoked_at IS NULL
-		FOR UPDATE`, code).Scan(&platformID, &defaultRate, &maxRedemptions, &redemptionCount)
+		FOR SHARE`, code).Scan(&platformID, &defaultRate)
 	if err == nil {
 		if defaultRate <= 0 {
 			return inviteResolution{}, ErrAgentInviteRateUnset
 		}
-		if redemptionCount >= maxRedemptions {
-			return inviteResolution{}, ErrAgentInviteExhausted
-		}
 		if err := assertActiveTierRate(ctx, tx, defaultRate); err != nil {
 			return inviteResolution{}, err
+		}
+		if rateToMicros(defaultRate) != agentMinimumRateMicros {
+			return inviteResolution{}, ErrAgentRateInvalid
 		}
 		return inviteResolution{
 			SourceKind:       "platform",
@@ -186,7 +244,8 @@ func (repository *CustomerRepository) resolveInviteCode(ctx context.Context, tx 
 	err = tx.QueryRow(ctx, `
 		SELECT id::text, rate::float8, invite_default_rate IS NOT NULL, COALESCE(invite_default_rate::float8, 0)
 		FROM customer_organizations
-		WHERE invite_code_active AND invite_code IS NOT NULL AND upper(invite_code) = $1 AND status = 'active'`, code).Scan(
+		WHERE invite_code_active AND invite_code IS NOT NULL AND upper(invite_code) = $1 AND status = 'active'
+		FOR SHARE`, code).Scan(
 		&inviterID, &inviterRate, &rateSet, &inviteRate)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return inviteResolution{}, ErrAgentInviteInvalid

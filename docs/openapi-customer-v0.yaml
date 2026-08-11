@@ -587,10 +587,32 @@ components:
   schemas:
     ErrorBody:
       type: object
-      required: [error]
+      description: |
+        Minimal structured error contract. `error` remains for backward compatibility.
+        Clients should branch on `code` and `status`; `field`/`fields` and
+        `retry_after` are optional diagnostics.
+      required: [error, code, status, fields]
       properties:
         error:
           type: string
+        code:
+          type: string
+          example: bad_request
+        status:
+          type: integer
+          example: 400
+        field:
+          type: string
+          description: Single invalid field when the handler can identify it.
+        fields:
+          type: array
+          items:
+            type: string
+          default: []
+        retry_after:
+          type: integer
+          minimum: 0
+          description: Seconds until retry, mirrored from Retry-After when available.
     RegisterRequest:
       type: object
       additionalProperties: false
@@ -607,11 +629,13 @@ components:
         password:
           type: string
           minLength: 8
-          maxLength: 256
+          maxLength: 72
+          description: Valid UTF-8, 8–72 UTF-8 bytes; no composition requirement.
         password_confirmation:
           type: string
           minLength: 8
-          maxLength: 256
+          maxLength: 72
+          description: Must exactly match password; same UTF-8 byte-length rule.
         verify_code:
           type: string
           minLength: 6

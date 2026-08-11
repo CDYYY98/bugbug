@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>代理费率阶梯与亏损风险评估｜BugTeam</title>
+  <style>
+    :root {
+      --ink: #17201d;
+      --muted: #5e6965;
+      --paper: #f4f0e6;
+      --paper-deep: #e8e1d2;
+      --white: #fffdf7;
+      --line: #cfc8b9;
+      --green: #087f5b;
+      --green-soft: #dcefe6;
+      --amber: #b76712;
+      --amber-soft: #f5e5c9;
+      --red: #a33a2b;
+      --red-soft: #f2dcd5;
+      --navy: #20465a;
+      --shadow: 0 18px 50px rgba(23, 32, 29, .12);
+      --radius: 18px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        linear-gradient(90deg, rgba(23,32,29,.035) 1px, transparent 1px),
+        linear-gradient(rgba(23,32,29,.035) 1px, transparent 1px),
+        var(--paper);
+      background-size: 32px 32px;
+      font-family: "Noto Sans CJK SC", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+      line-height: 1.7;
+    }
+
+    button, input { font: inherit; }
+    a { color: inherit; }
+
+    .masthead {
+      position: relative;
+      overflow: hidden;
+      min-height: 520px;
+      padding: 28px clamp(24px, 6vw, 96px) 70px;
+      color: var(--white);
+      background: var(--ink);
+    }
+    .masthead::after {
+      content: "";
+      position: absolute;
+      width: 420px;
+      height: 420px;
+      right: -120px;
+      bottom: -220px;
+      border: 70px solid rgba(220,239,230,.11);
+      border-radius: 50%;
+    }
+    .masthead::before {
+      content: "1.0";
+      position: absolute;
+      right: clamp(20px, 8vw, 140px);
+      top: 86px;
+      color: rgba(255,255,255,.055);
+      font: 900 clamp(130px, 22vw, 310px)/1 Georgia, "Times New Roman", serif;
+      letter-spacing: -.08em;
+    }
+
+    .topbar {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      max-width: 1280px;
+      margin: 0 auto 84px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 800;
+      letter-spacing: .06em;
+    }
+    .brand-mark {
+      display: grid;
+      place-items: center;
+      width: 34px;
+      height: 34px;
+      color: var(--ink);
+      background: #8be0bd;
+      border-radius: 50%;
+      font: 900 13px Georgia, serif;
+    }
+    .actions { display: flex; gap: 10px; }
+    .btn {
+      border: 1px solid rgba(255,255,255,.28);
+      border-radius: 999px;
+      padding: 9px 16px;
+      color: inherit;
+      background: transparent;
+      cursor: pointer;
+      transition: .2s ease;
+    }
+    .btn:hover { background: rgba(255,255,255,.1); transform: translateY(-1px); }
+
+    .hero {
+      position: relative;
+      z-index: 1;
+      max-width: 1280px;
+      margin: auto;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      margin-bottom: 22px;
+      color: #a9d9c5;
+      font-size: 13px;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+    }
+    .eyebrow::before { content: ""; width: 42px; height: 1px; background: currentColor; }
+    h1, h2, h3 {
+      margin: 0;
+      font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", serif;
+      line-height: 1.15;
+    }
+    h1 {
+      max-width: 850px;
+      font-size: clamp(43px, 7vw, 86px);
+      letter-spacing: -.05em;
+    }
+    .dek {
+      max-width: 750px;
+      margin: 28px 0 0;
+      color: #cbd5d1;
+      font-size: clamp(17px, 2vw, 22px);
+    }
+
+    main {
+      max-width: 1280px;
+      margin: -36px auto 0;
+      padding: 0 clamp(18px, 4vw, 48px) 80px;
+      position: relative;
+      z-index: 3;
+    }
+
+    .verdict {
+      display: grid;
+      grid-template-columns: 170px 1fr;
+      background: var(--white);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .verdict-label {
+      display: grid;
+      place-items: center;
+      padding: 28px 20px;
+      color: white;
+      background: var(--green);
+      font: 800 22px "Noto Serif CJK SC", "Songti SC", serif;
+      letter-spacing: .12em;
+    }
+    .verdict-copy { padding: 28px 34px; font-size: 18px; }
+    .verdict-copy strong { color: var(--green); }
+
+    section { margin-top: 76px; }
+    .section-head {
+      display: grid;
+      grid-template-columns: minmax(220px, .7fr) 1.3fr;
+      gap: 44px;
+      align-items: end;
+      margin-bottom: 28px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--line);
+    }
+    .section-no {
+      display: block;
+      margin-bottom: 8px;
+      color: var(--green);
+      font: 700 12px/1 "Noto Sans CJK SC", sans-serif;
+      letter-spacing: .18em;
+    }
+    h2 { font-size: clamp(30px, 4vw, 48px); letter-spacing: -.035em; }
+    .section-intro { margin: 0; color: var(--muted); }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 1px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--line);
+    }
+    .metric { padding: 25px; background: var(--white); }
+    .metric b {
+      display: block;
+      color: var(--green);
+      font: 800 32px/1.1 Georgia, "Times New Roman", serif;
+    }
+    .metric span { display: block; margin-top: 8px; color: var(--muted); font-size: 13px; }
+
+    .split {
+      display: grid;
+      grid-template-columns: 1.05fr .95fr;
+      gap: 24px;
+      align-items: stretch;
+    }
+    .panel {
+      padding: clamp(24px, 4vw, 42px);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--white);
+    }
+    .panel.dark { color: var(--white); background: var(--navy); border-color: var(--navy); }
+    .panel h3 { margin-bottom: 16px; font-size: 25px; }
+    .formula {
+      margin: 24px 0;
+      padding: 18px 20px;
+      border-left: 4px solid #8be0bd;
+      background: rgba(139,224,189,.1);
+      font: 700 clamp(17px, 2vw, 23px)/1.5 Georgia, "Times New Roman", serif;
+    }
+    .panel.dark p { color: #d8e1de; }
+    .callout {
+      margin-top: 18px;
+      padding: 17px 19px;
+      border-radius: 12px;
+      color: var(--red);
+      background: var(--red-soft);
+      font-weight: 650;
+    }
+
+    .ladder {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 10px;
+      align-items: end;
+    }
+    .step {
+      min-height: var(--height);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 17px 14px;
+      border: 1px solid #8eb6a5;
+      border-radius: 14px 14px 4px 4px;
+      background: var(--green-soft);
+    }
+    .step small { color: var(--muted); }
+    .step b { font: 800 29px/1 Georgia, serif; color: var(--green); }
+    .step strong { font-size: 15px; }
+
+    .model-switch {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    .model-btn {
+      padding: 10px 15px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--white);
+      cursor: pointer;
+    }
+    .model-btn.active { color: white; background: var(--ink); border-color: var(--ink); }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--white);
+    }
+    th, td { padding: 15px 17px; text-align: left; border-bottom: 1px solid var(--line); }
+    th {
+      color: var(--muted);
+      background: var(--paper-deep);
+      font-size: 12px;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: #faf7ef; }
+    .tag {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 750;
+    }
+    .tag.good { color: var(--green); background: var(--green-soft); }
+    .tag.warn { color: var(--amber); background: var(--amber-soft); }
+    .tag.bad { color: var(--red); background: var(--red-soft); }
+
+    .risk-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    .risk-list { margin: 0; padding: 0; list-style: none; }
+    .risk-list li {
+      position: relative;
+      padding: 14px 0 14px 28px;
+      border-bottom: 1px solid var(--line);
+    }
+    .risk-list li:last-child { border-bottom: 0; }
+    .risk-list li::before {
+      content: "";
+      position: absolute;
+      left: 2px;
+      top: 23px;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--red);
+    }
+    .safe .risk-list li::before { background: var(--green); }
+
+    .invite-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    .invite-card {
+      padding: 28px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--white);
+    }
+    .invite-card.privileged { border-top: 5px solid var(--amber); }
+    .invite-card.normal { border-top: 5px solid var(--green); }
+    .invite-card h3 { font-size: 24px; }
+    .invite-card ul { padding-left: 20px; color: var(--muted); }
+
+    .calculator {
+      display: grid;
+      grid-template-columns: .8fr 1.2fr;
+      gap: 22px;
+      padding: 30px;
+      color: white;
+      background: var(--ink);
+      border-radius: var(--radius);
+    }
+    .controls { display: grid; gap: 15px; }
+    label { display: grid; gap: 6px; color: #cbd5d1; font-size: 13px; }
+    input {
+      width: 100%;
+      padding: 12px 13px;
+      color: white;
+      border: 1px solid #5d6d67;
+      border-radius: 9px;
+      outline: 0;
+      background: #26312d;
+    }
+    input:focus { border-color: #8be0bd; }
+    .calc-output {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      align-content: start;
+    }
+    .calc-cell {
+      min-height: 112px;
+      padding: 18px;
+      border: 1px solid #465650;
+      border-radius: 12px;
+      background: #202a26;
+    }
+    .calc-cell small { color: #9faca7; }
+    .calc-cell b { display: block; margin-top: 10px; color: #8be0bd; font: 800 25px Georgia, serif; }
+
+    .timeline { counter-reset: phase; display: grid; gap: 12px; }
+    .phase {
+      counter-increment: phase;
+      display: grid;
+      grid-template-columns: 54px 1fr auto;
+      gap: 18px;
+      align-items: center;
+      padding: 18px;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--white);
+    }
+    .phase::before {
+      content: counter(phase, decimal-leading-zero);
+      color: var(--green);
+      font: 800 22px Georgia, serif;
+    }
+    .phase strong { display: block; }
+    .phase span { color: var(--muted); font-size: 13px; }
+
+    footer {
+      padding: 42px clamp(22px, 6vw, 80px);
+      color: #aeb9b5;
+      background: var(--ink);
+    }
+    .footer-inner { max-width: 1280px; margin: auto; display: flex; justify-content: space-between; gap: 30px; }
+    .source { max-width: 850px; font-size: 12px; }
+
+    @media (max-width: 900px) {
+      .topbar { margin-bottom: 56px; }
+      .metrics { grid-template-columns: 1fr 1fr; }
+      .section-head, .split, .calculator { grid-template-columns: 1fr; }
+      .ladder { grid-template-columns: repeat(3, 1fr); align-items: stretch; }
+      .step { min-height: 150px; }
+      .risk-grid, .invite-cards { grid-template-columns: 1fr; }
+      .verdict { grid-template-columns: 1fr; }
+      .verdict-label { place-items: start; }
+    }
+    @media (max-width: 600px) {
+      .masthead { min-height: 470px; }
+      .actions .btn:first-child { display: none; }
+      .metrics, .calc-output { grid-template-columns: 1fr; }
+      .ladder { grid-template-columns: 1fr 1fr; }
+      .phase { grid-template-columns: 42px 1fr; }
+      .phase .tag { grid-column: 2; justify-self: start; }
+      th, td { padding: 12px 10px; font-size: 13px; }
+      .footer-inner { display: block; }
+    }
+
+    @media print {
+      body { background: white; }
+      .masthead { min-height: auto; padding-bottom: 40px; }
+      .actions, .model-switch, .calculator { display: none !important; }
+      main { margin-top: 0; }
+      section { break-inside: avoid; margin-top: 42px; }
+      .panel, .invite-card, .phase, table { break-inside: avoid; }
+      .verdict { box-shadow: none; }
+      footer { color: var(--ink); background: white; border-top: 1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+  <header class="masthead">
+    <div class="topbar">
+      <div class="brand"><span class="brand-mark">BT</span> BUGTEAM · OPERATIONS REVIEW</div>
+      <div class="actions">
+        <button class="btn" onclick="location.href='#recommendation'">查看结论</button>
+        <button class="btn" onclick="window.print()">打印 / 导出 PDF</button>
+      </div>
+    </div>
+    <div class="hero">
+      <div class="eyebrow">Agent economics · evidence review</div>
+      <h1>代理费率阶梯<br>与亏损风险评估</h1>
+      <p class="dek">顶级代理按 SKU 原价，下游每级累加 20 个百分点：这套模型是否合理，哪里会套利，哪里会让平台真正赔钱。</p>
+    </div>
+  </header>
+
+  <main>
+    <article class="verdict" id="recommendation">
+      <div class="verdict-label">最终建议</div>
+      <div class="verdict-copy">
+        <strong>1.0–3.0 严格公共阶梯 + 普通邀请码无限 + 顶级入场单独审批。</strong>
+        不开放单组织任意费率。1.0 → 1.2 → 1.4 的数学模型本身不会凭空放大购买力；真正决定是否亏钱的是 SKU 原价能否覆盖采购、售后、坏单和资金成本。
+      </div>
+    </article>
+
+    <section>
+      <div class="section-head">
+        <div><span class="section-no">01 / PRODUCTION SNAPSHOT</span><h2>现网真相</h2></div>
+        <p class="section-intro">以下为 2026-08-12 对生产 PostgreSQL 的聚合只读查询，不含邮箱、用户名、邀请码等个人或敏感数据。</p>
+      </div>
+      <div class="metrics">
+        <div class="metric"><b>2</b><span>生产组织，均为顶级代理</span></div>
+        <div class="metric"><b>0.2</b><span>两个组织当前费率</span></div>
+        <div class="metric"><b>¥0.00</b><span>钱包余额、订单、hold、兑换码</span></div>
+        <div class="metric"><b>¥5/h</b><span>唯一启用 SKU：Team 1小时</span></div>
+      </div>
+      <p class="callout">当前是相对干净的迁移窗口：没有余额和在途订单需要重估。但真实采购成本没有进入数据库，所以“¥5/h 是否盈利”仍无法由系统证明。</p>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <div><span class="section-no">02 / ECONOMIC MODEL</span><h2>为什么阶梯不凭空造钱</h2></div>
+        <p class="section-intro">系统里的 rate 是售价乘数。rate=1 是 SKU 基准价，rate=1.2 是基准价的 120%，并不是余额抽成比例。</p>
+      </div>
+      <div class="split">
+        <div class="panel dark">
+          <h3>两条核心公式</h3>
+          <div class="formula">成交价 = SKU 目录价 × 当前组织 rate</div>
+          <div class="formula">上级扣款 = 下级到账 × 上级 rate ÷ 下级 rate</div>
+          <p>顶级 rate=1，给 rate=1.2 的下级充值 ¥120，上级只扣 ¥100。下级用 ¥120 按 ¥6/件可以买 20 件；上级用 ¥100 按 ¥5/件也可以买 20 件。余额数字变多，但目录购买力保持一致。</p>
+        </div>
+        <div class="panel">
+          <h3>真正的盈亏边界</h3>
+          <p><strong>顶级每单收入：</strong>SKU 目录价 × 1.0</p>
+          <p><strong>平台全成本：</strong>采购 + 支付 + 坏单 + 售后 + 基础设施 + 资金占用</p>
+          <div class="callout">只有当平台全成本 ≤ SKU 目录价时，顶级 rate=1 才不亏。当前代码没有 cost 字段或成本地板联动。</div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <div><span class="section-no">03 / LADDER</span><h2>建议的 1.0 + n×0.2 阶梯</h2></div>
+        <p class="section-intro">这里的“累加 20%”建议明确为每级加 0.2，即相对 SKU 基准价增加 20 个百分点；不是每级乘 1.2。</p>
+      </div>
+      <div class="ladder">
+        <div class="step" style="--height:150px"><small>顶级</small><b>1.0</b><strong>¥5.00</strong></div>
+        <div class="step" style="--height:180px"><small>一级下级</small><b>1.2</b><strong>¥6.00</strong></div>
+        <div class="step" style="--height:210px"><small>二级下级</small><b>1.4</b><strong>¥7.00</strong></div>
+        <div class="step" style="--height:240px"><small>三级下级</small><b>1.6</b><strong>¥8.00</strong></div>
+        <div class="step" style="--height:270px"><small>四级下级</small><b>1.8</b><strong>¥9.00</strong></div>
+        <div class="step" style="--height:300px"><small>五级下级</small><b>2.0</b><strong>¥10.00</strong></div>
+        <div class="step" style="--height:330px"><small>六级下级</small><b>2.2</b><strong>¥11.00</strong></div>
+        <div class="step" style="--height:360px"><small>七级下级</small><b>2.4</b><strong>¥12.00</strong></div>
+        <div class="step" style="--height:390px"><small>八级下级</small><b>2.6</b><strong>¥13.00</strong></div>
+        <div class="step" style="--height:420px"><small>九级下级</small><b>2.8</b><strong>¥14.00</strong></div>
+        <div class="step" style="--height:450px"><small>最高档</small><b>3.0</b><strong>¥15.00</strong></div>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <div><span class="section-no">04 / OPTIONS</span><h2>三种方案怎么选</h2></div>
+        <p class="section-intro">点击切换方案。结论重点考虑现有代码兼容、利润防误配、运营解释成本和特殊合同灵活性。</p>
+      </div>
+      <div class="model-switch">
+        <button class="model-btn" data-model="free">完全取消档位</button>
+        <button class="model-btn" data-model="hybrid">档位 + Admin 例外</button>
+        <button class="model-btn active" data-model="ladder">严格加价阶梯</button>
+      </div>
+      <table>
+        <thead><tr><th>维度</th><th>评价</th><th id="model-title">严格加价阶梯</th></tr></thead>
+        <tbody id="model-body"></tbody>
+      </table>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <div><span class="section-no">05 / RISK MAP</span><h2>哪些会亏，哪些不会</h2></div>
+        <p class="section-intro">把业务选择与真实资金漏洞分开，否则很容易为了“防亏”去破坏一个本来守恒的渠道模型。</p>
+      </div>
+      <div class="risk-grid">
+        <div class="panel">
+          <h3>真实亏损与运营风险</h3>
+          <ul class="risk-list">
+            <li>SKU 目录价低于真实全成本；当前没有成本字段。</li>
+            <li>旧 0.2–0.8 折扣档与 1.0+ 新档同时启用，运营误发低价顶级。</li>
+            <li>Admin 可直接给任意组织加余额，绕过“真钱只进顶级”的边界。</li>
+            <li>平台顶级入场码无限公开，泄漏后可批量制造高权限身份。</li>
+            <li>没有最高费率，终端价格无限上涨，造成投诉、退款和品牌损失。</li>
+            <li>代理充值、改价、开下级等关键操作审计不足。</li>
+          </ul>
+        </div>
+        <div class="panel safe">
+          <h3>不会直接造成平台亏损</h3>
+          <ul class="risk-list">
+            <li>普通代理邀请码无限使用：新注册钱包余额为 0。</li>
+            <li>下级 rate 高于上级：充值公式按比例扣款，购买力近似守恒。</li>
+            <li>允许跳档：利润分配更激进，但不是平台资产凭空增加。</li>
+            <li>提高已有组织 rate：会降低其余额购买力，对平台更安全。</li>
+            <li>代理 CDK：生成时已先扣发行人余额，兑换不会二次增发购买力。</li>
+            <li>历史订单：建单时已有价格快照，不随组织新费率重算。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <div><span class="section-no">06 / INVITES</span><h2>邀请码必须拆成两类</h2></div>
+        <p class="section-intro">“不限次数”适合普通渠道邀请码，但不适合默认授予顶级身份的平台入口。</p>
+      </div>
+      <div class="invite-cards">
+        <article class="invite-card normal">
+          <span class="tag good">可以无限</span>
+          <h3>普通代理邀请码</h3>
+          <ul>
+            <li>默认费率等于邀请人自身费率。</li>
+            <li>也可从不低于自身的合法 active tier 中选择。</li>
+            <li>注册后建立父子关系，初始钱包为 0。</li>
+            <li>保留轮换、主动撤销、按邀请码/IP/邮箱速率限制和兑换审计。</li>
+          </ul>
+        </article>
+        <article class="invite-card privileged">
+          <span class="tag warn">高权限入口</span>
+          <h3>平台顶级入场</h3>
+          <ul>
+            <li>注册后获得 parent=NULL、is_top_agent=true、rate=1.0。</li>
+            <li>顶级身份可兑换平台 CDK，权限高于普通代理。</li>
+            <li>建议单次审批，或注册普通账户后由 Admin 人工提权。</li>
+            <li>不建议把永久、公开、无限的种子码作为顶级身份入口。</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <div><span class="section-no">07 / CALCULATOR</span><h2>阶梯价格试算</h2></div>
+        <p class="section-intro">可修改 SKU 原价、顶级费率和每级步长。结果只计算对外成交价，不代表毛利，因为系统暂时没有真实成本数据。</p>
+      </div>
+      <div class="calculator">
+        <div class="controls">
+          <label>SKU 基准价（元）<input id="catalog" type="number" min="0.01" step="0.01" value="5"></label>
+          <label>顶级 rate<input id="base-rate" type="number" min="0.01" step="0.01" value="1"></label>
+          <label>每级增加<input id="step-rate" type="number" min="0.01" step="0.01" value="0.2"></label>
+          <label>展示层数<input id="levels" type="number" min="1" max="11" step="1" value="11"></label>
+        </div>
+        <div class="calc-output" id="calc-output"></div>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <div><span class="section-no">08 / ROLLOUT</span><h2>安全落地顺序</h2></div>
+        <p class="section-intro">现网数据量小且资金状态干净，但仍不能跳过备份、迁移和服务端防伪造请求。</p>
+      </div>
+      <div class="timeline">
+        <div class="phase"><div><strong>数据迁移</strong><span>旧档 disabled，新建 1.0–3.0 共 11 档；安全迁移两个空余额顶级。</span></div><span class="tag bad">P0</span></div>
+        <div class="phase"><div><strong>服务端规则</strong><span>顶级固定 1；邀请、开户和改价仅接受 active tier；降费率按比例永久销毁未占用余额。</span></div><span class="tag bad">P0</span></div>
+        <div class="phase"><div><strong>前端对齐</strong><span>删除自由数字输入，统一使用合法阶梯下拉；默认自身档或下一档。</span></div><span class="tag good">P0</span></div>
+        <div class="phase"><div><strong>资金与成本防线</strong><span>限制 Admin 直充目标；增加成本字段、审计和购买力对账。</span></div><span class="tag warn">P1</span></div>
+        <div class="phase"><div><strong>发布验收</strong><span>备份、migrate-only、部署；验证邀请、充值、下单价格快照与伪造请求。</span></div><span class="tag good">P0</span></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <strong>BugTeam · Agent Economics Review</strong>
+      <div class="source">证据来源：生产 PostgreSQL 聚合查询；strict-agent-rate-ladder 候选版本的 customer_agent、wallet、order、CDK 与 migration 实现。未决数据：真实单元采购成本、售后成本和坏单率尚未进入数据库。</div>
+    </div>
+  </footer>
+
+  <script>
+    const models = {
+      free: {
+        title: "完全取消档位",
+        rows: [
+          ["运营可解释性", "差", "会出现 1.17、1.33 等散点费率，客服和对账困难", "bad"],
+          ["利润防误配", "弱", "必须依赖成本地板、审批和人工核价", "bad"],
+          ["现有代码兼容", "差", "开下级权限按费率精确反查 tier；脱离档位会被拒绝", "bad"],
+          ["灵活性", "最高", "但灵活性主要转化为运营配置风险", "warn"]
+        ]
+      },
+      hybrid: {
+        title: "档位 + Admin 例外",
+        rows: [
+          ["运营可解释性", "中", "标准客户走公共档位，特殊合同需要解释例外", "warn"],
+          ["利润防误配", "中", "例外费率必须审批、审计并设置到期时间", "warn"],
+          ["现有代码兼容", "中", "不要直接写 org.rate；应创建受控的“私有档位”", "warn"],
+          ["灵活性", "高", "适合极少数大客户或合同价", "good"]
+        ]
+      },
+      ladder: {
+        title: "严格加价阶梯",
+        rows: [
+          ["运营可解释性", "优", "1.0、1.2、1.4…每档加 20 个百分点", "good"],
+          ["利润防误配", "优", "邀请码、开户、改价都只能选择 active tier", "good"],
+          ["现有代码兼容", "优", "现有 assertActiveTierRate 可以继续使用", "good"],
+          ["灵活性", "中", "需要例外时由 Admin 新建受控私有档位", "warn"]
+        ]
+      }
+    };
+
+    function renderModel(key) {
+      const model = models[key];
+      document.getElementById("model-title").textContent = model.title;
+      document.getElementById("model-body").innerHTML = model.rows.map(row =>
+        `<tr><td>${row[0]}</td><td><span class="tag ${row[3]}">${row[1]}</span></td><td>${row[2]}</td></tr>`
+      ).join("");
+      document.querySelectorAll(".model-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.model === key);
+      });
+    }
+
+    function renderCalculator() {
+      const catalog = Math.max(0, Number(document.getElementById("catalog").value) || 0);
+      const base = Math.max(0.01, Number(document.getElementById("base-rate").value) || 1);
+      const step = Math.max(0.01, Number(document.getElementById("step-rate").value) || .2);
+      const levels = Math.max(1, Math.min(9, Number(document.getElementById("levels").value) || 6));
+      const cells = [];
+      for (let i = 0; i < levels; i++) {
+        const rate = base + step * i;
+        const price = catalog * rate;
+        cells.push(`<div class="calc-cell"><small>${i === 0 ? "顶级" : `第 ${i} 级下游`} · rate ${rate.toFixed(2)}</small><b>¥${price.toFixed(2)}</b></div>`);
+      }
+      document.getElementById("calc-output").innerHTML = cells.join("");
+    }
+
+    document.querySelectorAll(".model-btn").forEach(btn => {
+      btn.addEventListener("click", () => renderModel(btn.dataset.model));
+    });
+    document.querySelectorAll(".calculator input").forEach(input => {
+      input.addEventListener("input", renderCalculator);
+    });
+    renderModel("ladder");
+    renderCalculator();
+  </script>
+</body>
+</html>

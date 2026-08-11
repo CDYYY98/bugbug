@@ -26,11 +26,11 @@ var (
 )
 
 type CustomerRepository struct {
-	database       *SupplyPostgres
-	store          *Store
-	artifacts      *R2ArtifactStore
-	artifactKey    ArtifactEncryptionKey
-	lastDevOTP     string
+	database        *SupplyPostgres
+	store           *Store
+	artifacts       *R2ArtifactStore
+	artifactKey     ArtifactEncryptionKey
+	lastDevOTP      string
 	lastDevOTPEmail string
 }
 
@@ -62,6 +62,7 @@ type CustomerProduct struct {
 	PriceFen           int64  `json:"price_fen"`
 	BillingBaseSeconds int    `json:"billing_base_seconds"`
 	Enabled            *bool  `json:"enabled,omitempty"`
+	Version            int64  `json:"version,omitempty"`
 }
 
 type CustomerDashboard struct {
@@ -125,8 +126,8 @@ func (repository *CustomerRepository) CreateCustomer(ctx context.Context, input 
 	if organizationName == "" || len(organizationName) > 120 || displayName == "" || len(displayName) > 120 {
 		return CustomerPrincipal{}, errors.New("organization and display names are required and limited to 120 characters")
 	}
-	if len(input.Password) < 8 || len(input.Password) > 256 {
-		return CustomerPrincipal{}, errors.New("customer password must be between 8 and 256 characters")
+	if err := validateCustomerPassword(input.Password); err != nil {
+		return CustomerPrincipal{}, err
 	}
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
 	if err != nil {
@@ -156,7 +157,7 @@ func (repository *CustomerRepository) CreateCustomer(ctx context.Context, input 
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_organizations(id, public_id, display_name, status, created_at, updated_at) VALUES ($1, $2, $3, 'active', $4, $4)`, organizationID, publicID, organizationName, now.UTC()); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("create customer organization: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_users(id, organization_id, email_normalized, login_normalized, display_name, password_hash, role_code, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'customer_owner', 'active', $7, $7)`, userID, organizationID, email, login, displayName, string(passwordHash), now.UTC()); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO customer_users(id, organization_id, email_normalized, login_normalized, display_name, password_hash, role_code, status, email_verified_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'customer_owner', 'active', $7, $7, $7)`, userID, organizationID, email, login, displayName, string(passwordHash), now.UTC()); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("create customer user: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallets(id, organization_id, currency, created_at, updated_at) VALUES ($1, $2, 'CNY', $3, $3)`, walletID, organizationID, now.UTC()); err != nil {
@@ -165,7 +166,7 @@ func (repository *CustomerRepository) CreateCustomer(ctx context.Context, input 
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("commit customer creation: %w", err)
 	}
-	return CustomerPrincipal{UserID: userID, OrganizationID: organizationID, OrganizationPublic: publicID, OrganizationName: organizationName, Account: login, Email: email, DisplayName: displayName, Role: "customer_owner"}, nil
+	return CustomerPrincipal{UserID: userID, OrganizationID: organizationID, OrganizationPublic: publicID, OrganizationName: organizationName, Account: login, Email: email, DisplayName: displayName, Role: "customer_owner", EmailVerified: true}, nil
 }
 
 func (repository *CustomerRepository) Authenticate(ctx context.Context, account, password string) (CustomerPrincipal, error) {

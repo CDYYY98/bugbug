@@ -131,7 +131,8 @@ func TestSupplyUploadRepositoryWorkspaceDedupAndOperatorStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(foreignDetail.Items) != 1 || foreignDetail.Items[0].Status != supplyUploadStatusRejected || foreignDetail.Items[0].RejectReason != ErrSupplyUploadOperatorMismatch.Error() {
+	if len(foreignDetail.Items) != 1 || foreignDetail.Items[0].Status != supplyUploadStatusRejected ||
+		foreignDetail.Items[0].RejectReason != safeSupplyUploadRejectReason(ErrSupplyUploadOperatorMismatch) {
 		t.Fatalf("foreign-owner detail = %#v", foreignDetail)
 	}
 

@@ -21,6 +21,28 @@ type SupplyPostgres struct {
 	pool *pgxpool.Pool
 }
 
+var requiredSupplyMigrations = []string{
+	"028_strict_agent_rate_ladder.sql",
+	"029_product_price_governance.sql",
+	"030_agent_rate_revaluation.sql",
+}
+
+type RequiredSupplySchemaError struct {
+	Missing          []string
+	ValidationFailed bool
+}
+
+func (err *RequiredSupplySchemaError) Error() string {
+	const action = "run with CODEXFLOW_APPLY_MIGRATIONS=1 or use -migrate-only; if those migrations are already recorded, repair schema drift before starting the service"
+	if err == nil || err.ValidationFailed {
+		return "required PostgreSQL schema could not be verified; check database permissions and " + action
+	}
+	if len(err.Missing) == 0 {
+		return "required PostgreSQL schema is incomplete; " + action
+	}
+	return "required PostgreSQL schema is incomplete (missing " + strings.Join(err.Missing, ", ") + "); " + action
+}
+
 func OpenSupplyPostgres(ctx context.Context, databaseURL string) (*SupplyPostgres, error) {
 	config, err := pgxpool.ParseConfig(strings.TrimSpace(databaseURL))
 	if err != nil {
@@ -86,6 +108,215 @@ func (database *SupplyPostgres) ApplyMigrations(ctx context.Context) error {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit supply migrations: %w", err)
+	}
+	return nil
+}
+
+func (database *SupplyPostgres) ValidateRequiredSchema(ctx context.Context) error {
+	if database == nil || database.pool == nil {
+		return &RequiredSupplySchemaError{ValidationFailed: true}
+	}
+	return validateRequiredSchema(ctx, database.pool)
+}
+
+type requiredSchemaQueryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) error {
+	var migrationLedgerExists bool
+	if err := queryer.QueryRow(ctx, `
+		SELECT to_regclass('supply_schema_migrations') IS NOT NULL`).Scan(&migrationLedgerExists); err != nil {
+		return &RequiredSupplySchemaError{ValidationFailed: true}
+	}
+	if !migrationLedgerExists {
+		return &RequiredSupplySchemaError{Missing: []string{"migration ledger"}}
+	}
+
+	missing := make([]string, 0, len(requiredSupplyMigrations)+7)
+	for _, migration := range requiredSupplyMigrations {
+		var applied bool
+		if err := queryer.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM supply_schema_migrations WHERE name=$1
+			)`, migration).Scan(&applied); err != nil {
+			return &RequiredSupplySchemaError{ValidationFailed: true}
+		}
+		if !applied {
+			missing = append(missing, "migration "+migration)
+		}
+	}
+
+	checks := []struct {
+		label string
+		query string
+	}{
+		{
+			label: "customer_products.version",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_products' AND column_name='version'
+			)`,
+		},
+		{
+			label: "customer_redeem_batches.issuer_rate_snapshot",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_redeem_batches' AND column_name='issuer_rate_snapshot'
+			)`,
+		},
+		{
+			label: "agent_rate_change_audits",
+			query: `SELECT to_regclass('agent_rate_change_audits') IS NOT NULL`,
+		},
+		{
+			label: "customer_organizations strict-rate constraint",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.table_constraints
+				WHERE constraint_schema=current_schema()
+				  AND table_name='customer_organizations'
+				  AND constraint_name='customer_organizations_strict_rate_ladder'
+			)`,
+		},
+		{
+			label: "customer_organizations top-agent constraint",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.table_constraints
+				WHERE constraint_schema=current_schema()
+				  AND table_name='customer_organizations'
+				  AND constraint_name='customer_organizations_top_agent_shape'
+			)`,
+		},
+		{
+			label: "customer_redeem_batches issuer-rate constraint",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.table_constraints
+				WHERE constraint_schema=current_schema()
+				  AND table_name='customer_redeem_batches'
+				  AND constraint_name='customer_redeem_batches_issuer_rate_shape'
+			)`,
+		},
+		{
+			label: "customer_wallet_ledger rate-revaluation kind",
+			query: `SELECT EXISTS(
+				SELECT 1
+				FROM pg_constraint constraint_record
+				JOIN pg_class table_record ON table_record.oid=constraint_record.conrelid
+				JOIN pg_namespace namespace_record ON namespace_record.oid=table_record.relnamespace
+				WHERE namespace_record.nspname=current_schema()
+				  AND table_record.relname='customer_wallet_ledger'
+				  AND constraint_record.conname='customer_wallet_ledger_kind_check'
+				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%agent_rate_revaluation_burn%'
+			)`,
+		},
+	}
+	for _, check := range checks {
+		var present bool
+		if err := queryer.QueryRow(ctx, check.query).Scan(&present); err != nil {
+			return &RequiredSupplySchemaError{ValidationFailed: true}
+		}
+		if !present {
+			missing = append(missing, check.label)
+		}
+	}
+	if len(missing) > 0 {
+		return &RequiredSupplySchemaError{Missing: missing}
+	}
+	return nil
+}
+
+func (database *SupplyPostgres) ValidateAgentRateInvariants(ctx context.Context) error {
+	if database == nil || database.pool == nil {
+		return errors.New("supply database is not open")
+	}
+	rows, err := database.pool.Query(ctx, `
+		SELECT rate::float8
+		FROM agent_rate_tiers
+		WHERE status='active'
+		ORDER BY rate`)
+	if err != nil {
+		return fmt.Errorf("load active agent rate tiers: %w", err)
+	}
+	activeRates := make([]float64, 0, 11)
+	for rows.Next() {
+		var rate float64
+		if err := rows.Scan(&rate); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan active agent rate tier: %w", err)
+		}
+		activeRates = append(activeRates, rate)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("load active agent rate tiers: %w", err)
+	}
+	expectedRates := agentRateLadder()
+	if len(activeRates) != len(expectedRates) {
+		return fmt.Errorf("agent rate invariant: got %d active tiers, want %d", len(activeRates), len(expectedRates))
+	}
+	for index := range expectedRates {
+		if rateToMicros(activeRates[index]) != rateToMicros(expectedRates[index]) {
+			return fmt.Errorf("agent rate invariant: active tier %.6f at index %d, want %.1f", activeRates[index], index, expectedRates[index])
+		}
+	}
+
+	checks := []struct {
+		name  string
+		query string
+	}{
+		{
+			name: "organization rate outside active tiers",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM customer_organizations organization
+				WHERE organization.status='active' AND NOT EXISTS (
+					SELECT 1 FROM agent_rate_tiers tier
+					WHERE tier.status='active' AND tier.rate=organization.rate
+				)
+			)`,
+		},
+		{
+			name: "top agent is not a root at rate 1.0",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM customer_organizations
+				WHERE status='active' AND is_top_agent
+				  AND (rate<>1.0 OR parent_organization_id IS NOT NULL)
+			)`,
+		},
+		{
+			name: "agent tree rate inversion",
+			query: `SELECT EXISTS(
+				SELECT 1
+				FROM customer_organizations child
+				JOIN customer_organizations parent ON parent.id=child.parent_organization_id
+				WHERE child.status='active' AND parent.status='active'
+				  AND child.rate < parent.rate
+			)`,
+		},
+		{
+			name: "agent tree cycle",
+			query: `WITH RECURSIVE walk(start_id, id, parent_id, path, cycle) AS (
+				SELECT id, id, parent_organization_id, ARRAY[id], FALSE
+				FROM customer_organizations WHERE status='active'
+				UNION ALL
+				SELECT walk.start_id, parent.id, parent.parent_organization_id,
+					walk.path || parent.id, parent.id = ANY(walk.path)
+				FROM walk
+				JOIN customer_organizations parent ON parent.id=walk.parent_id
+				WHERE parent.status='active' AND NOT walk.cycle
+			)
+			SELECT EXISTS(SELECT 1 FROM walk WHERE cycle)`,
+		},
+	}
+	for _, check := range checks {
+		var violated bool
+		if err := database.pool.QueryRow(ctx, check.query).Scan(&violated); err != nil {
+			return fmt.Errorf("validate %s: %w", check.name, err)
+		}
+		if violated {
+			return fmt.Errorf("agent rate invariant: %s", check.name)
+		}
 	}
 	return nil
 }

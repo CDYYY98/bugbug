@@ -68,21 +68,22 @@ type SupplyUploadInput struct {
 }
 
 type SupplyUploadBatch struct {
-	ID               string    `json:"-"`
-	PublicID         string    `json:"batch_id"`
-	Operator         string    `json:"operator"`
-	WorkspaceIDs     []string  `json:"workspace_ids"`
-	ProductCode      string    `json:"product_code"`
-	SourceFilename   string    `json:"source_filename"`
-	SourceSHA256     string    `json:"source_sha256"`
-	ServiceExpiresAt time.Time `json:"service_expires_at"`
-	Total            int       `json:"total"`
-	Inserted         int       `json:"inserted"`
-	Updated          int       `json:"updated"`
-	Duplicates       int       `json:"duplicates"`
-	Rejected         int       `json:"rejected"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ID               string             `json:"-"`
+	PublicID         string             `json:"batch_id"`
+	Operator         string             `json:"operator"`
+	WorkspaceIDs     []string           `json:"workspace_ids"`
+	ProductCode      string             `json:"product_code"`
+	SourceFilename   string             `json:"source_filename"`
+	SourceSHA256     string             `json:"source_sha256"`
+	ServiceExpiresAt time.Time          `json:"service_expires_at"`
+	Total            int                `json:"total"`
+	Inserted         int                `json:"inserted"`
+	Updated          int                `json:"updated"`
+	Duplicates       int                `json:"duplicates"`
+	Rejected         int                `json:"rejected"`
+	CreatedAt        time.Time          `json:"created_at"`
+	UpdatedAt        time.Time          `json:"updated_at"`
+	PreviewItems     []SupplyUploadItem `json:"preview_items,omitempty"`
 }
 
 type SupplyUploadItem struct {
@@ -732,6 +733,10 @@ func (repository *CustomerRepository) dryRunSupplyUpload(ctx context.Context, pr
 		batch.Total++
 		if item.RejectReason != "" {
 			batch.Rejected++
+			batch.PreviewItems = append(batch.PreviewItems, SupplyUploadItem{
+				Index: item.Index, WorkspaceID: item.WorkspaceID, Email: item.Email,
+				Status: supplyUploadStatusRejected, RejectReason: safeSupplyUploadRejectReason(errors.New(item.RejectReason)), CreatedAt: now,
+			})
 			continue
 		}
 		workspaceID := strings.TrimSpace(item.WorkspaceID)
@@ -783,7 +788,12 @@ func (repository *CustomerRepository) dryRunSupplyUpload(ctx context.Context, pr
 			virtualIdentities[identityKey] = state
 		}
 
-		switch applySupplyUploadDryRunState(state, operator, item.CredentialFingerprint) {
+		status := applySupplyUploadDryRunState(state, operator, item.CredentialFingerprint)
+		preview := SupplyUploadItem{
+			Index: item.Index, WorkspaceID: item.WorkspaceID, Email: item.Email,
+			Status: status, CreatedAt: now,
+		}
+		switch status {
 		case supplyUploadStatusInserted:
 			batch.Inserted++
 		case supplyUploadStatusUpdated:
@@ -792,7 +802,9 @@ func (repository *CustomerRepository) dryRunSupplyUpload(ctx context.Context, pr
 			batch.Duplicates++
 		case supplyUploadStatusRejected:
 			batch.Rejected++
+			preview.RejectReason = safeSupplyUploadRejectReason(ErrSupplyUploadOperatorMismatch)
 		}
+		batch.PreviewItems = append(batch.PreviewItems, preview)
 	}
 	return batch, nil
 }
@@ -946,9 +958,29 @@ func insertRejectedSupplyUploadItem(ctx context.Context, tx pgx.Tx, batchID stri
 }
 
 func safeSupplyUploadRejectReason(err error) string {
-	reason := "account import failed"
-	if err != nil && strings.TrimSpace(err.Error()) != "" {
-		reason = strings.TrimSpace(err.Error())
+	reason := "账号导入失败，服务端已隐藏内部错误；请联系管理员查看日志"
+	if errors.Is(err, ErrSupplyUploadOperatorMismatch) {
+		reason = "账号已绑定其他首次供货员；请使用原 operator 处理"
+	} else {
+		var inputError supplyUploadInputError
+		if errors.As(err, &inputError) && inputError.err != nil {
+			reason = strings.TrimSpace(inputError.err.Error())
+		} else if err != nil {
+			candidate := strings.TrimSpace(err.Error())
+			if candidate == "账号已绑定其他首次供货员；请使用原 operator 处理" {
+				reason = candidate
+			}
+			for _, safePrefix := range []string{
+				"account must be a JSON object",
+				"credentials.access_token ",
+				"credentials.email ",
+			} {
+				if strings.HasPrefix(candidate, safePrefix) {
+					reason = candidate
+					break
+				}
+			}
+		}
 	}
 	if len(reason) > 500 {
 		reason = reason[:500]

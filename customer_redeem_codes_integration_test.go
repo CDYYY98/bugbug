@@ -39,6 +39,12 @@ func TestRedeemCodesPostgresLifecycleAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_organizations
+		SET rate=1.0, is_top_agent=FALSE, parent_organization_id=NULL, updated_at=$2
+		WHERE id=$1`, principal.OrganizationID, now); err != nil {
+		t.Fatal(err)
+	}
 	generated, err := repository.CreateRedeemCodes(ctx, admin, AdminRedeemCodeInput{AmountFen: 555, Quantity: 3, Label: "launch"}, now)
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +58,15 @@ func TestRedeemCodesPostgresLifecycleAndConcurrency(t *testing.T) {
 	}
 	if len(digest) != 64 || stringsContainsAnyCode(digest, generated.Codes) || prefix == "" {
 		t.Fatalf("plaintext persistence check failed: digest=%q prefix=%q", digest, prefix)
+	}
+	if _, err := repository.RedeemCode(ctx, principal, generated.Codes[0], now.Add(30*time.Second)); !errors.Is(err, ErrAgentNotTopAgent) {
+		t.Fatalf("ordinary agent platform redeem error = %v, want ErrAgentNotTopAgent", err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_organizations
+		SET is_top_agent=TRUE, updated_at=$2
+		WHERE id=$1`, principal.OrganizationID, now.Add(45*time.Second)); err != nil {
+		t.Fatal(err)
 	}
 	result, err := repository.RedeemCode(ctx, principal, generated.Codes[0], now.Add(time.Minute))
 	if err != nil {

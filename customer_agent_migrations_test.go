@@ -1,0 +1,61 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestAgentStrictRateMigrationsEmbedded(t *testing.T) {
+	migrations, err := embeddedSupplyMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	required := map[string][]string{
+		"028_strict_agent_rate_ladder.sql": {
+			"DROP COLUMN IF EXISTS max_redemptions",
+			"DROP COLUMN IF EXISTS redemption_count",
+			"WHERE organization.rate IN (0.2, 0.4, 0.6, 0.8)",
+			"balance_fen=%s,residual_hold_fen=%s,order_count=%s,unused_agent_cdks=%s",
+			"WHERE rate IN (0.2, 0.4, 0.6, 0.8)",
+			"organization rows still violate the strict agent-rate constraints",
+			"'代理 1.0'",
+			"'代理 3.0'",
+			"agent_rate_revaluation_burn",
+			"customer_organizations_top_agent_shape",
+		},
+		"030_agent_rate_revaluation.sql": {
+			"issuer_rate_snapshot",
+			"agent_rate_change_audits",
+			"actor_user_id",
+			"expected_wallet_version",
+			"UNIQUE (actor_organization_id, idempotency_key)",
+			"historical agent CDK batches require manual handling before migration 030",
+		},
+	}
+	seen := make(map[string]bool, len(required))
+	for _, migration := range migrations {
+		needles, ok := required[migration.Name]
+		if !ok {
+			continue
+		}
+		seen[migration.Name] = true
+		for _, needle := range needles {
+			if !strings.Contains(migration.SQL, needle) {
+				t.Errorf("%s missing %q", migration.Name, needle)
+			}
+		}
+		if migration.Name == "030_agent_rate_revaluation.sql" &&
+			strings.Contains(migration.SQL, "SET issuer_rate_snapshot = organization.rate") {
+			t.Errorf("%s must not fabricate historical issuer snapshots", migration.Name)
+		}
+		if migration.Name == "028_strict_agent_rate_ladder.sql" &&
+			strings.Contains(migration.SQL, "pickup.state NOT IN") {
+			t.Errorf("%s must fail fast for any historical order on a legacy-rate organization", migration.Name)
+		}
+	}
+	for name := range required {
+		if !seen[name] {
+			t.Errorf("migration %s is not embedded", name)
+		}
+	}
+}

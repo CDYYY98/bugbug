@@ -10,6 +10,9 @@
 6. **无码不注册**：缺/无效码或未设 invite_default_rate → 不建 org。
 7. **账本完备**：余额变动必有 ledger；可对账重放。
 8. **成本地板**：最低档 `rate * catalog * 最短可售折算 ≥ 成本地板`（配置校验）。
+9. **严格阶梯**：active tiers 恰为 `1.0,1.2,...,3.0`；active org 必须命中，顶级固定为无 parent 的 `1.0`。
+10. **降率不增购买力**：下调按 floor 重估并销毁差额；残余 hold 或未用自产 CDK 时禁止。
+11. **CDK 单向约束**：代理码兑入者 rate 必须 `>= issuer_rate_snapshot`。
 
 ## 威胁模型（摘要）
 
@@ -19,7 +22,7 @@
 | 死锁双钱包 | 固定锁序（较小 org UUID 先锁） |
 | 非顶级兑平台码 | Redeem 路径身份校验 |
 | 邀请码爆破 | 限流 + 码熵 |
-| 改费率掏空在途 | 订单快照费率 |
+| 改费率掏空在途 | 订单快照费率；preview/expected state；残余 hold/CDK 阻断；24h 冷却 |
 | 无 ledger 暗改余额 | Code review + 对账任务 |
 | 跨分支充值 | 直属边校验 |
 

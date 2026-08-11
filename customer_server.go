@@ -437,19 +437,56 @@ func (s *Server) adminListProducts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminUpsertProduct(w http.ResponseWriter, r *http.Request) {
-	if !s.requireCustomerRepository(w) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	if !actor.can(adminRoleAdmin) {
+		writeErrorContract(w, errors.New("仅 admin 可保存商品"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	request, ok := decodeCustomerJSON[AdminProductInput](w, r)
 	if !ok {
 		return
 	}
-	product, err := s.customers.UpsertProduct(r.Context(), request, time.Now())
+	product, err := s.customers.AdminUpsertProduct(r.Context(), actor, request, time.Now())
+	if errors.Is(err, ErrProductPriceRequiresPatch) {
+		writeFieldError(w, errors.New("已有商品必须通过“编辑价格”并填写原因调价"), http.StatusConflict, "product_price_requires_governed_patch", "price_fen")
+		return
+	}
 	if err != nil {
 		writeError(w, err, http.StatusBadRequest)
 		return
 	}
 	writeJSON(w, product, http.StatusOK)
+}
+
+func (s *Server) adminUpdateProductPrice(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	if !actor.can(adminRoleAdmin) {
+		writeErrorContract(w, errors.New("仅 admin 可调整商品价格"), http.StatusForbidden, "admin_role_required", "", nil)
+		return
+	}
+	request, ok := decodeCustomerJSON[AdminProductPriceInput](w, r)
+	if !ok {
+		return
+	}
+	product, err := s.customers.UpdateProductPrice(r.Context(), actor, r.PathValue("code"), request, time.Now())
+	switch {
+	case errors.Is(err, ErrAdminForbidden):
+		writeErrorContract(w, errors.New("仅 admin 可调整商品价格"), http.StatusForbidden, "admin_role_required", "", nil)
+	case errors.Is(err, ErrProductNotFound):
+		writeFieldError(w, errors.New("商品不存在"), http.StatusNotFound, "product_not_found", "code")
+	case errors.Is(err, ErrProductPriceConflict):
+		writeFieldError(w, errors.New("商品版本已变化，请刷新后重新确认"), http.StatusConflict, "product_version_conflict", "expected_version")
+	case err != nil:
+		writeError(w, err, http.StatusBadRequest)
+	default:
+		writeJSON(w, product, http.StatusOK)
+	}
 }
 
 func (s *Server) adminTopupWallet(w http.ResponseWriter, r *http.Request) {
@@ -463,7 +500,7 @@ func (s *Server) adminDirectTopupWallet(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !actor.can(adminRoleAdmin) {
-		writeError(w, errors.New("仅 admin 可直充；普通加款请走双人审批"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("仅 admin 可直充；普通加款请走双人审批"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	request, ok := decodeCustomerJSON[AdminTopupInput](w, r)
@@ -472,7 +509,7 @@ func (s *Server) adminDirectTopupWallet(w http.ResponseWriter, r *http.Request) 
 	}
 	wallet, err := s.customers.AdminTopup(r.Context(), request, time.Now())
 	if err != nil {
-		writeError(w, err, http.StatusBadRequest)
+		writeAdminTopupError(w, err)
 		return
 	}
 	_ = s.customers.WriteAdminAudit(r.Context(), actor.Username, "finance.topup.direct", "wallet", request.Account, map[string]any{
@@ -532,11 +569,11 @@ func (s *Server) adminRequestTopup(w http.ResponseWriter, r *http.Request) {
 	}
 	approval, err := s.customers.RequestWalletTopup(r.Context(), actor, request, time.Now())
 	if errors.Is(err, ErrAdminForbidden) {
-		writeError(w, errors.New("无加款申请权限"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("当前角色无加款申请权限，需要 operator、finance 或 admin"), http.StatusForbidden, "finance_request_role_required", "", nil)
 		return
 	}
 	if err != nil {
-		writeError(w, err, http.StatusBadRequest)
+		writeAdminTopupError(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{
@@ -546,7 +583,12 @@ func (s *Server) adminRequestTopup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminListFinanceApprovals(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.adminActor(w, r); !ok {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	if !actor.can(adminRoleFinance) {
+		writeErrorContract(w, errors.New("仅 finance 或 admin 可查看审批队列"), http.StatusForbidden, "finance_role_required", "", nil)
 		return
 	}
 	items, err := s.customers.ListFinanceApprovals(r.Context(), 50)
@@ -574,19 +616,19 @@ func (s *Server) adminDecideFinanceApproval(w http.ResponseWriter, r *http.Reque
 	}
 	approval, wallet, err := s.customers.DecideFinanceApproval(r.Context(), actor, r.PathValue("id"), body.Decision, body.Note, time.Now())
 	if errors.Is(err, ErrAdminForbidden) {
-		writeError(w, errors.New("无审批权限"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("仅 finance 或 admin 可审批加款"), http.StatusForbidden, "finance_role_required", "", nil)
 		return
 	}
 	if errors.Is(err, ErrFinanceSelfApprove) {
-		writeError(w, errors.New("申请人不能审批自己的加款"), http.StatusConflict)
+		writeErrorContract(w, errors.New("申请人不能审批自己的加款，请由另一 finance/admin 账号处理"), http.StatusConflict, "finance_self_approval_forbidden", "", nil)
 		return
 	}
 	if errors.Is(err, ErrFinanceApprovalNotFound) {
-		writeError(w, errors.New("审批单不存在"), http.StatusNotFound)
+		writeFieldError(w, errors.New("审批单不存在"), http.StatusNotFound, "finance_approval_not_found", "id")
 		return
 	}
 	if err != nil {
-		writeError(w, err, http.StatusBadRequest)
+		writeErrorContract(w, errors.New("审批决定无效或审批单状态已变化"), http.StatusConflict, "finance_approval_state_conflict", "", nil)
 		return
 	}
 	writeJSON(w, map[string]any{"approval": approval, "wallet": wallet}, http.StatusOK)
@@ -609,11 +651,11 @@ func (s *Server) adminUpsertOperator(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.customers.UpsertAdminOperator(r.Context(), actor, body.Username, body.Role, body.Password, time.Now())
 	if errors.Is(err, ErrAdminForbidden) {
-		writeError(w, errors.New("仅 admin 可管理运营账号"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("仅 admin 可管理运营账号"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	if err != nil {
-		writeError(w, err, http.StatusBadRequest)
+		writeFieldsError(w, errors.New("运营账号参数无效：用户名和合法角色必填，密码至少 10 个字节"), http.StatusBadRequest, "admin_operator_fields_invalid", "username", "role", "password")
 		return
 	}
 	writeJSON(w, map[string]any{
@@ -622,8 +664,48 @@ func (s *Server) adminUpsertOperator(w http.ResponseWriter, r *http.Request) {
 	}, http.StatusOK)
 }
 
+func writeAdminTopupError(w http.ResponseWriter, err error) {
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	switch {
+	case strings.Contains(message, "organization_id or account is required"):
+		writeFieldsError(w, errors.New("客户账号与组织 public_id 必须且只能填写一个"), http.StatusBadRequest, "topup_target_required", "account", "organization_id")
+	case strings.Contains(message, "organization not found"):
+		writeFieldError(w, errors.New("未找到该客户组织 public_id"), http.StatusNotFound, "topup_organization_not_found", "organization_id")
+	case strings.Contains(message, "account not found"):
+		writeFieldError(w, errors.New("未找到该客户账号"), http.StatusNotFound, "topup_account_not_found", "account")
+	case strings.Contains(message, "topup amount"):
+		writeFieldError(w, errors.New("加款金额必须为 1–100000000 分的整数"), http.StatusBadRequest, "topup_amount_invalid", "amount_fen")
+	case strings.Contains(message, "customer email"), strings.Contains(message, "customer account"):
+		writeFieldError(w, errors.New("客户账号格式无效"), http.StatusBadRequest, "topup_account_invalid", "account")
+	default:
+		writeError(w, errors.New("加款请求暂时无法处理，请稍后重试"), http.StatusServiceUnavailable)
+	}
+}
+
+func (s *Server) adminListOperators(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.customers.ListAdminOperators(r.Context(), actor)
+	if errors.Is(err, ErrAdminForbidden) {
+		writeErrorContract(w, errors.New("仅 admin 可查看运营账号"), http.StatusForbidden, "admin_role_required", "", nil)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("运营账号列表暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"operators": items}, http.StatusOK)
+}
+
 func (s *Server) adminListAudit(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.adminActor(w, r); !ok {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	if !actor.can(adminRoleAdmin) {
+		writeErrorContract(w, errors.New("仅 admin 可查看管理审计"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	items, err := s.customers.ListAdminAudit(r.Context(), 100)
@@ -635,7 +717,12 @@ func (s *Server) adminListAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminProcessOutbox(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.adminActor(w, r); !ok {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	if !actor.can(adminRoleAdmin) {
+		writeErrorContract(w, errors.New("仅 admin 可处理 Commerce Outbox"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	processed := 0
@@ -653,8 +740,11 @@ func (s *Server) adminProcessOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 	payload := map[string]any{"processed": processed}
 	if lastErr != nil {
-		payload["error"] = lastErr.Error()
-		writeJSON(w, payload, http.StatusAccepted)
+		payload["error"] = "Outbox 已处理部分事件，后续事件暂时失败，请查看服务端日志后重试"
+		payload["code"] = "outbox_partial_failure"
+		payload["status"] = http.StatusMultiStatus
+		payload["fields"] = []string{}
+		writeJSON(w, payload, http.StatusMultiStatus)
 		return
 	}
 	writeJSON(w, payload, http.StatusOK)
@@ -667,7 +757,7 @@ func (s *Server) adminListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.customers.ListAdminAPICredentials(r.Context(), actor)
 	if errors.Is(err, ErrAdminForbidden) {
-		writeError(w, errors.New("仅 admin 可查看 Admin API Key"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("仅 admin 可查看 Admin API Key"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	if err != nil {
@@ -696,16 +786,16 @@ func (s *Server) adminCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 	keyName, err := normalizeAdminAPIKeyName(body.KeyName, body.Label)
 	if err != nil {
-		writeError(w, errors.New("Admin API Key 名称无效"), http.StatusBadRequest)
+		writeFieldError(w, errors.New("Admin API Key 名称必填、最多 80 个字符且不能包含控制字符"), http.StatusBadRequest, "admin_key_name_invalid", "key_name")
 		return
 	}
 	created, err := s.customers.CreateAdminAPICredential(r.Context(), actor, body.OperatorUsername, keyName, body.Role, body.Scope, time.Now())
 	if errors.Is(err, ErrAdminForbidden) {
-		writeError(w, errors.New("仅 admin 可创建或轮换 Admin API Key"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("仅 admin 可创建或轮换 Admin API Key"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	if errors.Is(err, ErrAdminAPICredential) {
-		writeError(w, errors.New("Admin API Key 参数无效"), http.StatusBadRequest)
+		writeFieldsError(w, errors.New("Admin API Key 参数无效：请确认操作员已启用、Key 角色不高于操作员角色且 scope/role 匹配"), http.StatusBadRequest, "admin_key_parameters_invalid", "operator_username", "role", "scope")
 		return
 	}
 	if err != nil {
@@ -732,11 +822,11 @@ func (s *Server) adminRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
 	credentialID := r.PathValue("id")
 	if err := s.customers.RevokeAdminAPICredential(r.Context(), actor, credentialID, time.Now()); err != nil {
 		if errors.Is(err, ErrAdminForbidden) {
-			writeError(w, errors.New("仅 admin 可撤销 Admin API Key"), http.StatusForbidden)
+			writeErrorContract(w, errors.New("仅 admin 可撤销 Admin API Key"), http.StatusForbidden, "admin_role_required", "", nil)
 			return
 		}
 		if errors.Is(err, ErrAdminAPICredential) {
-			writeError(w, errors.New("Admin API Key 不存在或已撤销"), http.StatusNotFound)
+			writeFieldError(w, errors.New("Admin API Key 不存在或已撤销"), http.StatusNotFound, "admin_key_not_found", "id")
 			return
 		}
 		writeError(w, errors.New("无法撤销 Admin API Key"), http.StatusServiceUnavailable)
@@ -751,7 +841,12 @@ func (s *Server) adminSeedInventory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminCreateCustomer(w http.ResponseWriter, r *http.Request) {
-	if !s.requireCustomerRepository(w) {
+	actor, ok := s.adminActor(w, r)
+	if !ok {
+		return
+	}
+	if !actor.can(adminRoleAdmin) {
+		writeErrorContract(w, errors.New("仅 admin 可开通客户组织"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	request, ok := decodeCustomerJSON[adminCreateCustomerRequest](w, r)
@@ -766,10 +861,22 @@ func (s *Server) adminCreateCustomer(w http.ResponseWriter, r *http.Request) {
 	}, time.Now())
 	if err != nil {
 		if strings.Contains(err.Error(), "duplicate key") {
-			writeError(w, errors.New("该客户邮箱已存在"), http.StatusConflict)
+			writeFieldError(w, errors.New("该客户邮箱或登录账号已存在"), http.StatusConflict, "customer_already_exists", "email")
 			return
 		}
-		writeError(w, err, http.StatusBadRequest)
+		if errors.Is(err, ErrWeakPassword) {
+			writeFieldError(w, errors.New("客户密码必须为 8–72 个 UTF-8 字节，不要求字符组合"), http.StatusBadRequest, "customer_password_invalid", "password")
+			return
+		}
+		message := strings.ToLower(strings.TrimSpace(err.Error()))
+		switch {
+		case strings.Contains(message, "customer email"):
+			writeFieldError(w, errors.New("客户邮箱格式无效"), http.StatusBadRequest, "customer_email_invalid", "email")
+		case strings.Contains(message, "organization and display"):
+			writeFieldsError(w, errors.New("组织名称和显示名必填且最多 120 个字符"), http.StatusBadRequest, "customer_names_invalid", "organization_name", "display_name")
+		default:
+			writeError(w, errors.New("客户创建暂时无法完成，请稍后重试"), http.StatusServiceUnavailable)
+		}
 		return
 	}
 	writeJSON(w, map[string]any{"customer": principal}, http.StatusCreated)

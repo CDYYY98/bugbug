@@ -184,7 +184,7 @@ func TestSupplyUploadOwnerMatchingAndStableMismatchReason(t *testing.T) {
 			t.Fatalf("owner %q unexpectedly matched operator %q", pair[0], pair[1])
 		}
 	}
-	if safeSupplyUploadRejectReason(ErrSupplyUploadOperatorMismatch) != "supply upload operator does not own account" {
+	if safeSupplyUploadRejectReason(ErrSupplyUploadOperatorMismatch) != "账号已绑定其他首次供货员；请使用原 operator 处理" {
 		t.Fatalf("operator mismatch reason changed: %q", safeSupplyUploadRejectReason(ErrSupplyUploadOperatorMismatch))
 	}
 }

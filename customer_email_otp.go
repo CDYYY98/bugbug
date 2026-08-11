@@ -14,17 +14,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
 var (
-	ErrEmailOTPRateLimited      = errors.New("email otp send rate limited")
-	ErrEmailOTPInvalid          = errors.New("email otp is invalid")
-	ErrEmailOTPExhausted        = errors.New("email otp attempts exhausted")
-	ErrWeakPassword             = errors.New("password does not meet complexity requirements")
+	ErrEmailOTPRateLimited       = errors.New("email otp send rate limited")
+	ErrEmailOTPInvalid           = errors.New("email otp is invalid")
+	ErrEmailOTPExhausted         = errors.New("email otp attempts exhausted")
+	ErrWeakPassword              = errors.New("customer password must be 8 to 72 UTF-8 bytes")
 	errCustomerAlreadyRegistered = errors.New("customer email or username already registered")
 )
 
@@ -63,21 +63,9 @@ func loadEmailOTPConfig() emailOTPConfig {
 }
 
 func validateCustomerPassword(password string) error {
-	if len(password) < 8 || len(password) > 256 {
-		return ErrWeakPassword
-	}
-	var upper, lower, digit bool
-	for _, r := range password {
-		switch {
-		case unicode.IsUpper(r):
-			upper = true
-		case unicode.IsLower(r):
-			lower = true
-		case unicode.IsDigit(r):
-			digit = true
-		}
-	}
-	if !upper || !lower || !digit {
+	// bcrypt accepts at most 72 bytes. Customer passwords intentionally have
+	// no composition rule; the contract is valid UTF-8 and 8–72 UTF-8 bytes.
+	if !utf8.ValidString(password) || len([]byte(password)) < 8 || len([]byte(password)) > 72 {
 		return ErrWeakPassword
 	}
 	return nil
@@ -334,18 +322,6 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 		isTop = invite.IsTopAgent
 		if invite.ParentOrganizationID != "" {
 			parentID = invite.ParentOrganizationID
-		}
-		if invite.SourceKind == "platform" {
-			tag, bumpErr := tx.Exec(ctx, `
-				UPDATE agent_platform_invite_codes
-				SET redemption_count = redemption_count + 1
-				WHERE id = $1 AND active AND redemption_count < max_redemptions`, invite.PlatformInviteID)
-			if bumpErr != nil {
-				return CustomerPrincipal{}, bumpErr
-			}
-			if tag.RowsAffected() != 1 {
-				return CustomerPrincipal{}, ErrAgentInviteExhausted
-			}
 		}
 	} else if agentInviteRequired() {
 		return CustomerPrincipal{}, ErrAgentInviteRequired

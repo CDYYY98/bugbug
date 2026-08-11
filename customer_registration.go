@@ -147,12 +147,12 @@ func (s *Server) customerRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("验证码无效或已失效"), http.StatusBadRequest)
 		return
 	}
-	if errors.Is(err, ErrAgentInviteRequired) || errors.Is(err, ErrAgentInviteInvalid) || errors.Is(err, ErrAgentInviteRateUnset) || errors.Is(err, ErrAgentRateInvalid) || errors.Is(err, ErrAgentTierInvalid) || errors.Is(err, ErrAgentInviteExhausted) || errors.Is(err, ErrAgentForbidden) {
-		writeError(w, errors.New("邀请码无效、已用尽、上级不可开户或未配置合法费率档"), http.StatusBadRequest)
+	if errors.Is(err, ErrAgentInviteRequired) || errors.Is(err, ErrAgentInviteInvalid) || errors.Is(err, ErrAgentInviteRateUnset) || errors.Is(err, ErrAgentRateInvalid) || errors.Is(err, ErrAgentTierInvalid) || errors.Is(err, ErrAgentForbidden) {
+		writeError(w, errors.New("邀请码无效、上级不可开户或未配置合法费率档"), http.StatusBadRequest)
 		return
 	}
 	if errors.Is(err, ErrWeakPassword) {
-		writeError(w, errors.New("密码至少 8 位，需包含大小写字母和数字"), http.StatusBadRequest)
+		writeError(w, errors.New("密码必须为 8–72 个 UTF-8 字节，不要求字符组合"), http.StatusBadRequest)
 		return
 	}
 	if errors.Is(err, errCustomerAlreadyRegistered) || (err != nil && strings.Contains(err.Error(), "duplicate key")) {

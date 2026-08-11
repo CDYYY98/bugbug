@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestCustomerServerPostgresLoginLifecycle(t *testing.T) {
@@ -34,6 +35,7 @@ func TestCustomerServerPostgresLoginLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer server.Close()
 	onboardingBody := []byte(`{"organization_name":"Portal Test","email":"portal@example.test","display_name":"Portal Owner","password":"correct-horse-battery-staple"}`)
 	onboarding := httptest.NewRequest(http.MethodPost, "/admin/api/customers", bytes.NewReader(onboardingBody))
 	onboarding.Header.Set("Content-Type", "application/json")
@@ -103,15 +105,46 @@ func TestCustomerServerPostgresRegistrationLifecycle(t *testing.T) {
 	}
 	resetCustomerTestData(t, database)
 	defer resetCustomerTestData(t, database)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	invite, err := NewCustomerRepository(database).CreatePlatformInviteCode(
+		ctx, AdminActor{Username: "registration-admin", Role: adminRoleAdmin}, 1.0, now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	store := openTestStore(t)
 	defer store.Close()
 	t.Setenv("CODEXFLOW_ADMIN_USERNAME", "")
 	t.Setenv("CODEXFLOW_ADMIN_PASSWORD_HASH", "")
+	t.Setenv("CODEXFLOW_EMAIL_OTP_DEV_CAPTURE", "1")
 	server, err := NewServer(store, database)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := []byte(`{"account":"signup-owner","password":"correct-horse-battery-staple","password_confirmation":"correct-horse-battery-staple"}`)
+	defer server.Close()
+	sendCodeBody := []byte(`{"email":"signup-owner@example.test","scene":"register"}`)
+	sendCode := httptest.NewRequest(http.MethodPost, "/api/customer/auth/send-verify-code", bytes.NewReader(sendCodeBody))
+	sendCode.Header.Set("Content-Type", "application/json")
+	sendCodeResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(sendCodeResponse, sendCode)
+	if sendCodeResponse.Code != http.StatusOK {
+		t.Fatalf("send registration code response = %d %s", sendCodeResponse.Code, sendCodeResponse.Body.String())
+	}
+	otpEmail, otpCode := server.customers.DevLastEmailOTP()
+	if otpEmail != "signup-owner@example.test" || otpCode == "" {
+		t.Fatalf("captured registration OTP = email %q code length %d", otpEmail, len(otpCode))
+	}
+	body, err := json.Marshal(map[string]string{
+		"username":              "signup-owner",
+		"email":                 otpEmail,
+		"password":              "correct-horse-battery-staple",
+		"password_confirmation": "correct-horse-battery-staple",
+		"verify_code":           otpCode,
+		"invite_code":           invite.Code,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	register := httptest.NewRequest(http.MethodPost, "/api/customer/register", bytes.NewReader(body))
 	register.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()

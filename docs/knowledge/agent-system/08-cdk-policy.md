@@ -12,8 +12,10 @@
 
 - `POST /api/customer/agent/cdk/mint`：amount、quantity、label
 - 先扣发行人 `available`，ledger `agent_cdk_mint`
-- batch.issuer = 发行人 org
+- batch.issuer = 发行人 org，并快照 `issuer_rate_snapshot`
 - **任意已登录用户**持码可兑到自己钱包（决策默认）
+- 但兑入者 rate 不得低于 issuer rate snapshot；高费率码不能向低费率组织兑换
+- migration 030 不使用迁移时的组织 rate 猜测历史快照；若发现缺少快照的旧代理 batch，直接 fail-fast，要求人工处理
 - 并发兑同一码：仅一成功（现有码行锁 + R-CDK-05）
 
 ## UI 区分

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"math"
 	"testing"
 )
@@ -14,10 +13,10 @@ func TestAgent_R_TOPUP_01_and_ROUND(t *testing.T) {
 		wantDebit         int64
 		wantPowerDeltaMax int64
 	}{
-		{"wk-example-fen", 10000, 0.4, 0.8, 5000, 1},
-		{"wk-example-yuan-as-fen", 100, 0.4, 0.8, 50, 1},
-		{"half-up-half", 1, 0.4, 0.8, 1, 2}, // tiny fen: ε may exceed 1 due to integer half-up
-		{"equal-ish-rates", 1000, 0.2, 1.0, 200, 1},
+		{"strict-ladder-example", 12000, 1.0, 1.2, 10000, 1},
+		{"strict-ladder-yuan-as-fen", 120, 1.0, 1.2, 100, 1},
+		{"tiny-fen", 1, 1.0, 1.2, 1, 1},
+		{"wider-spread", 1400, 1.0, 1.4, 1000, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,21 +39,21 @@ func TestAgent_R_TOPUP_06_07_selfAndNonChild(t *testing.T) {
 }
 
 func TestAgent_R_PRICE_unit(t *testing.T) {
-	if got := agentDealUnitPriceFen(100, 0.4); got != 40 {
-		t.Fatalf("R-PRICE-01 unit=%d want 40", got)
+	if got := agentDealUnitPriceFen(100, 1.4); got != 140 {
+		t.Fatalf("R-PRICE-01 unit=%d want 140", got)
 	}
 	if got := agentDealUnitPriceFen(100, 1.0); got != 100 {
 		t.Fatalf("R-PRICE-05 unit=%d want 100", got)
 	}
-	u04 := agentDealUnitPriceFen(10000, 0.4)
 	u10 := agentDealUnitPriceFen(10000, 1.0)
-	if u10*2 != u04*5 {
-		t.Fatalf("R-PRICE-05 ratio mismatch u04=%d u10=%d", u04, u10)
+	u14 := agentDealUnitPriceFen(10000, 1.4)
+	if u10*14 != u14*10 {
+		t.Fatalf("R-PRICE-05 ratio mismatch u10=%d u14=%d", u10, u14)
 	}
 }
 
 func TestAgent_R_TREE_01_rateAllowsEqual(t *testing.T) {
-	parent, childEqual, childOK, childBad := 0.4, 0.4, 0.8, 0.3
+	parent, childEqual, childOK, childBad := 1.2, 1.2, 1.4, 1.0
 	if childEqual < parent {
 		t.Fatal("R-TREE-01 equal rates must be allowed")
 	}
@@ -124,43 +123,42 @@ func TestAgent_halfUpMulDiv(t *testing.T) {
 }
 
 func TestAgent_R_TREE_06_rateMustNotUndercutParent(t *testing.T) {
-	parent := 0.4
-	if 0.4 < parent {
+	parent := 1.2
+	if 1.2 < parent {
 		t.Fatal("R-TREE-06 equal must accept")
 	}
-	if !(0.39 < parent) {
+	if !(1.0 < parent) {
 		t.Fatal("R-TREE-06 lower must reject")
 	}
-	if 0.8 < parent {
+	if 1.4 < parent {
 		t.Fatal("R-TREE-06 higher must accept")
 	}
 }
 
-func TestAgent_R_TREE_07_rateCannotDecrease(t *testing.T) {
-	if err := assertAgentRateDoesNotDecrease(1.0, 0.2); !errors.Is(err, ErrAgentRateDecreaseForbidden) {
-		t.Fatalf("rate decrease error=%v want %v", err, ErrAgentRateDecreaseForbidden)
+func TestAgent_R_TREE_07_rateRevaluation(t *testing.T) {
+	if got := agentRevaluedAvailableFen(10000, 1.4, 1.2); got != 8571 {
+		t.Fatalf("decrease revalued available=%d want 8571", got)
 	}
-	if err := assertAgentRateDoesNotDecrease(0.4, 0.4); err != nil {
-		t.Fatalf("same rate must be idempotent: %v", err)
+	if got := agentRevaluedAvailableFen(10000, 1.2, 1.4); got != 10000 {
+		t.Fatalf("increase must preserve available, got %d", got)
 	}
-	if err := assertAgentRateDoesNotDecrease(0.4, 0.8); err != nil {
-		t.Fatalf("numerically higher rate must remain allowed: %v", err)
-	}
-	if err := assertAgentRateDoesNotDecrease(0, 0.8); !errors.Is(err, ErrAgentRateInvalid) {
-		t.Fatalf("invalid current rate error=%v want %v", err, ErrAgentRateInvalid)
+	if got := agentRevaluedAvailableFen(10000, 1.2, 1.2); got != 10000 {
+		t.Fatalf("same rate must preserve available, got %d", got)
 	}
 }
 
-func TestAgent_costFloor(t *testing.T) {
-	t.Setenv("CODEXFLOW_AGENT_MIN_RATE", "0.4")
-	if err := assertRateMeetsFloor(0.2); err == nil {
-		t.Fatal("rate below floor must fail")
+func TestAgent_strictRateLadder(t *testing.T) {
+	for _, rate := range agentRateLadder() {
+		if !isLegalAgentRate(rate) {
+			t.Fatalf("ladder rate %.1f must be legal", rate)
+		}
 	}
-	if err := assertRateMeetsFloor(0.4); err != nil {
-		t.Fatal(err)
+	for _, rate := range []float64{0.2, 0.8, 1.1, 1.3, 3.2} {
+		if isLegalAgentRate(rate) {
+			t.Fatalf("off-ladder rate %.1f must be illegal", rate)
+		}
 	}
-	t.Setenv("CODEXFLOW_AGENT_MIN_RATE", "")
-	if agentMinRateFloor() != 0.2 {
+	if agentMinRateFloor() != 1.0 {
 		t.Fatalf("default floor=%v", agentMinRateFloor())
 	}
 }
@@ -177,14 +175,14 @@ func TestAgent_R_AUTH_flagDoesNotOpenRegister(t *testing.T) {
 }
 
 func TestAgent_R_PRICE_holdUsesRateSnapshotContract(t *testing.T) {
-	catalog, rate := int64(1000), 0.4
+	catalog, rate := int64(1000), 1.4
 	unit := agentDealUnitPriceFen(catalog, rate)
-	if unit != 400 {
+	if unit != 1400 {
 		t.Fatalf("R-PRICE-02 unit snapshot=%d", unit)
 	}
 	qty := 3
 	hold := unit * int64(qty)
-	if hold != 1200 {
+	if hold != 4200 {
 		t.Fatalf("hold=%d", hold)
 	}
 }
@@ -201,7 +199,7 @@ func TestAgent_R_TOPUP_creditCapAndOverflow(t *testing.T) {
 	}
 	// Overflow-prone inputs must not wrap to a tiny positive debit.
 	huge := int64(1 << 60)
-	if got := agentTopupDebitFen(huge, 0.4, 0.8); got != 0 {
+	if got := agentTopupDebitFen(huge, 1.0, 1.2); got != 0 {
 		// With big.Int path, result may be huge but must fit int64 or be 0.
 		// Either way parent debit must never be a wrapping tiny value while credit is huge.
 		if got > 0 && got < huge/10 {
@@ -216,9 +214,9 @@ func TestAgent_R_TOPUP_creditCapAndOverflow(t *testing.T) {
 func TestAgent_R_TREE_grandchildRateGuard(t *testing.T) {
 	// Raising mid above grandchild inverts the deeper edge and must reject.
 	// Equal to grandchild is allowed (same as parent/child equal rates).
-	parent, mid, grand := 0.2, 0.4, 0.5
-	newMidHigh := 0.6
-	newMidEqual := 0.5
+	parent, mid, grand := 1.0, 1.2, 1.4
+	newMidHigh := 1.6
+	newMidEqual := 1.4
 	if !(mid >= parent) || !(grand >= mid) {
 		t.Fatal("setup")
 	}
@@ -235,7 +233,7 @@ func TestAgent_R_TREE_grandchildRateGuard(t *testing.T) {
 
 func TestAgent_R_TOPUP_equalRatesDebitEqualsCredit(t *testing.T) {
 	credit := int64(10000)
-	got := agentTopupDebitFen(credit, 0.4, 0.4)
+	got := agentTopupDebitFen(credit, 1.4, 1.4)
 	if got != credit {
 		t.Fatalf("equal-rate topup debit=%d want %d", got, credit)
 	}

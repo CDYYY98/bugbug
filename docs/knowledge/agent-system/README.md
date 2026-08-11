@@ -25,7 +25,7 @@
 
 ## 工程入口（实现后）
 
-- 迁移：`migrations/024_agent_system.sql`（及后续增量）
+- 迁移：`migrations/024_agent_system.sql`、`028_strict_agent_rate_ladder.sql`、`030_agent_rate_revaluation.sql`
 - 核心代码：`customer_agent_*.go`、注册/计价/CDK 改造点见各分期文档
 - 测试：`customer_agent_*_test.go`，矩阵 ID 写入测试名（如 `TestAgent_R_TOPUP_04`）
 - 对账：`15-reconcile.sql`（ops 手工/定时）

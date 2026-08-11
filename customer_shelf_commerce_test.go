@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,14 +29,24 @@ func TestMinSellableDeadline(t *testing.T) {
 }
 
 func TestValidateCustomerPassword(t *testing.T) {
-	if err := validateCustomerPassword("Abcd1234"); err != nil {
-		t.Fatalf("expected valid password: %v", err)
+	for name, password := range map[string]string{
+		"minimum ascii without composition": "abcdefgh",
+		"maximum ascii":                     strings.Repeat("x", 72),
+		"maximum multibyte":                 strings.Repeat("界", 24),
+	} {
+		if err := validateCustomerPassword(password); err != nil {
+			t.Fatalf("%s: expected valid password: %v", name, err)
+		}
 	}
-	if err := validateCustomerPassword("abcdefgh"); err == nil {
-		t.Fatal("expected weak password rejection")
-	}
-	if err := validateCustomerPassword("short1A"); err == nil {
-		t.Fatal("expected short password rejection")
+	for name, password := range map[string]string{
+		"seven bytes":       "1234567",
+		"seventy-three":     strings.Repeat("x", 73),
+		"multibyte over 72": strings.Repeat("界", 25),
+		"invalid utf8":      string([]byte{0xff, 0xfe, 0xfd, '1', '2', '3', '4', '5'}),
+	} {
+		if err := validateCustomerPassword(password); err == nil {
+			t.Fatalf("%s: expected password rejection", name)
+		}
 	}
 }
 

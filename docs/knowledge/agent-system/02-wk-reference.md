@@ -37,7 +37,7 @@ BugTeam 对应：`unit_fen = halfUp(catalog_fen * org.rate)`，hold/capture 走�
 上级实扣 = round(M × (上级 addprice / 下级 addprice), 2)
 ```
 
-例：上级 0.4、下级 0.8、M=100 → 上级扣 50，下级 +100。
+wk 历史例：上级 0.4、下级 0.8、M=100 → 上级扣 50，下级 +100。BugTeam 当前严格阶梯从 1.0 起，例如 1.0/1.2、M=120 → 扣 100。
 
 - `userjk`：仅直属下级（`uuid=我`）
 - `khcz`：需 `khqx=1` 且上级是站长直属；BugTeam **不做跨户充**，只做直属

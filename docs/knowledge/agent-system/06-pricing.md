@@ -31,4 +31,4 @@ capture = Σ proratedChargeFen(unit, remaining_seconds, billing_base_seconds)
 
 ## 舍入
 
-`catalog * rate` 用与计费一致的 half-up 到 fen；单测钉死 `rate=0.4, catalog=100` → 40。
+`catalog * rate` 用与计费一致的 half-up 到 fen；单测钉死 `rate=1.4, catalog=100` → 140。

@@ -39,7 +39,7 @@
 | 客户 JSON 写请求 | `Content-Type: application/json`；body ≤ 32 KiB；`DisallowUnknownFields` |
 | 浏览器写保护 | 无有效客户 API Token 时，跨站 Origin / `Sec-Fetch-Site: cross-site` → `403` |
 | 客户响应缓存 | `/api/customer/*` 强制 `Cache-Control: no-store` |
-| 错误体 | `{"error":"...","code":"not_found|…"}`；不回显密码、Token 原文、内部 SQL |
+| 错误体 | 最小契约 `{"error":"...","code":"not_found|…","status":404,"fields":[]}`；可选 `field` 与秒数 `retry_after`；保留 `error` 兼容旧消费者，不回显密码、Token 原文、内部 SQL |
 | 客户可见标识 | 普通订单 DTO 只含组织 `organization_id`、订单 `order_id`，不返回内部 UUID/`unit_id`/`secret_ref`；成功 take 的敏感 `artifact.accounts` 会按订单 scope 返回客户实际购买的 Sub2 凭据 |
 | 列表分页 | `GET /api/customer/orders|ledger?limit=&cursor=` → `next_cursor` |
 | 客户 API 限流 | 约 120 次/分钟/组织（注册另有 5/15min） |
@@ -89,7 +89,7 @@ Token 与 Cookie 彼此独立；撤销其一不影响另一通道，直到各自
 
 ```text
 account: 3–64，[a-z0-9._-]，入库小写
-password: 12–256
+password: 合法 UTF-8，8–72 个 UTF-8 字节；仅长度，不要求大小写/数字/符号组合
 password_confirmation 必须一致
 每客户端 15 分钟最多 5 次注册；超限 429 + Retry-After: 900
 ```

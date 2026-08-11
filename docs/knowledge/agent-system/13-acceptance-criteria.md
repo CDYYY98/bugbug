@@ -18,7 +18,7 @@
 
 - R-TOPUP-01..09、R-TREE-01..05 L0/L1
 - R-TOPUP-04 L2（有 `CODEXFLOW_TEST_DATABASE_URL` 时）
-- 手工：0.4/0.8 充 100 → 扣 50 / +100，双 ledger
+- 手工：1.0/1.2 充 120 → 扣 100 / +120，双 ledger
 - 对账 SQL 一致
 
 ## Phase 3 出门

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -22,7 +24,9 @@ func TestRegisterAgentRoutes(t *testing.T) {
 		{name: "open child", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/children", pattern: "POST /api/customer/agent/children"},
 		{name: "top up child", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/topup", pattern: "POST /api/customer/agent/topup"},
 		{name: "preview top up", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/topup/preview", pattern: "POST /api/customer/agent/topup/preview"},
-		{name: "change rate", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/rate", pattern: "POST /api/customer/agent/rate"},
+		{name: "disabled legacy rate protocol", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/rate", pattern: "POST /api/customer/agent/rate"},
+		{name: "preview rate", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/rate/preview", pattern: "POST /api/customer/agent/rate/preview"},
+		{name: "commit rate", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/rate/commit", pattern: "POST /api/customer/agent/rate/commit"},
 		{name: "reset password", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/reset-password", pattern: "POST /api/customer/agent/reset-password"},
 		{name: "create invite", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/invite", pattern: "POST /api/customer/agent/invite"},
 		{name: "list tiers", mux: publicMux, method: http.MethodGet, path: "/api/customer/agent/tiers", pattern: "GET /api/customer/agent/tiers"},
@@ -44,6 +48,65 @@ func TestRegisterAgentRoutes(t *testing.T) {
 				t.Fatalf("route pattern = %q, want %q", pattern, test.pattern)
 			}
 		})
+	}
+}
+
+func TestLegacyAgentRateProtocolRequiresUpgrade(t *testing.T) {
+	t.Setenv("CODEXFLOW_AGENT_V1", "1")
+	publicMux := http.NewServeMux()
+	registerAgentRoutes(&Server{}, publicMux, http.NewServeMux())
+
+	response := httptest.NewRecorder()
+	publicMux.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/customer/agent/rate", strings.NewReader(
+		`{"child_organization_id":"org_legacy","rate":1.2}`,
+	)))
+	if response.Code != http.StatusUpgradeRequired {
+		t.Fatalf("status=%d want %d; body=%q", response.Code, http.StatusUpgradeRequired, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "/rate/preview") || !strings.Contains(response.Body.String(), "/rate/commit") {
+		t.Fatalf("upgrade response must name the safe protocol: %q", response.Body.String())
+	}
+}
+
+func TestCustomerAgentChildrenResponseIncludesOnlySelfInviteMeta(t *testing.T) {
+	rate := 1.4
+	response := CustomerAgentChildrenResponse{
+		Children: []AgentChildSummary{{
+			OrganizationPublic: "org_child",
+			Account:            "child",
+			Rate:               1.6,
+		}},
+		AgentOrganizationPortalMeta: AgentOrganizationPortalMeta{
+			Rate:              1.2,
+			IsTopAgent:        true,
+			InviteCode:        "INV-SELF",
+			InviteDefaultRate: &rate,
+		},
+	}
+	payload, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(payload, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["invite_code"] != "INV-SELF" || body["invite_default_rate"] != 1.4 {
+		t.Fatalf("self invite metadata missing: %s", payload)
+	}
+	children, ok := body["children"].([]any)
+	if !ok || len(children) != 1 {
+		t.Fatalf("children = %#v", body["children"])
+	}
+	child, ok := children[0].(map[string]any)
+	if !ok {
+		t.Fatalf("child = %#v", children[0])
+	}
+	if _, exposed := child["invite_code"]; exposed {
+		t.Fatalf("child invite code leaked in response: %s", payload)
+	}
+	if strings.Count(string(payload), `"invite_code"`) != 1 {
+		t.Fatalf("invite_code must appear only at self-response root: %s", payload)
 	}
 }
 

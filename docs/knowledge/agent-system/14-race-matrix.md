@@ -28,13 +28,15 @@
 
 | ID | 场景 | 期望 |
 |----|------|------|
-| R-TREE-01 | child.rate ≤ parent.rate | 拒绝 |
+| R-TREE-01 | child.rate < parent.rate | 拒绝；相等允许 |
 | R-TREE-02 | rate 不在等级表 | 拒绝 |
 | R-TREE-03 | open_fee 余额不足 | 全滚 |
 | R-TREE-04 | 开户+初值 | fee+差价原子；child 余额=初值 |
 | R-TREE-05 | 非直属开户/充值 | 拒绝 |
 | R-TREE-06 | 改价倒挂 | 拒绝 |
-| R-TREE-07 | 改价重算余额（若启用） | 购买力公式；与提货互斥 |
+| R-TREE-07 | 降低数值费率 | `floor(available×new/old)`；差额销毁 |
+| R-TREE-08 | rate preview/commit | expected rate/available/version + 幂等；24h 冷却 |
+| R-TREE-09 | 降率时有残余 hold 或未用自产 CDK | 拒绝且无副作用 |
 
 ## R-TOPUP
 
@@ -49,6 +51,7 @@
 | R-TOPUP-07 | 非下级 | 拒绝 |
 | R-TOPUP-08 | 购买力 | \|debit/rp − M/rc\|≤ε |
 | R-TOPUP-09 | Idempotency-Key | 不重复入账 |
+| R-TOPUP-10 | preview 后子级费率变化或提交缺少 expected debit | 409/400；双方余额和 ledger 均不变 |
 | R-TOPUP-ROUND | 舍入样例表 | 钉死 |
 
 ## R-PRICE
@@ -59,7 +62,7 @@
 | R-PRICE-02 | hold | 快照 rate+catalog |
 | R-PRICE-03 | capture | 用快照 |
 | R-PRICE-04 | 下单后改 rate | 在途不受影响 |
-| R-PRICE-05 | 0.4 vs 1.0 | 扣款比≈0.4 |
+| R-PRICE-05 | 1.0 vs 1.4 | 成交价比≈1:1.4 |
 | R-PRICE-06 | 货架矩阵 | 不破坏 bucket/FIFO |
 
 ## R-CDK
@@ -73,6 +76,8 @@
 | R-CDK-05 | 并发兑同码 | 单胜 |
 | R-CDK-06 | mint∥hold | available 不负 |
 | R-CDK-07 | 二级持有平台码字符串 | 仍拒 |
+| R-CDK-08 | 高费率 issuer → 低费率兑入者 | 拒绝；码保持 unused |
+| R-CDK-09 | mint ∥ issuer 改价 | 组织锁串行；发行快照等于事务串行点费率 |
 
 ## R-WAL
 
@@ -94,5 +99,5 @@
 
 ## 合并门禁
 
-- Phase2：L0+L1 全绿；R-TOPUP-04 L2 在 staging/CI（有库时）绿
-- Phase4：R-CDK-01/05 L2 绿
+- Phase2：L0+L1 全绿；R-TOPUP-04/10 L2 在 staging/CI（有库时）绿
+- Phase4：R-CDK-01/05/09 L2 绿

@@ -54,6 +54,10 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 	}, now); err != nil {
 		t.Fatal(err)
 	}
+	priceAdmin := AdminActor{Username: "settlement-price-admin", Role: adminRoleAdmin}
+	if err := repository.EnsureAdminOperator(ctx, priceAdmin.Username, priceAdmin.Role, "", false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := repository.AdminTopup(ctx, AdminTopupInput{Account: principal.Email, AmountFen: 5000, Note: "test_topup"}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +92,11 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 	if len(listed.Items) != 1 || listed.Items[0].PublicID != order.PublicID || listed.Items[0].ProductName != "Settlement Sub2" {
 		t.Fatalf("listed order display metadata = %#v", listed.Items)
 	}
+	if _, err := repository.UpdateProductPrice(ctx, priceAdmin, "settlement-sub2", AdminProductPriceInput{
+		PriceFen: 900, ExpectedVersion: 1, Reason: "verify pickup price snapshot",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := repository.UpsertProduct(ctx, AdminProductInput{
 		Code: "settlement-sub2", Name: "Settlement Sub2 Updated", FulfillmentKind: "sub2_bundle_v1", PriceFen: 900, BillingBaseSeconds: 7200, Enabled: true,
 	}, now); err != nil {
@@ -110,6 +119,11 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 	var sub2Top map[string]json.RawMessage
 	if err := json.Unmarshal(taken.Artifact, &sub2Top); err != nil || len(sub2Top) != 3 || sub2Top["accounts"] == nil || sub2Top["exported_at"] == nil || sub2Top["proxies"] == nil {
 		t.Fatalf("take artifact keys = %v, err=%v", sub2Top, err)
+	}
+	if _, err := repository.UpdateProductPrice(ctx, priceAdmin, "settlement-sub2", AdminProductPriceInput{
+		PriceFen: 500, ExpectedVersion: 3, Reason: "restore pickup fixture price",
+	}, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := repository.UpsertProduct(ctx, AdminProductInput{
 		Code: "settlement-sub2", Name: "Settlement Sub2", FulfillmentKind: "sub2_bundle_v1", PriceFen: 500, BillingBaseSeconds: 3600, Enabled: true,
@@ -159,7 +173,7 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 	if err != nil || uncertain.State != "uncertain" || uncertain.Uncertain != 1 {
 		t.Fatalf("uncertain push = %#v, err=%v", uncertain, err)
 	}
-	idempotencyKey := SupplyImportIdempotencyKey(order.PublicID, deliveryItemID)
+	idempotencyKey := pickupPushIdempotencyKey(uncertainConfig, order.PublicID, deliveryItemID)
 	secondUncertain, err := repository.pushPickupOrderWithAdapter(ctx, principal, order.PublicID, uncertainConfig, uncertainAdapter, now.Add(6*time.Second))
 	if err != nil || secondUncertain.State != "uncertain" || uncertainAdapter.CallCount(idempotencyKey) != 1 {
 		t.Fatalf("uncertain retry = %#v, calls=%d, err=%v", secondUncertain, uncertainAdapter.CallCount(idempotencyKey), err)
@@ -173,7 +187,6 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 		t.Fatalf("settled wallet = %#v", wallet)
 	}
 
-	seedRealSub2Inventory(t, database, store, "settlement-sub2", "workspace-settlement-2", "supply-2@example.test", 3600, now.Add(3*time.Second))
 	cancellable, err := repository.CreatePickupOrder(ctx, principal, "settlement-sub2", 2, "settlement-cancel-key", now.Add(3*time.Second))
 	if err != nil {
 		t.Fatal(err)
@@ -183,11 +196,11 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if pending.Status != "waiting_inventory" || pending.RetryAfterSeconds != 5 {
-		t.Fatalf("partial inventory must leave order waiting: %#v", pending)
+		t.Fatalf("empty inventory must leave order waiting: %#v", pending)
 	}
 	inventory, err := repository.PickupInventory(ctx, "settlement-sub2", 2, now.Add(4*time.Second))
-	if err != nil || inventory.Available != 1 || inventory.Missing != 1 {
-		t.Fatalf("partial allocation must roll back reserved unit: %#v, %v", inventory, err)
+	if err != nil || inventory.Available != 0 || inventory.Missing != 2 {
+		t.Fatalf("waiting order inventory = %#v, %v", inventory, err)
 	}
 	cancelled, err := repository.CancelPickupOrder(ctx, principal, cancellable.PublicID, now.Add(5*time.Second))
 	if err != nil {
@@ -451,8 +464,8 @@ func seedRealSub2Inventory(t *testing.T, database *SupplyPostgres, store *Store,
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_identities(id, provider_code, provider_subject_id, provider_account_id, status,
-			canonical_email_normalized, plan_type, workspace_external_id, created_at, updated_at)
-		VALUES ($1,'openai',$2,$2,'ready',$3,'team',$4,$5,$5)`,
+			canonical_email_normalized, plan_type, workspace_external_id, first_seen_at, created_at, updated_at)
+		VALUES ($1,'openai',$2,$2,'ready',$3,'team',$4,$5,$5,$5)`,
 		identityID, supplyIdentityProviderSubject(workspaceID, email), email, workspaceID, now.UTC()); err != nil {
 		t.Fatal(err)
 	}

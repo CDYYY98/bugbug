@@ -56,8 +56,8 @@ func TestMatrixRSLOT10MinSellableBoundary(t *testing.T) {
 }
 
 func TestMatrixRAUTHPasswordAndOTPHash(t *testing.T) {
-	if err := validateCustomerPassword("Weakpass"); err == nil {
-		t.Fatal("expected missing digit rejection")
+	if err := validateCustomerPassword("Weakpass"); err != nil {
+		t.Fatal("password composition must not be required")
 	}
 	if err := validateCustomerPassword("GoodPass1"); err != nil {
 		t.Fatal(err)
@@ -156,4 +156,3 @@ func TestMatrixDownloadableCancelledPartial(t *testing.T) {
 		}
 	}
 }
-

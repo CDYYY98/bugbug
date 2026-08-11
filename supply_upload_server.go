@@ -105,24 +105,22 @@ func parseSupplyUploadHTTPRequestWithLimits(w http.ResponseWriter, r *http.Reque
 }
 
 func writeSupplyUploadClientError(w http.ResponseWriter, err error) {
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
 	switch {
 	case errors.Is(err, ErrSupplyUploadPayloadTooLarge):
-		writeJSON(w, map[string]string{
-			"error": ErrSupplyUploadPayloadTooLarge.Error(),
-			"code":  supplyUploadCodePayloadTooLarge,
-		}, http.StatusRequestEntityTooLarge)
+		writeFieldError(w, errors.New("team-sub2 文件超过 64 MiB"), http.StatusRequestEntityTooLarge, supplyUploadCodePayloadTooLarge, "file")
 	case errors.Is(err, ErrSupplyUploadTooManyAccounts):
-		writeJSON(w, map[string]string{
-			"error": ErrSupplyUploadTooManyAccounts.Error(),
-			"code":  supplyUploadCodeTooManyAccounts,
-		}, http.StatusBadRequest)
+		writeFieldError(w, errors.New("team-sub2 文件最多包含 10000 个账号"), http.StatusBadRequest, supplyUploadCodeTooManyAccounts, "file")
 	case errors.Is(err, ErrSupplyUploadOperatorMismatch):
-		writeJSON(w, map[string]string{
-			"error": ErrSupplyUploadOperatorMismatch.Error(),
-			"code":  supplyUploadCodeOperatorMismatch,
-		}, http.StatusForbidden)
+		writeFieldError(w, errors.New("账号已绑定其他首次供货员；请使用原 operator 处理，不能抢占归属"), http.StatusForbidden, supplyUploadCodeOperatorMismatch, "file")
+	case strings.Contains(message, "product"):
+		writeFieldError(w, errors.New("所选商品不可用或不接受 team-sub2 账号"), http.StatusBadRequest, "supply_upload_product_invalid", "product_code")
+	case strings.Contains(message, "service_expires_at"):
+		writeFieldError(w, errors.New("Team 服务到期时间必填且必须晚于当前时间"), http.StatusBadRequest, "supply_upload_expiry_invalid", "service_expires_at")
+	case strings.Contains(message, "file"), strings.Contains(message, "json"), strings.Contains(message, "account"), strings.Contains(message, "credential"):
+		writeFieldError(w, err, http.StatusBadRequest, "supply_upload_file_invalid", "file")
 	default:
-		writeError(w, err, http.StatusBadRequest)
+		writeErrorContract(w, errors.New("供货请求参数无效"), http.StatusBadRequest, "supply_upload_invalid", "", nil)
 	}
 }
 
@@ -132,7 +130,7 @@ func (s *Server) adminCreateSupplyUpload(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !actor.can(adminRoleOperator) {
-		writeError(w, errors.New("当前操作员没有账号供货权限"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("当前角色没有账号供货权限，需要 operator、finance 或 admin"), http.StatusForbidden, "supply_role_required", "", nil)
 		return
 	}
 	now := time.Now()
@@ -143,7 +141,7 @@ func (s *Server) adminCreateSupplyUpload(w http.ResponseWriter, r *http.Request)
 	}
 	batch, err := s.customers.ImportSupplyUpload(r.Context(), s.store, actor, input, now)
 	if errors.Is(err, ErrAdminForbidden) {
-		writeError(w, errors.New("当前操作员没有账号供货权限"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("当前角色没有账号供货权限，需要 operator、finance 或 admin"), http.StatusForbidden, "supply_role_required", "", nil)
 		return
 	}
 	if errors.Is(err, ErrSupplyUploadInvalidInput) {

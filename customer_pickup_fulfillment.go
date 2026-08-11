@@ -259,7 +259,7 @@ func (repository *CustomerRepository) CancelPickupOrder(ctx context.Context, pri
 	// release any reserved supply linked through delivery batch if present
 	if _, err := tx.Exec(ctx, `
 		UPDATE supply_units AS unit
-		SET status = 'ready', updated_at = $2, version = version + 1
+		SET status = 'ready', updated_at = $2, version = unit.version + 1
 		FROM supply_delivery_items AS item
 		JOIN supply_delivery_batches AS batch ON batch.id = item.batch_id
 		WHERE batch.commerce_order_id = $1 AND item.supply_unit_id = unit.id AND unit.status = 'reserved'`, orderID, now.UTC()); err != nil {

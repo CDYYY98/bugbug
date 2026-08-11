@@ -1,7 +1,10 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -23,6 +26,28 @@ func TestAPIErrorCodeMapping(t *testing.T) {
 	}
 	if got := apiErrorCode(http.StatusConflict, "幂等键已用于不同订单内容"); got != "idempotency_conflict" {
 		t.Fatalf("idempotency code = %q", got)
+	}
+}
+
+func TestWriteErrorStructuredContractAndRetryAfter(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	recorder.Header().Set("Retry-After", "17")
+	writeError(recorder, errors.New("请求过于频繁"), http.StatusTooManyRequests)
+
+	var body struct {
+		Error      string   `json:"error"`
+		Code       string   `json:"code"`
+		Status     int      `json:"status"`
+		Fields     []string `json:"fields"`
+		RetryAfter int      `json:"retry_after"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.Code != http.StatusTooManyRequests || body.Error == "" ||
+		body.Code != "rate_limited" || body.Status != http.StatusTooManyRequests ||
+		body.Fields == nil || body.RetryAfter != 17 {
+		t.Fatalf("structured error = status %d body %#v", recorder.Code, body)
 	}
 }
 

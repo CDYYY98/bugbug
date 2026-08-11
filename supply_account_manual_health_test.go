@@ -6,10 +6,214 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestManualSupplyAccountBatchLimitsCoverFactoryVolley(t *testing.T) {
+	for name, limit := range map[string]int{
+		"resolve":   manualSupplyAccountBatchLimit,
+		"scan":      manualSupplyAccountScanLimit,
+		"propagate": manualSupplyAccountPropagationLimit,
+	} {
+		if limit < 5000 {
+			t.Fatalf("%s limit = %d, want at least 5000", name, limit)
+		}
+	}
+}
+
+func TestManualSupplyAccountClockClampsStaleRequestTime(t *testing.T) {
+	startedAt := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
+	readings := []time.Time{startedAt, startedAt, startedAt.Add(5 * time.Second)}
+	index := 0
+	source := func() time.Time {
+		value := readings[index]
+		index++
+		return value
+	}
+	clock := newManualSupplyAccountClockFrom(startedAt.Add(-time.Minute), source)
+	if got := clock(); !got.Equal(startedAt) {
+		t.Fatalf("first clock reading = %s, want stale base clamped to %s", got, startedAt)
+	}
+	if got := clock(); !got.Equal(startedAt.Add(5 * time.Second)) {
+		t.Fatalf("second clock reading = %s", got)
+	}
+}
+
+func TestManualSupplyAccountClockPreservesFutureTestBase(t *testing.T) {
+	startedAt := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
+	readings := []time.Time{startedAt, startedAt.Add(3 * time.Second)}
+	index := 0
+	source := func() time.Time {
+		value := readings[index]
+		index++
+		return value
+	}
+	futureBase := startedAt.Add(time.Hour)
+	clock := newManualSupplyAccountClockFrom(futureBase, source)
+	if got := clock(); !got.Equal(futureBase.Add(3 * time.Second)) {
+		t.Fatalf("clock reading = %s, want %s", got, futureBase.Add(3*time.Second))
+	}
+}
+
+func TestManualSupplyAccountRequestSelectionPriority(t *testing.T) {
+	explicit := []supplyAccountTarget{{WorkspaceID: "workspace-explicit", Email: "explicit@example.com"}}
+	targets, precise, err := manualSupplyAccountPreciseTargets(supplyAccountWorkspaceRequest{
+		Targets: explicit,
+		// These fields must be ignored whenever explicit targets are present.
+		WorkspaceIDs: []string{"invalid workspace"},
+		Email:        "other@example.com",
+	})
+	if err != nil || !precise || len(targets) != 1 || targets[0] != explicit[0] {
+		t.Fatalf("explicit selection = %#v precise=%v err=%v", targets, precise, err)
+	}
+
+	targets, precise, err = manualSupplyAccountPreciseTargets(supplyAccountWorkspaceRequest{
+		WorkspaceIDs: []string{"workspace-one", "workspace-two"},
+		Email:        " User@Example.COM ",
+	})
+	if err != nil || !precise || len(targets) != 2 {
+		t.Fatalf("expanded selection = %#v precise=%v err=%v", targets, precise, err)
+	}
+	for index, workspaceID := range []string{"workspace-one", "workspace-two"} {
+		if targets[index].WorkspaceID != workspaceID || targets[index].Email != "user@example.com" {
+			t.Fatalf("target %d = %#v", index, targets[index])
+		}
+	}
+
+	targets, precise, err = manualSupplyAccountPreciseTargets(supplyAccountWorkspaceRequest{WorkspaceIDs: []string{"workspace-all"}})
+	if err != nil || precise || targets != nil {
+		t.Fatalf("workspace-only selection = %#v precise=%v err=%v", targets, precise, err)
+	}
+}
+
+func TestNormalizeManualSupplyAccountTargetsDeduplicatesIdentity(t *testing.T) {
+	targets, err := normalizeManualSupplyAccountTargets([]supplyAccountTarget{
+		{WorkspaceID: "workspace-one", Email: "User@Example.COM"},
+		{WorkspaceID: "workspace-one", Email: " user@example.com "},
+		{WorkspaceID: "workspace-one", Email: "other@example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 2 || targets[0].Email != "user@example.com" || targets[1].Email != "other@example.com" {
+		t.Fatalf("targets = %#v", targets)
+	}
+}
+
+func TestDecodeManualSupplyAccountJSONAcceptsFiveThousandTargets(t *testing.T) {
+	targets := make([]supplyAccountTarget, 5000)
+	for index := range targets {
+		targets[index] = supplyAccountTarget{
+			WorkspaceID: "workspace-" + strconv.Itoa(index),
+			Email:       "person-" + strconv.Itoa(index) + "@example.com",
+		}
+	}
+	payload, err := json.Marshal(supplyAccountWorkspaceRequest{Targets: targets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) <= 32<<10 {
+		t.Fatalf("test payload is only %d bytes; it does not cover the former decoder limit", len(payload))
+	}
+	request := httptest.NewRequest(http.MethodPost, "/admin/api/supply/accounts/scan", bytes.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	response := httptest.NewRecorder()
+	decoded, ok := decodeManualSupplyAccountJSON[supplyAccountWorkspaceRequest](response, request)
+	if !ok || response.Code != http.StatusOK {
+		t.Fatalf("decode failed: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if len(decoded.Targets) != len(targets) {
+		t.Fatalf("decoded target count=%d", len(decoded.Targets))
+	}
+	if decoded.Targets[4999] != targets[4999] {
+		t.Fatalf("decoded last target=%#v", decoded.Targets[4999])
+	}
+}
+
+func TestDecodeManualSupplyAccountJSONAcceptsTeamproEmailFields(t *testing.T) {
+	scanRequest := httptest.NewRequest(http.MethodPost, "/admin/api/supply/accounts/scan", strings.NewReader(`{
+		"workspace_ids":["workspace-one"],"email":"User@Example.com"
+	}`))
+	scanRequest.Header.Set("Content-Type", "application/json")
+	scanResponse := httptest.NewRecorder()
+	scanBody, ok := decodeManualSupplyAccountJSON[supplyAccountWorkspaceRequest](scanResponse, scanRequest)
+	if !ok || scanBody.Email != "User@Example.com" {
+		t.Fatalf("scan decode status=%d body=%#v error=%s", scanResponse.Code, scanBody, scanResponse.Body.String())
+	}
+
+	credentialRequest := httptest.NewRequest(http.MethodPut, "/admin/api/supply/accounts/workspace-one/credentials", strings.NewReader(`{
+		"account":{"credentials":{}},"email":"user@example.com"
+	}`))
+	credentialRequest.Header.Set("Content-Type", "application/json")
+	credentialResponse := httptest.NewRecorder()
+	credentialBody, ok := decodeManualSupplyAccountJSON[supplyAccountCredentialRequest](credentialResponse, credentialRequest)
+	if !ok || credentialBody.Email != "user@example.com" || len(credentialBody.Account) == 0 {
+		t.Fatalf("credential decode status=%d body=%#v error=%s", credentialResponse.Code, credentialBody, credentialResponse.Body.String())
+	}
+}
+
+func TestResolveManualSupplyCredentialEmail(t *testing.T) {
+	tests := []struct {
+		name, query, body, want string
+		wantError               bool
+	}{
+		{name: "query", query: "Query@Example.com", want: "query@example.com"},
+		{name: "body fallback", body: "Body@Example.com", want: "body@example.com"},
+		{name: "same normalized", query: "same@example.com", body: " SAME@example.com ", want: "same@example.com"},
+		{name: "conflict", query: "one@example.com", body: "two@example.com", wantError: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := resolveManualSupplyCredentialEmail(test.query, test.body)
+			if test.wantError {
+				if err == nil {
+					t.Fatalf("email=%q, want conflict", got)
+				}
+				return
+			}
+			if err != nil || got != test.want {
+				t.Fatalf("email=%q err=%v want=%q", got, err, test.want)
+			}
+		})
+	}
+}
+
+func TestManualSupplyCredentialUpdateDecision(t *testing.T) {
+	updatedAt := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
+	// A committed PUT changes health to unknown before the response reaches the caller.
+	// Retrying that exact fingerprint must therefore be a successful no-op.
+	idempotent, err := manualSupplyCredentialUpdateDecision("unknown", "same", "same", &updatedAt)
+	if err != nil || !idempotent {
+		t.Fatalf("retry decision = idempotent:%v err:%v", idempotent, err)
+	}
+	if idempotent, err = manualSupplyCredentialUpdateDecision("healthy", "old", "new", &updatedAt); idempotent || !errors.Is(err, ErrSupplyAccountNotRepairable) {
+		t.Fatalf("healthy replacement decision = idempotent:%v err:%v", idempotent, err)
+	}
+	if idempotent, err = manualSupplyCredentialUpdateDecision("unauthorized", "old", "new", nil); idempotent || err != nil {
+		t.Fatalf("401 replacement decision = idempotent:%v err:%v", idempotent, err)
+	}
+	if idempotent, err = manualSupplyCredentialUpdateDecision("unauthorized", "same", "same", nil); idempotent || !errors.Is(err, ErrSupplyAccountNotRepairable) {
+		t.Fatalf("unchanged 401 decision = idempotent:%v err:%v", idempotent, err)
+	}
+	if idempotent, err = manualSupplyCredentialUpdateDecision("unauthorized", "same", "same", &updatedAt); idempotent || !errors.Is(err, ErrSupplyAccountNotRepairable) {
+		t.Fatalf("reconfirmed 401 decision = idempotent:%v err:%v", idempotent, err)
+	}
+}
+
+func TestManualSupplyAccountScanWorkerCountIsBounded(t *testing.T) {
+	if got := manualSupplyAccountScanWorkerCount(0); got != 0 {
+		t.Fatalf("zero worker count = %d", got)
+	}
+	if got := manualSupplyAccountScanWorkerCount(3); got != 3 {
+		t.Fatalf("small worker count = %d", got)
+	}
+	if got := manualSupplyAccountScanWorkerCount(5000); got != manualSupplyAccountScanWorkers {
+		t.Fatalf("large worker count = %d want=%d", got, manualSupplyAccountScanWorkers)
+	}
+}
 
 func TestMissingRequestedWorkspacesRejectsPartialTypo(t *testing.T) {
 	accounts := []centralSupplyAccount{
@@ -213,5 +417,16 @@ func TestPropagationFailuresProducePartialErrorAndHTTP207(t *testing.T) {
 	}
 	if supplyAccountPropagationResultError(SupplyAccountPropagationResult{Skipped: 1}, nil) != nil {
 		t.Fatal("idempotent skipped success was treated as a failure")
+	}
+}
+
+func TestPropagationGlobalFailureUsesSpecificHTTPError(t *testing.T) {
+	response := httptest.NewRecorder()
+	writeSupplyAccountPropagationResponse(response, nil, ErrCustomerHubLivePushDisabled)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("status = %d body=%s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), `"partial":true`) {
+		t.Fatalf("global failure was mislabeled partial: %s", response.Body.String())
 	}
 }

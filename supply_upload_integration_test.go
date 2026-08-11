@@ -46,6 +46,20 @@ func TestSupplyUploadRepositoryWorkspaceDedupAndOperatorStats(t *testing.T) {
 	repository := NewCustomerRepository(database)
 	alice := AdminActor{Username: "alice", Role: adminRoleOperator}
 	bob := AdminActor{Username: "bob", Role: adminRoleOperator}
+	orderedDryRunPayload := supplyUploadIntegrationMultiPayload(t, "workspace-dry-run-order", "dry-run-order@example.com", []string{"v1", "v1", "v2", "v2"})
+	orderedDryRun, err := repository.ImportSupplyUpload(ctx, store, alice, SupplyUploadInput{
+		ProductCode:      productCode,
+		SourceFilename:   "ordered-dry-run.json",
+		ServiceExpiresAt: now.Add(time.Hour),
+		Payload:          orderedDryRunPayload,
+		DryRun:           true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orderedDryRun.Total != 4 || orderedDryRun.Inserted != 1 || orderedDryRun.Updated != 1 || orderedDryRun.Duplicates != 2 || orderedDryRun.Rejected != 0 {
+		t.Fatalf("ordered dry-run batch = %#v, want inserted/update/duplicate = 1/1/2", orderedDryRun)
+	}
 
 	payload := supplyUploadIntegrationPayload(t, "workspace-upload-one", "same@example.com", "credential-v1")
 	first, err := repository.ImportSupplyUpload(ctx, store, alice, SupplyUploadInput{
@@ -71,7 +85,7 @@ func TestSupplyUploadRepositoryWorkspaceDedupAndOperatorStats(t *testing.T) {
 	if err := store.client.Del(ctx, store.key("sub2:workspace:workspace-upload-one"+sub2PersonEmailMarker+"same@example.com")).Err(); err != nil {
 		t.Fatal(err)
 	}
-	duplicate, err := repository.ImportSupplyUpload(ctx, store, bob, SupplyUploadInput{
+	duplicate, err := repository.ImportSupplyUpload(ctx, store, alice, SupplyUploadInput{
 		ProductCode:      productCode,
 		SourceFilename:   "duplicate.json",
 		ServiceExpiresAt: now.Add(2 * time.Hour),
@@ -88,6 +102,39 @@ func TestSupplyUploadRepositoryWorkspaceDedupAndOperatorStats(t *testing.T) {
 	}
 
 	rotated := supplyUploadIntegrationPayload(t, "workspace-upload-one", "same@example.com", "credential-v2")
+	foreignDryRun, err := repository.ImportSupplyUpload(ctx, store, bob, SupplyUploadInput{
+		ProductCode:      productCode,
+		SourceFilename:   "foreign-dry-run.json",
+		ServiceExpiresAt: now.Add(3 * time.Hour),
+		Payload:          rotated,
+		DryRun:           true,
+	}, now.Add(1500*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if foreignDryRun.Rejected != 1 || foreignDryRun.Inserted != 0 || foreignDryRun.Updated != 0 || foreignDryRun.Duplicates != 0 {
+		t.Fatalf("foreign-owner dry-run batch = %#v, want one rejected item", foreignDryRun)
+	}
+	foreignUpload, err := repository.ImportSupplyUpload(ctx, store, bob, SupplyUploadInput{
+		ProductCode:      productCode,
+		SourceFilename:   "foreign-upload.json",
+		ServiceExpiresAt: now.Add(3 * time.Hour),
+		Payload:          rotated,
+	}, now.Add(1750*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if foreignUpload.Rejected != 1 || foreignUpload.Inserted != 0 || foreignUpload.Updated != 0 || foreignUpload.Duplicates != 0 {
+		t.Fatalf("foreign-owner upload batch = %#v, want one rejected item", foreignUpload)
+	}
+	foreignDetail, err := repository.GetSupplyUploadBatch(ctx, bob, foreignUpload.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(foreignDetail.Items) != 1 || foreignDetail.Items[0].Status != supplyUploadStatusRejected || foreignDetail.Items[0].RejectReason != ErrSupplyUploadOperatorMismatch.Error() {
+		t.Fatalf("foreign-owner detail = %#v", foreignDetail)
+	}
+
 	updated, err := repository.ImportSupplyUpload(ctx, store, alice, SupplyUploadInput{
 		ProductCode:      productCode,
 		SourceFilename:   "rotated.json",
@@ -169,13 +216,13 @@ func TestSupplyUploadRepositoryWorkspaceDedupAndOperatorStats(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
-	inserted, duplicates := 0, 0
+	inserted, rejected := 0, 0
 	for batch := range results {
 		inserted += batch.Inserted
-		duplicates += batch.Duplicates
+		rejected += batch.Rejected
 	}
-	if inserted != 1 || duplicates != 1 {
-		t.Fatalf("concurrent results inserted=%d duplicates=%d, want 1/1", inserted, duplicates)
+	if inserted != 1 || rejected != 1 {
+		t.Fatalf("concurrent results inserted=%d rejected=%d, want 1/1", inserted, rejected)
 	}
 
 	admin := AdminActor{Username: "root", Role: adminRoleAdmin}
@@ -191,7 +238,7 @@ func TestSupplyUploadRepositoryWorkspaceDedupAndOperatorStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !supplyUploadBatchesContain(aliceBatches, first.PublicID) || !supplyUploadBatchesContain(aliceBatches, updated.PublicID) || supplyUploadBatchesContain(aliceBatches, duplicate.PublicID) || supplyUploadBatchesContain(aliceBatches, second.PublicID) {
+	if !supplyUploadBatchesContain(aliceBatches, first.PublicID) || !supplyUploadBatchesContain(aliceBatches, updated.PublicID) || !supplyUploadBatchesContain(aliceBatches, duplicate.PublicID) || supplyUploadBatchesContain(aliceBatches, second.PublicID) || supplyUploadBatchesContain(aliceBatches, foreignUpload.PublicID) {
 		t.Fatalf("alice batch isolation failed: %#v", aliceBatches)
 	}
 	for _, batch := range aliceBatches {
@@ -254,20 +301,29 @@ func supplyUploadBatchesContain(items []SupplyUploadBatch, publicID string) bool
 
 func supplyUploadIntegrationPayload(t *testing.T, workspaceID, email, credentialVersion string) []byte {
 	t.Helper()
+	return supplyUploadIntegrationMultiPayload(t, workspaceID, email, []string{credentialVersion})
+}
+
+func supplyUploadIntegrationMultiPayload(t *testing.T, workspaceID, email string, credentialVersions []string) []byte {
+	t.Helper()
 	token := supplyUploadTestJWT(t, map[string]any{
 		"email":                       email,
 		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
 	})
-	return supplyUploadTestPayload(t, []map[string]any{{
-		"credentials": map[string]any{
-			"access_token":  token + credentialVersion,
-			"refresh_token": "refresh-" + credentialVersion,
-			"id_token":      "id-" + credentialVersion,
-			"email":         email,
-			"expires_at":    time.Now().Add(24 * time.Hour).Unix(),
-			"plan_type":     "self_serve_business_usage_based",
-		},
-	}})
+	accounts := make([]map[string]any, 0, len(credentialVersions))
+	for _, credentialVersion := range credentialVersions {
+		accounts = append(accounts, map[string]any{
+			"credentials": map[string]any{
+				"access_token":  token + credentialVersion,
+				"refresh_token": "refresh-" + credentialVersion,
+				"id_token":      "id-" + credentialVersion,
+				"email":         email,
+				"expires_at":    time.Now().Add(24 * time.Hour).Unix(),
+				"plan_type":     "self_serve_business_usage_based",
+			},
+		})
+	}
+	return supplyUploadTestPayload(t, accounts)
 }
 
 func resetSupplyUploadIntegrationData(t *testing.T, database *SupplyPostgres) {

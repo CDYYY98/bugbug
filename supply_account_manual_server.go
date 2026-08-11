@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 )
+
+const maxManualSupplyAccountJSONBytes = 8 << 20
 
 type supplyAccountTarget struct {
 	WorkspaceID string `json:"workspace_id"`
@@ -17,10 +20,12 @@ type supplyAccountTarget struct {
 type supplyAccountWorkspaceRequest struct {
 	WorkspaceIDs []string              `json:"workspace_ids"`
 	Targets      []supplyAccountTarget `json:"targets"`
+	Email        string                `json:"email"`
 }
 
 type supplyAccountCredentialRequest struct {
 	Account json.RawMessage `json:"account"`
+	Email   string          `json:"email"`
 }
 
 type supplyAccountExistsRequest struct {
@@ -47,7 +52,7 @@ func (s *Server) adminScanSupplyAccounts(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	request, ok := decodeCustomerJSON[supplyAccountWorkspaceRequest](w, r)
+	request, ok := decodeManualSupplyAccountJSON[supplyAccountWorkspaceRequest](w, r)
 	if !ok {
 		return
 	}
@@ -80,9 +85,13 @@ func (s *Server) adminUpdateSupplyAccountCredentials(w http.ResponseWriter, r *h
 		return
 	}
 	workspaceID := strings.TrimSpace(r.PathValue("id"))
-	email := strings.TrimSpace(r.URL.Query().Get("email"))
-	request, ok := decodeCustomerJSON[supplyAccountCredentialRequest](w, r)
+	request, ok := decodeManualSupplyAccountJSON[supplyAccountCredentialRequest](w, r)
 	if !ok {
+		return
+	}
+	email, err := resolveManualSupplyCredentialEmail(r.URL.Query().Get("email"), request.Email)
+	if err != nil {
+		writeError(w, err, http.StatusBadRequest)
 		return
 	}
 	accountText := strings.TrimSpace(string(request.Account))
@@ -103,7 +112,7 @@ func (s *Server) adminPropagateSupplyAccountCredentials(w http.ResponseWriter, r
 	if !ok {
 		return
 	}
-	request, ok := decodeCustomerJSON[supplyAccountWorkspaceRequest](w, r)
+	request, ok := decodeManualSupplyAccountJSON[supplyAccountWorkspaceRequest](w, r)
 	if !ok {
 		return
 	}
@@ -146,6 +155,10 @@ func (s *Server) adminSupplyAccountExists(w http.ResponseWriter, r *http.Request
 }
 
 func writeSupplyAccountPropagationResponse(w http.ResponseWriter, items []SupplyAccountPropagationResult, err error) {
+	if err != nil && len(items) == 0 {
+		writeSupplyAccountHTTPError(w, err)
+		return
+	}
 	status := http.StatusOK
 	partial := false
 	if err != nil {
@@ -153,6 +166,47 @@ func writeSupplyAccountPropagationResponse(w http.ResponseWriter, items []Supply
 		partial = true
 	}
 	writeJSON(w, map[string]any{"accounts": items, "partial": partial}, status)
+}
+
+func resolveManualSupplyCredentialEmail(queryEmail, bodyEmail string) (string, error) {
+	queryEmail = normalizedEmail(queryEmail)
+	bodyEmail = normalizedEmail(bodyEmail)
+	if queryEmail != "" && bodyEmail != "" && queryEmail != bodyEmail {
+		return "", errors.New("query email and body email must match")
+	}
+	if queryEmail != "" {
+		return queryEmail, nil
+	}
+	return bodyEmail, nil
+}
+
+func decodeManualSupplyAccountJSON[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
+	var value T
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+		writeError(w, errors.New("request must use JSON"), http.StatusUnsupportedMediaType)
+		return value, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxManualSupplyAccountJSONBytes)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&value); err != nil {
+		writeManualSupplyAccountJSONError(w, err)
+		return value, false
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeManualSupplyAccountJSONError(w, err)
+		return value, false
+	}
+	return value, true
+}
+
+func writeManualSupplyAccountJSONError(w http.ResponseWriter, err error) {
+	var maxBytesError *http.MaxBytesError
+	if errors.As(err, &maxBytesError) {
+		writeError(w, fmt.Errorf("manual supply account request body cannot exceed %d MiB", maxManualSupplyAccountJSONBytes>>20), http.StatusRequestEntityTooLarge)
+		return
+	}
+	writeError(w, errors.New("request data is invalid"), http.StatusBadRequest)
 }
 
 func writeSupplyAccountHTTPError(w http.ResponseWriter, err error) {

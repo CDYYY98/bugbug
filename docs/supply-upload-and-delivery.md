@@ -1,8 +1,8 @@
 # Sub2 账号供货、去重与真实交付
 
-> 日期：2026-07-31  
-> 状态：对应 `supply_upload.go`、`supply_upload_server.go`、`supplier_api.go`、`customer_pickup_fulfillment.go`、`customer_pickup_artifact.go`、migrations `012_supply_uploads.sql`、`014_admin_api_operator_binding.sql` 与 `015_admin_api_credential_scope.sql` 的**改造前**实现。  
-> **权威迁移中**：身份键 / TTL 锚定 / 售后按邮箱 → 以 [knowledge/supply-identity-ttl/](./knowledge/supply-identity-ttl/) 为准。本文若干处（尤其「`expires_at = service_expires_at`」、纯 WS 去重）与现行代码及目标契约存在漂移，实现完成前勿当施工规格。  
+> 日期：2026-08-11
+> 状态：对应 `supply_upload.go`、`supply_upload_server.go`、`supplier_api.go`、`customer_pickup_fulfillment.go`、`customer_pickup_artifact.go` 与 migrations `012`、`014`、`015`、`026`、`027`。
+> 身份键、TTL 锚定、售后按邮箱及 teampro T-01～T-09 的权威规格见 [knowledge/supply-identity-ttl/](./knowledge/supply-identity-ttl/)，尤其是 [11-teampro-supply-contract.md](./knowledge/supply-identity-ttl/11-teampro-supply-contract.md)。
 > 安全边界：运营上传的 access/refresh/id token 只保存到 Redis AES-GCM 密文；PostgreSQL、运营响应、审计和日志不得保存或回显 Token 原文。
 
 ---
@@ -12,7 +12,7 @@
 ```text
 运营人员上传 team-sub2 JSON
   -> 从 access_token JWT 提取 workspace_id
-  -> 按 workspace_id 串行去重
+  -> 按 (workspace_id,email) 串行去重
   -> Redis AES-GCM 保存真实 account object
   -> PostgreSQL 保存 identity / credential secret_ref / ready unit / 上传批次
   -> 客户 take 使用 FOR UPDATE SKIP LOCKED 原子分配
@@ -41,6 +41,8 @@ Redis 是真实凭据仓；PostgreSQL 是批次、身份、库存、分配、订
 
 外部供货使用 `/api/supplier/v1/uploads`、本人批次/详情和 stats，只接受 `scope=supplier` 的 Key；supplier scope 只允许 viewer/operator，并始终按 `operator_username` 过滤本人数据。supplier Key 不能调用 `/admin/api/*`，admin Key 也不能调用 Supplier API；scope 不匹配返回 `401`。完整外部契约见 `docs/supplier-api.md`。
 
+可信 teampro 同时执行首供与 `scan → PUT → scan → propagate`，因此必须使用 `scope=admin + role=operator`、绑定固定 `operator_username` 的 Key。普通外部供货员仍默认 `scope=supplier`，不得为了省事下发 admin scope。
+
 操作员名称取服务端认证得到的 `AdminActor.Username`，响应统一写入 `operator_username`，不接受客户端自行提交的操作员名。批次同时返回去重后的 `workspace_ids`。`created_by` 只表示签发该 Key 的 admin；`key_name` 是易读 Key 名称并复用数据库 `label` 列。migration `014_admin_api_operator_binding.sql` 回填绑定操作员；migration `015_admin_api_credential_scope.sql` 增加非空 `admin|supplier` audience，并将全部历史 Key 保留为 admin scope，不会自动获得外部供货权限。
 
 管理台位置：`/admin/` → **账号供货 / 记录**；左侧上传 team-sub2，右侧查看当前身份允许的操作员统计，下方“上传批次”展示供货员、workspace ID 和逐条结果。
@@ -51,9 +53,10 @@ Redis 是真实凭据仓；PostgreSQL 是批次、身份、库存、分配、订
 
 | 字段 | 必填 | 规则 |
 |---|---|---|
-| `file` | 是 | team-sub2 JSON；非空；整个请求/文件最大 16 MiB；`accounts` 数量 1–10000 |
+| `file` | 是 | team-sub2 JSON；非空；文件最大 64 MiB，multipart request 另留 framing 余量；`accounts` 数量 1–10000，至少支持 3000 条/批 |
 | `product_code` | 是 | 必须是已启用商品，且 `fulfillment_kind = sub2_bundle_v1` |
 | `service_expires_at` | 是 | Team 实际服务到期时间，必须晚于当前时间；接受 RFC3339 或 `YYYY-MM-DDTHH:mm` |
+| `dry_run` | 否 | form `dry_run=true` / `1`，或 query `?dry_run=1` / `true`；预演不写 PostgreSQL/Redis，返回 `200`；真实上传返回 `201` |
 
 示例：
 
@@ -67,6 +70,8 @@ curl -u '<operator>:<password>' \
 
 `credentials.expires_at` 是凭据/JWT 到期时间，只进入 credential revision 元数据；它不是 Team 商品剩余服务时间。阶梯计费只使用运营人员显式提交的 `service_expires_at`。
 
+Admin `/admin/api/supply/uploads` 与 Supplier `/api/supplier/v1/uploads` 共用同一 dry-run 语义和响应字段：顶层返回 `dry_run`，batch 汇总计数表示预计结果；dry-run 不持久化批次，也不返回可查询的 detail items。两类接口的差别只在 scope、操作员隔离和 Supplier 详情的字段脱敏。
+
 ### 2.3 workspace_id 解析和去重
 
 每个账号的必填唯一键只能来自：
@@ -78,9 +83,9 @@ credentials.access_token
   -> chatgpt_account_id
 ```
 
-该值写入 `supply_identities.workspace_external_id`，并作为全局唯一键。`credentials.organization_id` 与 workspace 不是同一概念，**禁止**用它代替 `chatgpt_account_id`；即使上传 JSON 有 `organization_id`，Token 中缺少合法 `chatgpt_account_id` 时该账号仍必须 `rejected`。
+该值写入 `supply_identities.workspace_external_id`；邮箱取 `credentials.email` 并执行 `lower(trim)`。`credentials.organization_id` 与 workspace 不是同一概念，**禁止**用它代替 `chatgpt_account_id`；即使上传 JSON 有 `organization_id`，Token 中缺少合法 `chatgpt_account_id` 时该账号仍必须 `rejected`。
 
-邮箱不是去重键：同邮箱、不同 workspace 可分别入库；同 workspace、不同邮箱仍视为同一供给身份。
+唯一身份和文件内去重键是 `(workspace_id,email)`：同邮箱、不同 workspace 可分别入库；同 workspace、不同邮箱是两个独立供给身份与两个 unit。
 
 当前解析只读取受信运营上传 JWT 的 payload，并不在线调用 Provider 验证 Token 有效性。上传权限、凭据来源和后续可用性检查仍是运营边界的一部分。
 
@@ -88,14 +93,14 @@ credentials.access_token
 
 | 状态 | 含义 |
 |---|---|
-| `inserted` | 新 workspace；创建 identity、active session revision 和一个 `ready` supply unit |
-| `duplicate` | workspace 已存在且 access/refresh/id token 指纹未变化；不创建第二个库存单元 |
-| `updated` | workspace 已存在但凭据指纹变化；旧 active revision 被撤销，新 revision 生效；仅已有 `ready` 单元会刷新服务到期时间，不会把已交付账号重新变为可售 |
+| `inserted` | 新 `(workspace_id,email)`；创建 identity、active revision 和一个 `ready` unit；TTL 使用该 WS 首传锚点 |
+| `duplicate` | 同复合键且 access/refresh/id token 指纹未变化；不创建第二个库存单元 |
+| `updated` | 同复合键但凭据指纹变化；旧 active revision 被撤销，新 revision 生效；unit 与 `expires_at` 均保持不变 |
 | `rejected` | 单条 JSON、Token、workspace、邮箱或入库失败；原因写入批次明细，Token 原文不写入原因 |
 
-同 workspace 的并发上传通过 PostgreSQL advisory transaction lock 串行化，并由唯一索引兜底。`supply_units` 对同一 identity 只允许一个 `status <> 'retired'` 的单元，因此重复上传不会生成可被重复购买的库存。
+同 `(workspace_id,email)` 的并发上传通过 PostgreSQL advisory transaction lock 串行化，并由复合唯一索引兜底。`supply_units` 对同一 identity 只允许一个 `status <> 'retired'` 的单元，因此重复上传不会生成可被重复购买的库存。
 
-批次在一个 PostgreSQL 事务内处理，每项使用 savepoint，使坏账号进入 `rejected` 而不阻断其他合法账号。Redis 与 PostgreSQL 不是分布式事务；异常恢复以同一文件重新上传为准，`workspace_id` 去重会把状态收敛，而不是产生第二份库存。
+批次在一个 PostgreSQL 事务内处理，每项使用 savepoint，使坏账号进入 `rejected` 而不阻断其他合法账号。Redis 与 PostgreSQL 不是分布式事务；异常恢复以同一文件重新上传为准，复合身份去重会把状态收敛，而不是产生第二份库存。
 
 ### 2.5 响应
 
@@ -182,13 +187,13 @@ credentials.access_token
 逻辑 key：
 
 ```text
-<CODEXFLOW_REDIS_PREFIX>:sub2:workspace:<workspace_id>
+<CODEXFLOW_REDIS_PREFIX>:sub2:workspace:<workspace_id>:email:<email_normalized>
 ```
 
 原始 Sub2 account object 存为 AES-GCM 加密的 `account_cipher`，密钥来自 `CODEXFLOW_MASTER_KEY`。服务端引用格式固定为：
 
 ```text
-redis:sub2:workspace:<workspace_id>
+redis:sub2:workspace:<workspace_id>:email:<email_normalized>
 ```
 
 ### PostgreSQL：引用与事务状态
@@ -338,7 +343,7 @@ FROM supply_upload_batches
 ORDER BY created_at DESC
 LIMIT 50;
 
--- 同 workspace 只能有一个未 retired 单元
+-- 同 identity 只能有一个未 retired 单元
 SELECT identity_id, count(*)
 FROM supply_units
 WHERE status <> 'retired'

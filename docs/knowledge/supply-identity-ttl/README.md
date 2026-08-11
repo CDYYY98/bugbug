@@ -1,7 +1,7 @@
 # Supply 身份键 / TTL 锚点知识库
 
 本目录是 BugTeam **成品号身份 = (workspace, email)**、**Team 空间 TTL 首传锚定**、**售后按邮箱定位** 的唯一权威文档。  
-源起 teampro 交接 `14-teambug-api-adaptation-request.md`（归档见 [08-handoff-from-teampro.md](08-handoff-from-teampro.md)）。
+源起 teampro 交接 `14-teambug-api-adaptation-request.md`（归档见 [08-handoff-from-teampro.md](08-handoff-from-teampro.md)），并由 2026-08-11 的批量/兼容收口清单补充（见 [11-teampro-supply-contract.md](11-teampro-supply-contract.md)）。
 
 实现与评审以本目录为准；旧手册 [supply-upload-and-delivery.md](../../supply-upload-and-delivery.md) 在改造完成前仅作历史参考。
 
@@ -20,6 +20,7 @@
 | 8 | [08-handoff-from-teampro.md](08-handoff-from-teampro.md) | teampro 原文归档（只读） |
 | 9 | [09-deploy-extract.md](09-deploy-extract.md) | 提链部署回传与联调门 |
 | 10 | [10-race-matrix.md](10-race-matrix.md) | 并发 / 双读竞态矩阵 |
+| 11 | [11-teampro-supply-contract.md](11-teampro-supply-contract.md) | teampro T-01～T-09、自包含联调/部署/回滚手册 |
 
 ## 工程入口（实现后）
 

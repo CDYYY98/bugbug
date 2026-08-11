@@ -26,6 +26,28 @@ func TestAdminAPIKeyRoleSelectExplainsAndHidesAdminOnlyRoles(t *testing.T) {
 	}
 }
 
+func TestAdminAPIKeyUIExplainsTeamproScopeOwnershipAndRotation(t *testing.T) {
+	payload, err := os.ReadFile("templates/admin_customers.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`<option value="supplier" selected>supplier scope · 普通外部供货</option>`,
+		`<option value="admin">admin scope · teampro / 内部供应链</option>`,
+		`<option value="operator" selected>operator · 供应与售后</option>`,
+		`默认保持最小权限`,
+		`才手工选择 admin`,
+		`绑定同一个 operator_username`,
+		`先签发同绑定的新 Key、Probe 成功并切流，再撤销旧 Key`,
+		`supplier：仅上传与本人查询`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("admin API Key UI missing teampro safety guidance %q", fragment)
+		}
+	}
+}
+
 func TestAdminOperatorFormKeepsStableReferenceAcrossAwait(t *testing.T) {
 	payload, err := os.ReadFile("templates/admin_customers.html")
 	if err != nil {

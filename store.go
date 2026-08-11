@@ -41,6 +41,11 @@ type AuthorizedSub2Secret struct {
 	Account     json.RawMessage
 }
 
+type AuthorizedSub2SecretResult struct {
+	Secret AuthorizedSub2Secret
+	Err    error
+}
+
 func sub2PersonSecretRef(workspaceID, email string) string {
 	workspaceID = strings.TrimSpace(workspaceID)
 	email = strings.ToLower(strings.TrimSpace(email))
@@ -957,24 +962,43 @@ func (s *Store) AuthorizedSub2AccountsByIDs(ctx context.Context, ids []int64) ([
 }
 
 func (s *Store) AuthorizedSub2AccountsBySecretRefs(ctx context.Context, secretRefs []string) ([]AuthorizedSub2Secret, error) {
+	results, err := s.AuthorizedSub2AccountResultsBySecretRefs(ctx, secretRefs)
+	if err != nil {
+		return nil, err
+	}
+	secrets := make([]AuthorizedSub2Secret, len(results))
+	for index, result := range results {
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		secrets[index] = result.Secret
+	}
+	return secrets, nil
+}
+
+func (s *Store) AuthorizedSub2AccountResultsBySecretRefs(ctx context.Context, secretRefs []string) ([]AuthorizedSub2SecretResult, error) {
 	if s == nil || s.client == nil || s.aead == nil {
 		return nil, errors.New("store is not initialized")
 	}
 	if len(secretRefs) == 0 {
-		return []AuthorizedSub2Secret{}, nil
+		return []AuthorizedSub2SecretResult{}, nil
 	}
+	results := make([]AuthorizedSub2SecretResult, len(secretRefs))
 	workspaces := make([]string, len(secretRefs))
 	emails := make([]string, len(secretRefs))
 	pipe := s.client.Pipeline()
 	commands := make([]*redis.MapStringStringCmd, len(secretRefs))
 	legacyCommands := make([]*redis.MapStringStringCmd, len(secretRefs))
+	validCommands := 0
 	for index, secretRef := range secretRefs {
 		workspaceID, email, err := parseSub2SecretRef(secretRef)
 		if err != nil {
-			return nil, fmt.Errorf("secret_ref %d: %w", index+1, err)
+			results[index].Err = fmt.Errorf("secret_ref %d: %w", index+1, err)
+			continue
 		}
 		workspaces[index] = workspaceID
 		emails[index] = email
+		validCommands++
 		if email != "" {
 			commands[index] = pipe.HGetAll(ctx, s.key("sub2:workspace:"+workspaceID+sub2PersonEmailMarker+email))
 			legacyCommands[index] = pipe.HGetAll(ctx, s.key("sub2:workspace:"+workspaceID))
@@ -983,42 +1007,76 @@ func (s *Store) AuthorizedSub2AccountsBySecretRefs(ctx context.Context, secretRe
 			legacyCommands[index] = pipe.HGetAll(ctx, s.key("sub2:workspace:"+workspaceID))
 		}
 	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		return nil, fmt.Errorf("load sub2 credentials: %w", err)
+	var pipelineErr error
+	if validCommands > 0 {
+		_, pipelineErr = pipe.Exec(ctx)
+		if errors.Is(pipelineErr, redis.Nil) {
+			pipelineErr = nil
+		}
 	}
-	result := make([]AuthorizedSub2Secret, 0, len(secretRefs))
+	if pipelineErr != nil {
+		anyCommandSucceeded := false
+		for index, command := range commands {
+			if command == nil {
+				continue
+			}
+			if command.Err() == nil || legacyCommands[index].Err() == nil {
+				anyCommandSucceeded = true
+				break
+			}
+		}
+		if !anyCommandSucceeded {
+			return nil, fmt.Errorf("load sub2 credentials: %w", pipelineErr)
+		}
+	}
 	for index, command := range commands {
+		if results[index].Err != nil {
+			continue
+		}
+		if err := command.Err(); err != nil && !errors.Is(err, redis.Nil) {
+			results[index].Err = fmt.Errorf("load sub2 credential %d: %w", index+1, err)
+			continue
+		}
+		if err := legacyCommands[index].Err(); err != nil && !errors.Is(err, redis.Nil) {
+			results[index].Err = fmt.Errorf("load legacy sub2 credential %d: %w", index+1, err)
+			continue
+		}
 		workspaceID := workspaces[index]
 		email := emails[index]
 		fields := pickAuthorizedSub2Fields(command.Val(), legacyCommands[index].Val(), email)
 		if fields == nil || fields["account_cipher"] == "" {
-			return nil, fmt.Errorf("sub2 credential %d was not found", index+1)
+			results[index].Err = fmt.Errorf("sub2 credential %d was not found", index+1)
+			continue
 		}
 		if strings.TrimSpace(fields["workspace_id"]) != workspaceID {
-			return nil, fmt.Errorf("sub2 credential %d workspace mismatch", index+1)
+			results[index].Err = fmt.Errorf("sub2 credential %d workspace mismatch", index+1)
+			continue
 		}
 		if email != "" {
 			if stored := strings.ToLower(strings.TrimSpace(fields["email"])); stored != "" && stored != email {
-				return nil, fmt.Errorf("sub2 credential %d email mismatch", index+1)
+				results[index].Err = fmt.Errorf("sub2 credential %d email mismatch", index+1)
+				continue
 			}
 		} else {
 			email = strings.ToLower(strings.TrimSpace(fields["email"]))
 		}
 		plain, err := s.decrypt([]byte(fields["account_cipher"]))
 		if err != nil {
-			return nil, fmt.Errorf("decrypt sub2 credential %d: %w", index+1, err)
+			results[index].Err = fmt.Errorf("decrypt sub2 credential %d: %w", index+1, err)
+			continue
 		}
 		if !json.Valid([]byte(plain)) {
-			return nil, fmt.Errorf("sub2 credential %d is invalid JSON", index+1)
+			results[index].Err = fmt.Errorf("sub2 credential %d is invalid JSON", index+1)
+			continue
 		}
-		result = append(result, AuthorizedSub2Secret{
+		results[index].Secret = AuthorizedSub2Secret{
 			SecretRef:   secretRefs[index],
 			WorkspaceID: workspaceID,
 			Email:       email,
 			Account:     json.RawMessage(plain),
-		})
+		}
 	}
-	return result, nil
+	return results, nil
 }
 
 func parseSub2WorkspaceSecretRef(secretRef string) (string, error) {

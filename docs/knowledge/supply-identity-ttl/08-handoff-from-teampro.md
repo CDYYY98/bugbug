@@ -4,6 +4,7 @@
 > 日期：2026-08-11  
 > 状态：**已迁入本目录** — 权威实现规格以同目录 `00`–`07` 为准；本文仅作交接原文归档，勿再当施工清单。  
 > teampro 出站分支：`feat/bugteam-auto-supply`（Ops 面板 + outbox + ticker + aftercare；**Auto/Live 默认关**）
+> 最新批量/兼容收口要求与上线手册见 [11-teampro-supply-contract.md](11-teampro-supply-contract.md)；本文中的 20/50 等限制只表示历史基线。
 
 ---
 

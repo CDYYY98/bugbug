@@ -48,9 +48,12 @@ func TestAdminSupplyHealthUIHasManualWorkflowAndSafePolling(t *testing.T) {
 		`发现 401 后账号进入 unauthorized`,
 		`/admin/api/supply/accounts/health`,
 		`/admin/api/supply/accounts/scan`,
-		`/admin/api/supply/accounts/${encodeURIComponent(workspaceID)}/credentials`,
+		`/admin/api/supply/accounts/${encodeURIComponent(target.workspace_id)}/credentials?email=${encodeURIComponent(target.email)}`,
 		`/admin/api/supply/accounts/propagate`,
-		`JSON.stringify({workspace_ids:workspaceIDs})`,
+		`body:JSON.stringify({targets})`,
+		`body:JSON.stringify({account,email:target.email})`,
+		`postSelectedSupplyAccounts('/admin/api/supply/accounts/scan',5000,'检测')`,
+		`postSelectedSupplyAccounts('/admin/api/supply/accounts/propagate',5000,'推送')`,
 		`setInterval(()=>loadSupplyAccounts({quiet:true})`,
 		`60000`,
 	}
@@ -77,10 +80,9 @@ func TestAdminSupplyHealthUIBlocksEmptySelectionAndTokens(t *testing.T) {
 	}
 	page := string(payload)
 	for _, fragment := range []string{
-		`if(!workspaceIDs.length)return setStatus('#supply-health-status','请先勾选账号，不会执行全池操作',false)`,
+		`if(!targets.length)return setStatus('#supply-health-status','请先勾选账号，不会执行全池操作',false)`,
 		`$('#check-supply-health').disabled=count===0`,
 		`$('#propagate-supply-accounts').disabled=count===0`,
-		`body:JSON.stringify({account})`,
 		`不展示 token`,
 	} {
 		if !strings.Contains(page, fragment) {
@@ -89,5 +91,60 @@ func TestAdminSupplyHealthUIBlocksEmptySelectionAndTokens(t *testing.T) {
 	}
 	if strings.Contains(page, `row.append(selectCell,td(workspaceID),td(firstValue(account,'credentials'))`) {
 		t.Fatal("admin supply health table renders credential data")
+	}
+}
+
+func TestAdminSupplyHealthUIUsesWorkspaceEmailCompositeSelection(t *testing.T) {
+	payload, err := os.ReadFile("templates/admin_customers.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`const selectedSupplyAccounts=new Map()`,
+		`function supplyAccountKey(workspaceID,email)`,
+		`checkbox.dataset.supplyKey=key`,
+		`checkbox.dataset.workspaceId=workspaceID`,
+		`checkbox.dataset.email=email`,
+		`selectedSupplyAccounts.set(key,supplyTargetFromCheckbox(checkbox))`,
+		`input[data-supply-key]`,
+		`文件中没有与当前勾选项匹配的 (workspace_id, email)`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("admin supply health composite selection missing %q", fragment)
+		}
+	}
+	for _, obsolete := range []string{
+		`selectedSupplyWorkspaces`,
+		`selectedSupplyWorkspaceIDs`,
+		`JSON.stringify({workspace_ids:workspaceIDs})`,
+	} {
+		if strings.Contains(page, obsolete) {
+			t.Fatalf("admin supply health still uses workspace-only selection %q", obsolete)
+		}
+	}
+}
+
+func TestAdminSupplyUploadUIUsesCompositeDedupeAnd64MiBLimit(t *testing.T) {
+	payload, err := os.ReadFile("templates/admin_customers.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`function supplyAccountEmail(account)`,
+		`const target=supplyAccountTarget(account)`,
+		`if(seen.has(target.key))summary.duplicates++`,
+		`file.size>64*1024*1024`,
+		`文件超过 64 MiB`,
+		`按 (workspace_id, email) 去重`,
+		`复合键重复`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("admin supply upload composite preview missing %q", fragment)
+		}
+	}
+	if strings.Contains(page, `file.size>16*1024*1024`) {
+		t.Fatal("admin supply upload UI still enforces the obsolete 16 MiB limit")
 	}
 }

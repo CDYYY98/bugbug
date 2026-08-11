@@ -1,15 +1,15 @@
 # 04 — API 契约
 
-鉴权不变：Basic 或 `X-Admin-Token`（`scope=admin`）；POST uploads 需 `operator+`。
+鉴权不变：Basic 或 `X-Admin-Token`（`scope=admin`）；POST uploads 需 `operator+`。普通外部供货仍走 `/api/supplier/v1/*` 和 `scope=supplier`；需要完整售后链的可信 teampro 必须使用绑定固定操作员的 `scope=admin + role=operator` Key。
 
 ## 1. 首供 / 补号：`POST /admin/api/supply/uploads`
 
 | 字段 | 规则 |
 |------|------|
-| `file` | team-sub2 JSON；accounts 1–10000 |
+| `file` | team-sub2 JSON；accounts 1–10000；文件最大 64 MiB，multipart 总请求约 65 MiB；至少支持 3000 账号 |
 | `product_code` | 已启用且 `fulfillment_kind = sub2_bundle_v1` |
 | `service_expires_at` | 必填、未来时；**首传定锚**；补号不刷新锚点 |
-| `dry_run` | form `dry_run=true` 或 query `dry_run=1`；不写 PG/Redis；返回将产生的 inserted/duplicate/updated/rejected |
+| `dry_run` | form `dry_run=true` 或 query `dry_run=1`；不写 PG/Redis；batch 汇总计数返回预计 inserted/duplicate/updated/rejected，不返回持久化 detail items |
 
 单账号结果语义（目标）：
 
@@ -51,12 +51,12 @@
 PUT /admin/api/supply/accounts/{workspace_id}/credentials?email=user@example.com
 Content-Type: application/json
 
-{"account": { /* sub2 account object */ }}
+{"account": { /* sub2 account object */ }, "email": "user@example.com"}
 ```
 
 规则：
 
-- `email` query **必填**（改造完成后；过渡期：若 WS 下仅 1 个非 retired identity 可省略并打 deprecate 日志）。
+- 定位优先使用 query `email`；query 缺失时可回落 body `email`。两处同时存在但不一致时拒绝请求。
 - Body account 的 JWT ws 与 path 一致；邮箱与 query 一致。
 - 须已 401（现有手册门闩保留）。
 - 换指纹；**不**改 unit `expires_at`。
@@ -78,7 +78,13 @@ Content-Type: application/json
 { "workspace_ids": ["ws-1", "ws-2"] }
 ```
 
-表示各 WS 下 **全部** owned accounts。批限制：**账号数 ≤50**（不再按「20 车」理解）。
+表示各 WS 下 **全部** owned accounts。另兼容 teampro 现有单邮箱请求：
+
+```json
+{ "workspace_ids": ["ws-1"], "email": "a@x.com" }
+```
+
+其语义等价于 `targets:[{"workspace_id":"ws-1","email":"a@x.com"}]`；多个 workspace 时对每个 workspace 展开同一个 email。解析优先级为 `targets` → `workspace_ids + email` → 仅 `workspace_ids`。scan、propagate 和 resolve 的批限制统一为**账号数 ≤5000**。
 
 门闩（保持）：
 

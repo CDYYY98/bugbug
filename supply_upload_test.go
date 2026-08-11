@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +104,124 @@ func TestParseTeamSub2UploadKeepsSameEmailDifferentWorkspaces(t *testing.T) {
 	}
 	if items[0].WorkspaceID == items[1].WorkspaceID {
 		t.Fatal("different workspace IDs collapsed during parsing")
+	}
+}
+
+func TestParseTeamSub2UploadAcceptsFactoryBatchAndPreservesEveryItem(t *testing.T) {
+	const accountCount = 3000
+	accounts := make([]map[string]any, 0, accountCount)
+	for index := 0; index < accountCount; index++ {
+		email := fmt.Sprintf("factory-%04d@example.test", index)
+		workspaceID := fmt.Sprintf("workspace-factory-%04d", index)
+		accounts = append(accounts, map[string]any{
+			"credentials": map[string]any{
+				"access_token": supplyUploadTestJWT(t, map[string]any{
+					"email":                       email,
+					"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+				}),
+				"refresh_token": fmt.Sprintf("refresh-%04d", index),
+				"email":         email,
+			},
+		})
+	}
+
+	items, err := ParseTeamSub2Upload(supplyUploadTestPayload(t, accounts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != accountCount {
+		t.Fatalf("parsed %d accounts, want %d", len(items), accountCount)
+	}
+	seen := make(map[string]struct{}, accountCount)
+	for index, item := range items {
+		if item.Index != index+1 {
+			t.Fatalf("item %d index = %d, want %d", index, item.Index, index+1)
+		}
+		if item.RejectReason != "" {
+			t.Fatalf("item %d rejected: %s", item.Index, item.RejectReason)
+		}
+		key := item.WorkspaceID + "|" + item.Email
+		if _, duplicate := seen[key]; duplicate {
+			t.Fatalf("item %d collapsed duplicate identity %q", item.Index, key)
+		}
+		seen[key] = struct{}{}
+		if len(item.accountJSON) == 0 {
+			t.Fatalf("item %d lost its source account JSON", item.Index)
+		}
+	}
+}
+
+func TestParseTeamSub2UploadReturnsStableAccountLimitError(t *testing.T) {
+	var payload strings.Builder
+	payload.WriteString(`{"accounts":[`)
+	for index := 0; index <= maxSupplyUploadAccounts; index++ {
+		if index > 0 {
+			payload.WriteByte(',')
+		}
+		payload.WriteString(`{}`)
+	}
+	payload.WriteString(`]}`)
+
+	_, err := ParseTeamSub2Upload([]byte(payload.String()))
+	if !errors.Is(err, ErrSupplyUploadTooManyAccounts) {
+		t.Fatalf("account-limit error = %v, want %v", err, ErrSupplyUploadTooManyAccounts)
+	}
+	if err == nil || err.Error() != "team-sub2 upload contains more than 10000 accounts" {
+		t.Fatalf("account-limit message = %q", err)
+	}
+	wrapped := invalidSupplyUploadInput(err)
+	if !errors.Is(wrapped, ErrSupplyUploadInvalidInput) || !errors.Is(wrapped, ErrSupplyUploadTooManyAccounts) {
+		t.Fatalf("wrapped account-limit error lost classification: %v", wrapped)
+	}
+}
+
+func TestSupplyUploadOwnerMatchingAndStableMismatchReason(t *testing.T) {
+	if !supplyUploadOwnerMatches(" Alice ", "alice") {
+		t.Fatal("owner comparison must be case-insensitive and trim whitespace")
+	}
+	for _, pair := range [][2]string{{"alice", "bob"}, {"", "alice"}, {"alice", ""}} {
+		if supplyUploadOwnerMatches(pair[0], pair[1]) {
+			t.Fatalf("owner %q unexpectedly matched operator %q", pair[0], pair[1])
+		}
+	}
+	if safeSupplyUploadRejectReason(ErrSupplyUploadOperatorMismatch) != "supply upload operator does not own account" {
+		t.Fatalf("operator mismatch reason changed: %q", safeSupplyUploadRejectReason(ErrSupplyUploadOperatorMismatch))
+	}
+}
+
+func TestApplySupplyUploadDryRunStateMatchesOrderedImportSemantics(t *testing.T) {
+	newIdentity := &supplyUploadDryRunIdentityState{}
+	statuses := []string{
+		applySupplyUploadDryRunState(newIdentity, "alice", "fingerprint-v1"),
+		applySupplyUploadDryRunState(newIdentity, "alice", "fingerprint-v1"),
+		applySupplyUploadDryRunState(newIdentity, "alice", "fingerprint-v2"),
+		applySupplyUploadDryRunState(newIdentity, "alice", "fingerprint-v2"),
+	}
+	want := []string{
+		supplyUploadStatusInserted,
+		supplyUploadStatusDuplicate,
+		supplyUploadStatusUpdated,
+		supplyUploadStatusDuplicate,
+	}
+	for index := range want {
+		if statuses[index] != want[index] {
+			t.Fatalf("ordered dry-run status %d = %q, want %q", index, statuses[index], want[index])
+		}
+	}
+	if newIdentity.owner != "alice" || newIdentity.fingerprint != "fingerprint-v2" {
+		t.Fatalf("virtual identity state = %#v", newIdentity)
+	}
+
+	foreignIdentity := &supplyUploadDryRunIdentityState{
+		exists:      true,
+		owner:       "alice",
+		fingerprint: "fingerprint-v1",
+	}
+	if status := applySupplyUploadDryRunState(foreignIdentity, "bob", "fingerprint-v2"); status != supplyUploadStatusRejected {
+		t.Fatalf("foreign operator status = %q, want rejected", status)
+	}
+	if foreignIdentity.fingerprint != "fingerprint-v1" {
+		t.Fatalf("foreign operator mutated virtual fingerprint to %q", foreignIdentity.fingerprint)
 	}
 }
 

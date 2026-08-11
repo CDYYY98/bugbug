@@ -1,8 +1,9 @@
 # 供货员专用 API（Supplier API v1）
 
-> 日期：2026-07-31  
+> 日期：2026-08-11
 > 用途：供货员用绑定到本人账号、且 `scope=supplier` 的 Admin API Key 上传 team-sub2 文件，并且只查看自己的上传批次、明细和统计。  
 > 边界：这是 `/api/supplier/v1/*` 外部供货接口，不是 `/admin/api/supply/*` 内部管理接口；两者都执行本人隔离，只有 admin 身份拥有全量视图。
+> teampro 例外：需要 scan / PUT / propagate 售后链的可信 teampro 不是“只上传供货员”，应使用绑定固定 operator 的 `scope=admin + role=operator` Key；不要把 supplier Key 当售后 Key。
 
 ---
 
@@ -51,6 +52,8 @@ Scope 是强制的 token audience，不是普通标签：
 - migration `015_admin_api_credential_scope.sql` 将历史 Key 统一保留为 `scope=admin`，历史 Key 不会自动获得外部供货权限；必须另行签发 supplier scope Key；
 - Scope 创建后不能通过请求参数切换；需要换接口族时应撤销旧 Key 并签发正确 scope 的新 Key。
 
+Supplier Key 轮换也采用先新后旧：为同一个 `operator_username` 签发新 supplier Key → 新 Key 上传一个 dry-run/测试批次并查询本人记录 → 切换调用方 → 确认新 prefix 已使用 → 最后撤销旧 Key。绑定操作员变化会改变批次归属，不属于普通 Key 轮换。
+
 Supplier API 始终按当前 `operator_username` 隔离数据。
 
 ---
@@ -59,7 +62,7 @@ Supplier API 始终按当前 `operator_username` 隔离数据。
 
 | 方法 | 路径 | 权限 | 成功 | 作用 |
 |---|---|---|---|---|
-| `POST` | `/api/supplier/v1/uploads` | `operator+` | `201` | 上传并处理一个 team-sub2 JSON 文件 |
+| `POST` | `/api/supplier/v1/uploads` | `operator+` | `201` / `200` | 真实上传返回 `201`；`dry_run` 预演返回 `200` |
 | `GET` | `/api/supplier/v1/uploads?limit=50` | `viewer+` | `200` | 查看自己的最近上传批次；`limit` 默认 50，范围 1–200 |
 | `GET` | `/api/supplier/v1/uploads/{batch_id}` | `viewer+` | `200` | 查看自己的指定批次及逐条结果 |
 | `GET` | `/api/supplier/v1/stats` | `viewer+` | `200` | 查看自己的累计供货统计 |
@@ -80,13 +83,14 @@ Supplier API 始终按当前 `operator_username` 隔离数据。
 
 | 字段 | 必填 | 规则 |
 |---|---|---|
-| `file` | 是 | team-sub2 JSON；非空；整个请求和文件最大 16 MiB |
+| `file` | 是 | team-sub2 JSON；非空；文件最大 64 MiB；应用允许的 multipart 总请求约 65 MiB，以容纳 framing 和表单字段 |
 | `product_code` | 是 | 已启用且 `fulfillment_kind=sub2_bundle_v1` 的商品代码 |
 | `service_expires_at` | 是 | Team 实际服务到期时间；必须晚于当前时间；RFC3339 或 `YYYY-MM-DDTHH:mm` |
+| `dry_run` | 否 | form `dry_run=true` / `1`，或 query `?dry_run=1` / `true`；只计算 inserted/updated/duplicate/rejected，不写 PostgreSQL 或 Redis |
 
 单个文件的 `accounts` 必须为数组，数量为 1–10000。`credentials.expires_at` 是凭据到期时间，不是 Team 商品剩余服务时间；阶梯计费只使用运营人员提交的 `service_expires_at`。
 
-### workspace_id 与去重
+### `(workspace_id,email)` 与去重
 
 每个账号的唯一键只从以下位置提取：
 
@@ -96,12 +100,12 @@ credentials.access_token
   -> https://api.openai.com/auth.chatgpt_account_id
 ```
 
-- `workspace_id` 缺失或无效时该条进入 `rejected`；
+- `workspace_id` 或 `credentials.email` 缺失/无效时该条进入 `rejected`；
 - `credentials.organization_id` 不能代替 workspace；
-- 邮箱不是去重键；
-- 同邮箱、不同 workspace 可分别入库；
-- 同 workspace 重复上传只会得到 `duplicate` 或 `updated`，不会生成可重复购买的第二份库存；
-- 并发上传由 workspace 事务锁和唯一索引共同兜底。
+- 邮箱执行 `lower(trim)`，复合身份键为 `(workspace_id,email)`；
+- 同邮箱、不同 workspace 可分别入库；同 workspace、不同邮箱分别创建 unit；
+- 同复合键重复上传只会得到 `duplicate` 或 `updated`，不会生成可重复购买的第二份库存；
+- 并发上传由复合身份事务锁和唯一索引共同兜底。
 
 上传结果状态：`inserted`、`updated`、`duplicate`、`rejected`。部分条目被拒不会阻止合法条目进入同一批次。
 
@@ -128,10 +132,11 @@ curl --fail-with-body \
 unset CODEXFLOW_SUPPLIER_TOKEN
 ```
 
-成功响应只返回安全批次元数据：
+真实上传成功返回 `201`；dry-run 返回 `200`。两者都只返回安全批次元数据，顶层 `dry_run` 明确标识本次是否预演：
 
 ```json
 {
+  "dry_run": false,
   "batch": {
     "batch_id": "upl_...",
     "operator_username": "supplier_a",
@@ -197,13 +202,13 @@ index / workspace_id / email / status / reject_reason / created_at
 
 | 状态码 | 含义 |
 |---|---|
-| `200` | 列表、详情或统计成功 |
+| `200` | 列表、详情、统计或 upload dry-run 成功；dry-run body 含 `"dry_run":true` |
 | `201` | 上传批次已处理；账号级重复/拒绝通过响应计数表达，不返回 `409` |
 | `400` | multipart、JSON、商品、到期时间、`accounts` 数量或 `limit` 无效 |
 | `401` | Token 缺失、无效、过期、撤销、绑定操作员已停用，或 Key scope 与接口族不匹配 |
 | `403` | Token 有效，但 role 不满足当前动作 |
 | `404` | 批次不存在，或该批次不属于当前操作员 |
-| `413` | 请求或文件超过 16 MiB |
+| `413` | 文件超过 64 MiB、multipart 总请求超过应用约 65 MiB，或反向代理/CDN 配置了更小上限；代理建议至少 66m |
 | `503` | Supplier API、PostgreSQL、Redis/Store 或查询基础设施暂时不可用；不回显内部错误 |
 
 `429` 和 `5xx` 可按指数退避重试；`400/401/403/404/413` 应先修正请求或账号状态，不应盲目重试。
@@ -235,8 +240,8 @@ unset CODEXFLOW_SUPPLIER_TOKEN
 客户端行为：
 
 - 支持多个文件、目录和 glob；
-- 上传前检查 UTF-8 JSON、16 MiB 和 1–10000 条 `accounts`；
-- 使用 supplier scope Key 和 `X-Admin-Token`，连接/读取超时分别默认 10/60 秒；
+- 上传前检查 UTF-8 JSON、64 MiB 和 1–10000 条 `accounts`；
+- 使用 supplier scope Key 和 `X-Admin-Token`，连接/读取超时分别默认 10/180 秒；64 MiB 大包链路的代理读取超时应至少为 120 秒；
 - 对连接错误、超时、`429/500/502/503/504` 进行指数退避重试；
 - 每次重试重新打开文件，避免复用已消费的 multipart 流；
 - 默认遇错停止；`--continue-on-error` 可继续处理剩余文件，最终仍返回非零退出码；

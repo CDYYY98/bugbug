@@ -8,7 +8,7 @@
 | **S2** | Redis 一人一密 | `secret_ref = redis:sub2:workspace:<ws>:email:<email_normalized>`；禁止同 WS 多邮箱共享一份密文。 |
 | **S3** | WS TTL 首传锚定 | 表 `supply_workspace_ttl_anchors`；该 WS **第一次**任一成品 `inserted` 时用请求 `service_expires_at` 定锚；同 WS 后续新邮箱 **继承**锚点；`updated`/售后 PUT **pinned** 不改 `expires_at`。 |
 | **S4** | 废弃 Team 默认 `first_seen_plus_1h` | Team / `sub2_bundle_v1` 上传路径不得再用 `now+1h` 作为 unit 货架钟；`quality_snapshot.clock_rule` 改为 `workspace_ttl_anchor`。 |
-| **S5** | 售后按邮箱定位 | `PUT /admin/api/supply/accounts/{workspace_id}/credentials?email=`；scan/propagate 支持 `targets:[{workspace_id,email}]`；仅 `workspace_ids` 时表示该 WS 下全部 owned 账号，批上限按**账号数** ≤50。 |
+| **S5** | 售后按邮箱定位并支持一车批量 | `PUT /admin/api/supply/accounts/{workspace_id}/credentials?email=`；scan/propagate 支持 `targets:[{workspace_id,email}]`；兼容顶层 `workspace_ids + email`；仅 `workspace_ids` 时表示该 WS 下全部 owned 账号。scan、propagate、resolve 均按**账号数**最多 5000。 |
 | **S6** | 探测 API 一期必做 | `exists(ws,email)` + uploads `dry_run`；`inventory/levels` 放二期，不挡 teampro Live 联调。 |
 | **S7** | 迁移纪律 | 双读（新键优先，旧 `redis:sub2:workspace:<ws>` 只读回落）→ 迁写旧 identity 为 `(ws, email_from_secret)` → 删除 `supply_identities_workspace_global_uq`；**禁止**自动展开历史多成品。 |
 
@@ -22,6 +22,8 @@
 6. **文件内去重键** 从纯 WS 改为 `(ws, email)`。
 7. **分支**：`feat/supply-identity-email-ttl`；提链部署后才开 teampro Live 小车联调。
 8. **健康表**：`supply_account_health.workspace_external_id UNIQUE` 改为以 `identity_id` 为唯一真相（已是 PK）；去掉或放宽 WS 级 UNIQUE，改为 `(workspace_external_id, email_normalized)` 唯一，与身份对齐。
+9. **大批上传**：单个 multipart 请求/文件上限 64 MiB，`accounts` 仍为 1–10000，必须能接收 teampro 单车至少 3000 个账号。
+10. **teampro Key**：普通外部供货默认 `scope=supplier`；可信 teampro 因需调用 `/admin/api/*` 售后链，使用 `scope=admin + role=operator`，并在首供、PUT、propagate 及 Key 轮换期间保持同一 `operator_username`。
 
 ## 否决项
 

@@ -1,7 +1,7 @@
 # 运营 API 全表（`/admin/` Commerce + `/admin/operations/` 执行）
 
 > 日期：2026-07-31  
-> 状态：**已部署路由清单**，来自 `server.go` 注册表。  
+> 状态：**当前代码路由 / 契约清单**，来自 `server.go` 注册表；不作为生产已部署证明，生产能力必须以实际 build SHA、代理限制和联调验收为准。
 > 鉴权：浏览器 HTML 使用 HTTP Basic Auth；`/admin/api/*` 也允许 `scope=admin` 的 `X-Admin-Token: adm_...` / `Authorization: Bearer adm_...`。Admin API Key 只保存 digest，列表持久展示 prefix/scope/role/绑定操作员/签发管理员/状态，不展示旧明文。  
 > 前缀：浏览器与调用方使用 `/admin/...`；服务端 `StripPrefix("/admin")` 后匹配下表相对路径。  
 > 相关：`docs/operations-deployment-boundaries.md`、`docs/customer-api-and-state-machine.md` §6、`docs/environment-and-configuration.md`。
@@ -52,7 +52,7 @@ HTML：
 | `GET` | `/admin/api/audit` | `200` | 运营审计 |
 | `POST` | `/admin/api/outbox/process` | `200` | 推进 commerce outbox |
 | `POST` | `/admin/api/inventory/seed` | `410` | 已停用；`owned.invalid` 占位库存无真实凭据，不可交付 |
-| `POST` | `/admin/api/supply/uploads` | `201` | 上传 team-sub2 JSON，按 workspace 去重并写入真实可售库存 |
+| `POST` | `/admin/api/supply/uploads` | `201` | 上传 team-sub2 JSON，按 `(workspace_id,email)` 去重并写入真实可售库存 |
 | `GET` | `/admin/api/supply/uploads` | `200` | 最近 100 个供货批次 |
 | `GET` | `/admin/api/supply/uploads/{id}` | `200` | 批次与逐账号 inserted/updated/duplicate/rejected 明细 |
 | `GET` | `/admin/api/supply/operators/stats` | `200` | 按认证操作员统计批次和供货数量 |
@@ -105,6 +105,8 @@ Scope 规则：
 
 - `scope=admin`：只能访问 `/admin/api/*`，role 可为 `viewer/operator/finance/admin`，但不能高于绑定操作员角色；
 - `scope=supplier`：只能访问 `/api/supplier/v1/*`，role 只允许 `viewer` 或 `operator`；外部供货员必须使用此 scope；
+- 管理台默认创建 `supplier + operator`，遵循最小权限；只有可信 teampro 因需调用 scan / PUT / propagate，才手工选择 `scope=admin + role=operator`；
+- teampro Key 的 `operator_username` 必须与首供操作员一致；Key 轮换也必须保持该绑定，否则售后 PUT 会因 owner 不匹配返回 `403`；
 - supplier Key 调用 `/admin/api/*` 返回 `401`；admin Key 调用 `/api/supplier/v1/*` 同样返回 `401`；
 - Header 名称不因 scope 改变，仍是 `X-Admin-Token` 或 Bearer；服务端从数据库中的 scope 判定 audience；
 - 不得把内部 admin scope Key 下发到供货员机器。
@@ -113,17 +115,19 @@ Scope 规则：
 
 管理台位置：`/admin/` → **Admin API**，创建表单填写 `key_name`、`scope`、`operator_username` 和 role；列表分别展示 Key 名称、scope、绑定操作员和签发管理员。Supplier API 的路由、本人隔离和上传客户端详见 `docs/supplier-api.md`。
 
+零停机轮换顺序：以相同 `operator_username` 签发新 Key → 用新 Key Probe `/admin/api/products` → 更新 teampro secret 并滚动切流 → 确认所有实例使用新 prefix → 最后撤销旧 Key。撤销前保留旧 Key 作为切回路径；禁止先撤旧 Key 再换配置。完整手册见 `docs/knowledge/supply-identity-ttl/11-teampro-supply-contract.md`。
+
 ### 2.3 真实 Sub2 供货
 
 `POST /admin/api/supply/uploads` 使用 `multipart/form-data`：
 
 | 字段 | 规则 |
 |---|---|
-| `file` | 必填 team-sub2 JSON；非空且不超过 16 MiB；`accounts` 为 1–10000 条 |
+| `file` | 必填 team-sub2 JSON；非空且不超过 64 MiB；`accounts` 为 1–10000 条，至少支持 3000 条/批 |
 | `product_code` | 必填；商品必须 enabled 且 `fulfillment_kind=sub2_bundle_v1` |
 | `service_expires_at` | 必填 Team 实际到期时间；必须晚于当前时间；RFC3339 或 `YYYY-MM-DDTHH:mm` |
 
-`workspace_id` 只从 `credentials.access_token` JWT payload 的 `https://api.openai.com/auth.chatgpt_account_id` 提取。`credentials.organization_id` **禁止**替代 workspace；邮箱也不是去重键。
+`workspace_id` 只从 `credentials.access_token` JWT payload 的 `https://api.openai.com/auth.chatgpt_account_id` 提取。`credentials.organization_id` **禁止**替代 workspace；邮箱取 `credentials.email` 并归一化为 `lower(trim)`。身份和文件内去重键均为 `(workspace_id,email)`。
 
 操作员归属来自已认证 `AdminActor.Username`，响应字段统一为 `operator_username`，不读取客户端提交的姓名。批次响应含 `batch_id/operator_username/workspace_ids/product_code/source_filename/source_sha256/service_expires_at/total/inserted/updated/duplicates/rejected/timestamps`；详情含逐条 workspace、状态、拒绝原因和单向 credential fingerprint，绝不返回 Token 或原始 account JSON。
 
@@ -131,7 +135,19 @@ Scope 规则：
 
 管理台入口：`/admin/` → **账号供货 / 记录**；左侧上传 team-sub2，右侧查看允许范围内的操作员统计，下方“上传批次”展示供货员、`workspace_id` 和逐账号安全明细。
 
-真实 account object 以 AES-GCM 密文保存在 Redis；PostgreSQL 的 `supply_credential_revisions.secret_ref` 仅保存 `redis:sub2:workspace:<workspace_id>`。上传、库存、真实交付和并发约束详见 `docs/supply-upload-and-delivery.md`。
+真实 account object 以 AES-GCM 密文保存在 Redis；PostgreSQL 的 `supply_credential_revisions.secret_ref` 保存 `redis:sub2:workspace:<workspace_id>:email:<email_normalized>`。上传、库存、真实交付和并发约束详见 `docs/supply-upload-and-delivery.md`。
+
+### 2.4 账号健康与售后
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| `GET` | `/admin/api/supply/accounts/health` | 读取当前操作员可见的缓存状态，不触发上游检测 |
+| `GET\|POST` | `/admin/api/supply/accounts/exists` | 按 `(workspace_id,email)` 做无副作用存在性探测 |
+| `POST` | `/admin/api/supply/accounts/scan` | 精确检测；`targets` / resolve 上限 5000 账号 |
+| `PUT` | `/admin/api/supply/accounts/{workspace_id}/credentials?email=` | 401 后替换同 identity / unit 的 secret；body email 可回落 |
+| `POST` | `/admin/api/supply/accounts/propagate` | 仅将已 healthy 的目标推送到客户 Hub；上限 5000 账号 |
+
+teampro 固定流程是 `scan → PUT → scan → propagate`。scan / propagate 既支持 `targets:[{workspace_id,email}]`，也兼容 `{"workspace_ids":["ws"],"email":"a@x.com"}`；仅 `workspace_ids` 表示该 WS 下当前操作员拥有的全部账号。PUT 与 uploads 更新都不得刷新 unit TTL。
 
 ---
 

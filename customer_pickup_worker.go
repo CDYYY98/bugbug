@@ -97,7 +97,7 @@ func (s *Server) runPickupFulfillmentWorker() {
 		return
 	}
 	run := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(s.workerContext, 20*time.Second)
 		defer cancel()
 		processed := 0
 		for processed < pickupFulfillmentBatchLimit {
@@ -116,7 +116,12 @@ func (s *Server) runPickupFulfillmentWorker() {
 	run()
 	ticker := time.NewTicker(pickupFulfillmentScanInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		run()
+	for {
+		select {
+		case <-s.workerContext.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
 	}
 }

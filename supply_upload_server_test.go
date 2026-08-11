@@ -113,9 +113,9 @@ func TestWriteSupplyUploadClientErrorUsesStableMachineCodes(t *testing.T) {
 		wantCode   string
 		wantError  string
 	}{
-		{name: "bytes", err: ErrSupplyUploadPayloadTooLarge, wantStatus: http.StatusRequestEntityTooLarge, wantCode: supplyUploadCodePayloadTooLarge, wantError: "team-sub2 upload exceeds 64 MiB"},
-		{name: "accounts", err: ErrSupplyUploadTooManyAccounts, wantStatus: http.StatusBadRequest, wantCode: supplyUploadCodeTooManyAccounts, wantError: "team-sub2 upload contains more than 10000 accounts"},
-		{name: "owner", err: ErrSupplyUploadOperatorMismatch, wantStatus: http.StatusForbidden, wantCode: supplyUploadCodeOperatorMismatch, wantError: "supply upload operator does not own account"},
+		{name: "bytes", err: ErrSupplyUploadPayloadTooLarge, wantStatus: http.StatusRequestEntityTooLarge, wantCode: supplyUploadCodePayloadTooLarge, wantError: "team-sub2 文件超过 64 MiB"},
+		{name: "accounts", err: ErrSupplyUploadTooManyAccounts, wantStatus: http.StatusBadRequest, wantCode: supplyUploadCodeTooManyAccounts, wantError: "team-sub2 文件最多包含 10000 个账号"},
+		{name: "owner", err: ErrSupplyUploadOperatorMismatch, wantStatus: http.StatusForbidden, wantCode: supplyUploadCodeOperatorMismatch, wantError: "账号已绑定其他首次供货员；请使用原 operator 处理，不能抢占归属"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -124,11 +124,18 @@ func TestWriteSupplyUploadClientErrorUsesStableMachineCodes(t *testing.T) {
 			if response.Code != test.wantStatus {
 				t.Fatalf("status = %d, want %d", response.Code, test.wantStatus)
 			}
-			var body map[string]string
+			var body struct {
+				Error  string   `json:"error"`
+				Code   string   `json:"code"`
+				Status int      `json:"status"`
+				Field  string   `json:"field"`
+				Fields []string `json:"fields"`
+			}
 			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 				t.Fatal(err)
 			}
-			if body["code"] != test.wantCode || body["error"] != test.wantError {
+			if body.Code != test.wantCode || body.Error != test.wantError || body.Status != test.wantStatus ||
+				body.Field != "file" || len(body.Fields) != 1 || body.Fields[0] != "file" {
 				t.Fatalf("error response = %#v", body)
 			}
 		})

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -61,6 +62,14 @@ type AdminAuditEvent struct {
 	TargetID   string          `json:"target_id"`
 	Detail     json.RawMessage `json:"detail"`
 	CreatedAt  time.Time       `json:"created_at"`
+}
+
+type AdminOperatorSummary struct {
+	Username  string    `json:"username"`
+	Role      string    `json:"role"`
+	Enabled   bool      `json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 func adminRoleRank(role string) int {
@@ -166,10 +175,47 @@ func (repository *CustomerRepository) UpsertAdminOperator(ctx context.Context, a
 	return repository.WriteAdminAudit(ctx, actor.Username, "admin.operator.upsert", "admin_operator", username, map[string]any{"role": role}, now)
 }
 
+func (repository *CustomerRepository) ListAdminOperators(ctx context.Context, actor AdminActor) ([]AdminOperatorSummary, error) {
+	if !actor.can(adminRoleAdmin) {
+		return nil, ErrAdminForbidden
+	}
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return nil, errors.New("customer repository is not initialized")
+	}
+	rows, err := repository.database.pool.Query(ctx, `
+		SELECT username, role, enabled, created_at, updated_at
+		FROM admin_operators
+		ORDER BY enabled DESC, username`)
+	if err != nil {
+		return nil, fmt.Errorf("list admin operators: %w", err)
+	}
+	defer rows.Close()
+	items := make([]AdminOperatorSummary, 0)
+	for rows.Next() {
+		var item AdminOperatorSummary
+		if err := rows.Scan(&item.Username, &item.Role, &item.Enabled, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan admin operator: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read admin operators: %w", err)
+	}
+	return items, nil
+}
+
 func (repository *CustomerRepository) WriteAdminAudit(ctx context.Context, actor, action, targetKind, targetID string, detail any, now time.Time) error {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return nil
 	}
+	return writeAdminAudit(ctx, repository.database.pool, actor, action, targetKind, targetID, detail, now)
+}
+
+type adminAuditExecer interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func writeAdminAudit(ctx context.Context, executor adminAuditExecer, actor, action, targetKind, targetID string, detail any, now time.Time) error {
 	id, err := newSupplyID()
 	if err != nil {
 		return err
@@ -178,7 +224,7 @@ func (repository *CustomerRepository) WriteAdminAudit(ctx context.Context, actor
 	if err != nil {
 		body = []byte(`{}`)
 	}
-	_, err = repository.database.pool.Exec(ctx, `
+	_, err = executor.Exec(ctx, `
 		INSERT INTO admin_audit_events(id, actor, action, target_kind, target_id, detail_redacted, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`, id, actor, action, targetKind, targetID, body, now.UTC())
 	return err
@@ -189,6 +235,11 @@ func (repository *CustomerRepository) RequestWalletTopup(ctx context.Context, ac
 	}
 	if input.AmountFen <= 0 || input.AmountFen > 100000000 {
 		return AdminFinanceApproval{}, errors.New("topup amount is invalid")
+	}
+	hasOrganization := strings.TrimSpace(input.OrganizationPublicID) != ""
+	hasAccount := strings.TrimSpace(input.Account) != ""
+	if hasOrganization == hasAccount {
+		return AdminFinanceApproval{}, errors.New("exactly one of organization_id or account is required")
 	}
 	var organizationID string
 	var organizationPublic string

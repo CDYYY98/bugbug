@@ -62,7 +62,7 @@ func (s *Server) adminScanSupplyAccounts(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if len(accounts) > manualSupplyAccountScanLimit {
-		writeError(w, fmt.Errorf("one account scan cannot exceed %d accounts", manualSupplyAccountScanLimit), http.StatusBadRequest)
+		writeFieldError(w, fmt.Errorf("检测单批最多 %d 个账号", manualSupplyAccountScanLimit), http.StatusBadRequest, "supply_scan_account_limit_exceeded", "targets")
 		return
 	}
 	items, err := s.customers.ScanSupplyAccountsLoaded(r.Context(), actor, accounts, time.Now().UTC(), nil, "")
@@ -91,12 +91,12 @@ func (s *Server) adminUpdateSupplyAccountCredentials(w http.ResponseWriter, r *h
 	}
 	email, err := resolveManualSupplyCredentialEmail(r.URL.Query().Get("email"), request.Email)
 	if err != nil {
-		writeError(w, err, http.StatusBadRequest)
+		writeFieldError(w, errors.New("query email 与 body email 必须一致"), http.StatusBadRequest, "supply_credential_email_conflict", "email")
 		return
 	}
 	accountText := strings.TrimSpace(string(request.Account))
 	if workspaceID == "" || accountText == "" || accountText == "null" {
-		writeError(w, errors.New("workspace_id and account are required"), http.StatusBadRequest)
+		writeFieldsError(w, errors.New("workspace_id 与 account 修复凭据必填"), http.StatusBadRequest, "supply_credential_fields_required", "workspace_id", "account")
 		return
 	}
 	receipt, err := s.customers.UpdateSupplyAccountCredentials(r.Context(), actor, workspaceID, email, request.Account, time.Now().UTC())
@@ -122,7 +122,7 @@ func (s *Server) adminPropagateSupplyAccountCredentials(w http.ResponseWriter, r
 		return
 	}
 	if len(accounts) > manualSupplyAccountPropagationLimit {
-		writeError(w, fmt.Errorf("one propagation batch cannot exceed %d accounts", manualSupplyAccountPropagationLimit), http.StatusBadRequest)
+		writeFieldError(w, fmt.Errorf("推送单批最多 %d 个账号", manualSupplyAccountPropagationLimit), http.StatusBadRequest, "supply_propagation_account_limit_exceeded", "targets")
 		return
 	}
 	items, err := s.customers.PropagateSupplyAccountCredentialsLoaded(r.Context(), actor, accounts, time.Now().UTC(), nil)
@@ -183,7 +183,7 @@ func resolveManualSupplyCredentialEmail(queryEmail, bodyEmail string) (string, e
 func decodeManualSupplyAccountJSON[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
 	var value T
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
-		writeError(w, errors.New("request must use JSON"), http.StatusUnsupportedMediaType)
+		writeErrorContract(w, errors.New("请求必须使用 JSON"), http.StatusUnsupportedMediaType, "unsupported_media_type", "", nil)
 		return value, false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxManualSupplyAccountJSONBytes)
@@ -203,23 +203,22 @@ func decodeManualSupplyAccountJSON[T any](w http.ResponseWriter, r *http.Request
 func writeManualSupplyAccountJSONError(w http.ResponseWriter, err error) {
 	var maxBytesError *http.MaxBytesError
 	if errors.As(err, &maxBytesError) {
-		writeError(w, fmt.Errorf("manual supply account request body cannot exceed %d MiB", maxManualSupplyAccountJSONBytes>>20), http.StatusRequestEntityTooLarge)
+		writeErrorContract(w, fmt.Errorf("账号操作请求体不能超过 %d MiB", maxManualSupplyAccountJSONBytes>>20), http.StatusRequestEntityTooLarge, "supply_request_too_large", "", nil)
 		return
 	}
-	writeError(w, errors.New("request data is invalid"), http.StatusBadRequest)
+	writeErrorContract(w, errors.New("请求 JSON 无效或包含未知字段"), http.StatusBadRequest, "invalid_json", "", nil)
 }
 
 func writeSupplyAccountHTTPError(w http.ResponseWriter, err error) {
-	status := http.StatusServiceUnavailable
 	switch {
 	case errors.Is(err, ErrAdminForbidden):
-		status = http.StatusForbidden
+		writeErrorContract(w, errors.New("当前角色或操作员归属无权执行此账号操作"), http.StatusForbidden, "supply_account_forbidden", "", nil)
 	case errors.Is(err, ErrSupplyAccountNotFound), errors.Is(err, ErrNotFound):
-		status = http.StatusNotFound
+		writeFieldsError(w, errors.New("账号不存在，或当前操作员无权查看该 (workspace_id, email)"), http.StatusNotFound, "supply_account_not_found", "workspace_id", "email")
 	case errors.Is(err, ErrSupplyAccountNotRepairable):
-		status = http.StatusConflict
+		writeErrorContract(w, errors.New("仅 unauthorized 账号可更新凭据；推送还要求更新后复检为 healthy"), http.StatusConflict, "supply_account_not_repairable", "", nil)
 	case errors.Is(err, ErrCustomerHubLivePushDisabled):
-		status = http.StatusConflict
+		writeErrorContract(w, errors.New("客户 Hub 实时推送未启用，不能执行 propagate"), http.StatusConflict, "hub_live_push_disabled", "", nil)
 	case strings.Contains(strings.ToLower(err.Error()), "workspace_ids"),
 		strings.Contains(strings.ToLower(err.Error()), "targets"),
 		strings.Contains(strings.ToLower(err.Error()), "workspace_id and account"),
@@ -228,7 +227,8 @@ func writeSupplyAccountHTTPError(w http.ResponseWriter, err error) {
 		strings.Contains(strings.ToLower(err.Error()), "credential workspace"),
 		strings.Contains(strings.ToLower(err.Error()), "sub2 json"),
 		strings.Contains(strings.ToLower(err.Error()), "cannot exceed"):
-		status = http.StatusBadRequest
+		writeFieldsError(w, errors.New("账号请求参数无效，请核对 workspace_id、email、targets 与 Sub2 JSON"), http.StatusBadRequest, "supply_account_request_invalid", "workspace_id", "email", "targets")
+	default:
+		writeError(w, errors.New("账号健康服务暂时不可用，请稍后重试"), http.StatusServiceUnavailable)
 	}
-	writeError(w, err, status)
 }

@@ -39,12 +39,22 @@ debit_fen = halfUp(M * parent.rate / child.rate)
 
 Hold/Capture 使用成交单价 `catalog × rate`（见 06）；ledger 仍为 `hold|capture|release`。
 
+## 改费率重估
+
+- 数值费率上调：posted/available 不变，仅写改价 audit。
+- 数值费率下调：仅在没有任何 `held|uncertain` 残余 hold、没有未用自产 CDK、通过树约束且距上次改价满 24h 时允许。
+- `new_available = floor(available × new_rate / old_rate)`。
+- `burned = available - new_available` 从本组织 posted 扣除，ledger `agent_rate_revaluation_burn`；不返还上级。
+- preview 返回钱包 version、当前 rate/available；commit 必须携带 expected state 和 Idempotency-Key。
+- 同费率 commit 不改钱包/version，但仍持久化 audit/result；相同 key 重试稳定，且 no-op audit 不启动 24h 冷却。
+
 ## 代理造码
 
 1. 校验 `amount * qty` ≤ available
 2. 扣 issuer posted，`agent_cdk_mint`
 3. 写 batch（issuer=org）+ codes
 4. 兑入者任意登录用户：`redeem` 入账兑入者；**不**再扣发行人
+5. batch 快照 issuer rate；高数值费率发行的码不得兑入更低数值费率组织
 
 平台码：issuer NULL；兑入者必须 `is_top_agent`。
 

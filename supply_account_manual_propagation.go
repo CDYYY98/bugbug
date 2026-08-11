@@ -100,10 +100,20 @@ func runManualSupplyAccountPropagations(accounts []centralSupplyAccount, workerL
 					jobNow = clock()
 				}
 				result, propagateErr := propagate(account, jobNow)
-				results[index] = result
 				if propagateErr != nil {
+					if strings.TrimSpace(result.Message) == "" {
+						switch {
+						case errors.Is(propagateErr, ErrSupplyAccountNotRepairable):
+							result.Message = "仅可推送已更新凭据、更新后复检为 healthy 且尚未推送的账号"
+						case errors.Is(propagateErr, ErrSupplyAccountNotFound):
+							result.Message = "账号不存在或当前操作员不可见"
+						default:
+							result.Message = safeManualAccountError(propagateErr.Error())
+						}
+					}
 					propagationErrors[index] = fmt.Errorf("workspace %s email %s: %w", account.WorkspaceID, account.Email, propagateErr)
 				}
+				results[index] = result
 			}
 		}()
 	}
@@ -493,7 +503,7 @@ func (repository *CustomerRepository) setSupplyAccountState(ctx context.Context,
 	if state == "healthy" {
 		if _, err := tx.Exec(ctx, `
 			UPDATE supply_units unit
-			SET status='ready', updated_at=$2, version=version+1
+			SET status='ready', updated_at=$2, version=unit.version+1
 			FROM supply_account_health health
 			WHERE health.identity_id=$1 AND unit.identity_id=$1
 			  AND unit.id=ANY(health.quarantined_unit_ids)

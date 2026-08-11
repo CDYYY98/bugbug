@@ -139,8 +139,8 @@ func seedReadySupply(ctx context.Context, database *SupplyPostgres, capabilityCo
 		}
 		email := fmt.Sprintf("supply-%02d@example.test", index)
 		if _, err := database.pool.Exec(ctx, `
-			INSERT INTO supply_identities(id, provider_code, status, canonical_email_normalized, created_at, updated_at)
-			VALUES ($1, 'test', 'ready', $2, $3, $3)`, identityID, email, now); err != nil {
+			INSERT INTO supply_identities(id, provider_code, status, canonical_email_normalized, first_seen_at, created_at, updated_at)
+			VALUES ($1, 'test', 'ready', $2, $3, $3, $3)`, identityID, email, now); err != nil {
 			return err
 		}
 		if _, err := database.pool.Exec(ctx, `

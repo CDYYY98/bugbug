@@ -4,8 +4,13 @@ import (
 	"math"
 	"math/big"
 	"os"
-	"strconv"
 	"strings"
+)
+
+const (
+	agentMinimumRateMicros = int64(1_000_000)
+	agentMaximumRateMicros = int64(3_000_000)
+	agentRateStepMicros    = int64(200_000)
 )
 
 // agentMaxCreditFen caps topup/open initial credit to avoid int64 wrap and abuse.
@@ -32,36 +37,47 @@ func agentInviteRequired() bool {
 }
 
 func agentMinRateFloor() float64 {
-	raw := strings.TrimSpace(os.Getenv("CODEXFLOW_AGENT_MIN_RATE"))
-	if raw == "" {
-		return 0.2 // seeded lowest tier
-	}
-	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil || value <= 0 {
-		return 0.2
-	}
-	return value
+	return 1.0
 }
 
 func assertRateMeetsFloor(rate float64) error {
-	if rate+1e-12 < agentMinRateFloor() {
+	if !isLegalAgentRate(rate) {
 		return ErrAgentRateInvalid
 	}
 	return nil
 }
 
-// assertAgentRateDoesNotDecrease prevents an existing balance or transferable
-// bearer asset from gaining purchasing power when the organization's rate is
-// changed. A numerically lower rate is a better discount and therefore must go
-// through a future controlled asset-migration flow instead of this endpoint.
-func assertAgentRateDoesNotDecrease(currentRate, newRate float64) error {
-	if currentRate <= 0 || newRate <= 0 {
-		return ErrAgentRateInvalid
+func isLegalAgentRate(rate float64) bool {
+	if math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return false
 	}
-	if rateToMicros(newRate) < rateToMicros(currentRate) {
-		return ErrAgentRateDecreaseForbidden
+	micros := rateToMicros(rate)
+	if math.Abs(rate-float64(micros)/1_000_000) > 1e-9 {
+		return false
 	}
-	return nil
+	return micros >= agentMinimumRateMicros &&
+		micros <= agentMaximumRateMicros &&
+		(micros-agentMinimumRateMicros)%agentRateStepMicros == 0
+}
+
+func agentRateLadder() []float64 {
+	rates := make([]float64, 0, 11)
+	for micros := agentMinimumRateMicros; micros <= agentMaximumRateMicros; micros += agentRateStepMicros {
+		rates = append(rates, float64(micros)/1_000_000)
+	}
+	return rates
+}
+
+// agentRevaluedAvailableFen destroys the purchasing-power increase caused by a
+// numerically lower rate. Numerically higher rates leave the balance unchanged.
+func agentRevaluedAvailableFen(availableFen int64, oldRate, newRate float64) int64 {
+	if availableFen < 0 || !isLegalAgentRate(oldRate) || !isLegalAgentRate(newRate) {
+		return 0
+	}
+	if rateToMicros(newRate) >= rateToMicros(oldRate) {
+		return availableFen
+	}
+	return floorMulDiv(availableFen, rateToMicros(newRate), rateToMicros(oldRate))
 }
 
 // agentDealUnitPriceFen = half-up(catalogFen * rate).
@@ -110,6 +126,18 @@ func halfUpMulDiv(numer, mul, div int64) int64 {
 		return 0
 	}
 	return out
+}
+
+func floorMulDiv(numer, mul, div int64) int64 {
+	if numer < 0 || mul <= 0 || div <= 0 {
+		return 0
+	}
+	product := new(big.Int).Mul(big.NewInt(numer), big.NewInt(mul))
+	quotient := new(big.Int).Quo(product, big.NewInt(div))
+	if !quotient.IsInt64() {
+		return 0
+	}
+	return quotient.Int64()
 }
 
 func assertAgentCreditFen(creditFen int64) error {

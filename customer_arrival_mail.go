@@ -81,7 +81,7 @@ func (s *Server) runArrivalMailWorker() {
 		return
 	}
 	run := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(s.workerContext, 30*time.Second)
 		defer cancel()
 		if _, err := s.customers.NotifyPickupArrivalEmails(ctx, time.Now(), s.mailer, 20); err != nil {
 			log.Printf("arrival mail worker: %v", err)
@@ -90,8 +90,13 @@ func (s *Server) runArrivalMailWorker() {
 	run()
 	ticker := time.NewTicker(arrivalMailScanInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		run()
+	for {
+		select {
+		case <-s.workerContext.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
 	}
 }
 

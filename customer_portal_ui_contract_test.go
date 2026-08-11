@@ -1,0 +1,107 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func customerPortalPage(t *testing.T) string {
+	t.Helper()
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(payload)
+}
+
+func TestCustomerPortalStructuredErrorsAndVisibleFailures(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`error.code=payload?.code||'error'`,
+		`error.status=Number(payload?.status||res.status)`,
+		`error.field=payload?.field||''`,
+		`error.fields=Array.isArray(payload?.fields)`,
+		`error.retryAfter=Number(payload?.retry_after`,
+		`id="workspace-error"`,
+		`toast(apiErrorText`,
+		`部分数据加载失败`,
+		`登录已过期，请重新登录`,
+		`Token 已撤销`,
+		`订单已取消，冻结金额已释放`,
+		`货架加载失败`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer error UI missing %q", fragment)
+		}
+	}
+	for _, silent := range []string{`.catch(()=>{})`, `catch(_){}`, `catch(e){}`, `catch(error){}`} {
+		if strings.Contains(page, silent) {
+			t.Fatalf("customer portal still contains silent catch %q", silent)
+		}
+	}
+}
+
+func TestCustomerPortalDownloadsWithAuthenticatedFetchAndBlob(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`async function downloadOrderArtifact`,
+		`credentials:'same-origin'`,
+		`const blob=await response.blob()`,
+		`URL.createObjectURL(blob)`,
+		`下载失败`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer download UI missing %q", fragment)
+		}
+	}
+}
+
+func TestCustomerPasswordFormsUseUnifiedCustomerBoundary(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`maxlength="72"`,
+		`8–72 个 UTF-8 字节`,
+		`validateCustomerPasswordInput`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer password UI missing %q", fragment)
+		}
+	}
+
+	adminPayload, err := os.ReadFile("templates/admin_customers.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := string(adminPayload)
+	if !strings.Contains(admin, `初始密码（8–72 UTF-8 字节）`) ||
+		!strings.Contains(admin, `name="password" type="password" required minlength="8" maxlength="72"`) {
+		t.Fatal("Admin CreateCustomer does not use the customer password boundary")
+	}
+	if !strings.Contains(admin, `新密码（≥10）`) {
+		t.Fatal("high-privilege Admin operator password rule was unexpectedly relaxed")
+	}
+}
+
+func TestCustomerPortalInlineJavaScriptSyntax(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	page := customerPortalPage(t)
+	start := strings.LastIndex(page, "<script>")
+	end := strings.LastIndex(page, "</script>")
+	if start < 0 || end <= start {
+		t.Fatal("customer inline script not found")
+	}
+	script := page[start+len("<script>") : end]
+	path := filepath.Join(t.TempDir(), "customer-inline.js")
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(node, "--check", path).CombinedOutput(); err != nil {
+		t.Fatalf("customer inline JavaScript syntax: %v\n%s", err, output)
+	}
+}

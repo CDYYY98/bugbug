@@ -133,7 +133,6 @@ func TestAutomaticPickupWorkerUsesPerProductFIFO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedRealSub2Inventory(t, database, store, "automatic-fifo-a", "workspace-auto-a-1", "auto-a-1@example.test", 3600, now.Add(3*time.Second))
 	seedRealSub2Inventory(t, database, store, "automatic-fifo-b", "workspace-auto-b-1", "auto-b-1@example.test", 3600, now.Add(3*time.Second))
 
 	progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(4*time.Second), 50)
@@ -156,6 +155,7 @@ func TestAutomaticPickupWorkerUsesPerProductFIFO(t *testing.T) {
 	}
 	assertPickupState(t, repository, principal, newerA.PublicID, "waiting_inventory")
 
+	seedRealSub2Inventory(t, database, store, "automatic-fifo-a", "workspace-auto-a-1", "auto-a-1@example.test", 3600, now.Add(6*time.Second))
 	seedRealSub2Inventory(t, database, store, "automatic-fifo-a", "workspace-auto-a-2", "auto-a-2@example.test", 3600, now.Add(6*time.Second))
 	progressed, err = repository.ProcessAutomaticPickupRound(ctx, now.Add(7*time.Second), 50)
 	if err != nil {

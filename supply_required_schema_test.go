@@ -1,0 +1,131 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
+	want := []string{
+		"028_strict_agent_rate_ladder.sql",
+		"029_product_price_governance.sql",
+		"030_agent_rate_revaluation.sql",
+	}
+	if len(requiredSupplyMigrations) != len(want) {
+		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
+	}
+	for index := range want {
+		if requiredSupplyMigrations[index] != want[index] {
+			t.Fatalf("required migration[%d]=%q want %q", index, requiredSupplyMigrations[index], want[index])
+		}
+	}
+}
+
+func TestRequiredSupplySchemaErrorIsSafeAndActionable(t *testing.T) {
+	err := &RequiredSupplySchemaError{Missing: []string{
+		"migration 030_agent_rate_revaluation.sql",
+		"customer_redeem_batches.issuer_rate_snapshot",
+	}}
+	message := err.Error()
+	for _, required := range []string{
+		"030_agent_rate_revaluation.sql",
+		"issuer_rate_snapshot",
+		"CODEXFLOW_APPLY_MIGRATIONS=1",
+		"-migrate-only",
+	} {
+		if !strings.Contains(message, required) {
+			t.Fatalf("schema error missing %q: %q", required, message)
+		}
+	}
+	for _, secret := range []string{"postgres://", "password=", "host=", "user="} {
+		if strings.Contains(strings.ToLower(message), secret) {
+			t.Fatalf("schema error leaked connection detail %q: %q", secret, message)
+		}
+	}
+
+	var typed *RequiredSupplySchemaError
+	if err := (*SupplyPostgres)(nil).ValidateRequiredSchema(context.Background()); !errors.As(err, &typed) || !typed.ValidationFailed {
+		t.Fatalf("nil database error=%v want validation failure", err)
+	}
+}
+
+func TestMainRequiredSchemaGatePrecedesAgentFlag(t *testing.T) {
+	payload, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	applyMigrations := strings.Index(source, "supplyDatabase.ApplyMigrations")
+	requiredGate := strings.Index(source, "supplyDatabase.ValidateRequiredSchema")
+	agentGate := strings.Index(source, "if agentSystemEnabled()")
+	migrateOnlyReturn := strings.LastIndex(source, "if *migrateOnly {")
+	if applyMigrations < 0 || requiredGate < 0 || agentGate < 0 || migrateOnlyReturn < 0 ||
+		applyMigrations > requiredGate || requiredGate > agentGate || requiredGate > migrateOnlyReturn {
+		t.Fatalf("main must apply migrations, validate required schema, then run optional agent checks or migrate-only exit")
+	}
+}
+
+func TestRequiredSupplySchemaGatePostgres(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("CODEXFLOW_AGENT_V1", "0")
+	if err := database.ValidateRequiredSchema(ctx); err != nil {
+		t.Fatalf("required schema must validate with agent flag disabled: %v", err)
+	}
+
+	for _, migration := range requiredSupplyMigrations {
+		t.Run(migration, func(t *testing.T) {
+			tx, err := database.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, `DELETE FROM supply_schema_migrations WHERE name=$1`, migration); err != nil {
+				t.Fatal(err)
+			}
+			err = validateRequiredSchema(ctx, tx)
+			var schemaErr *RequiredSupplySchemaError
+			if !errors.As(err, &schemaErr) {
+				t.Fatalf("missing %s error=%v want RequiredSupplySchemaError", migration, err)
+			}
+			if !strings.Contains(schemaErr.Error(), migration) {
+				t.Fatalf("missing migration diagnostic=%q want %q", schemaErr.Error(), migration)
+			}
+		})
+	}
+
+	t.Run("missing key column", func(t *testing.T) {
+		tx, err := database.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `
+			ALTER TABLE customer_products RENAME COLUMN version TO version_schema_gate_test`); err != nil {
+			t.Fatal(err)
+		}
+		err = validateRequiredSchema(ctx, tx)
+		var schemaErr *RequiredSupplySchemaError
+		if !errors.As(err, &schemaErr) {
+			t.Fatalf("missing version error=%v want RequiredSupplySchemaError", err)
+		}
+		if !strings.Contains(schemaErr.Error(), "customer_products.version") {
+			t.Fatalf("missing column diagnostic=%q", schemaErr.Error())
+		}
+	})
+}

@@ -50,6 +50,7 @@ func TestSupplyUploadAdminAPIImportsWithoutLeakingCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer server.Close()
 	payload := supplyUploadIntegrationPayload(t, "workspace-api-upload", "api-upload@example.com", "api-v1")
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -199,6 +200,7 @@ func TestSupplyUploadAdminAPIRoleIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer server.Close()
 	request := func(token, method, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, nil)
 		req.Header.Set("X-Admin-Token", token)

@@ -346,11 +346,9 @@ func (hub *deliveryWarrantyIntegrationHub) handleImport(w http.ResponseWriter, r
 		return
 	}
 	var account struct {
-		Credentials struct {
-			AccessToken  string `json:"access_token"`
-			RefreshToken string `json:"refresh_token"`
-			Email        string `json:"email"`
-		} `json:"credentials"`
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		Email        string `json:"email"`
 	}
 	if err := json.Unmarshal([]byte(payload.Content), &account); err != nil {
 		hub.fail("decode imported account: %v", err)
@@ -364,17 +362,17 @@ func (hub *deliveryWarrantyIntegrationHub) handleImport(w http.ResponseWriter, r
 	if !payload.UpdateExisting {
 		hub.fail("import %d omitted update_existing=true", importNumber)
 	}
-	if normalizedEmail(account.Credentials.Email) != normalizedEmail(hub.email) {
-		hub.fail("import %d email=%q, want %q", importNumber, account.Credentials.Email, hub.email)
+	if normalizedEmail(account.Email) != normalizedEmail(hub.email) {
+		hub.fail("import %d email=%q, want %q", importNumber, account.Email, hub.email)
 	}
-	if importNumber == 1 && account.Credentials.AccessToken != hub.oldAccess {
+	if importNumber == 1 && account.AccessToken != hub.oldAccess {
 		hub.fail("initial import did not contain old access token")
 	}
 	if importNumber != 1 {
 		hub.fail("repair unexpectedly reused codex-session import; import number=%d", importNumber)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = fmt.Fprintf(w, `{"data":{"id":%d,"name":%q}}`, hub.accountID, hub.email)
+	_, _ = fmt.Fprintf(w, `{"data":{"created":1,"updated":0,"failed":0,"account_id":%d}}`, hub.accountID)
 }
 
 func (hub *deliveryWarrantyIntegrationHub) handleApplyOAuthCredentials(w http.ResponseWriter, request *http.Request) {
@@ -458,8 +456,8 @@ func seedWarrantySub2Inventory(t *testing.T, database *SupplyPostgres, store *St
 	}
 	if _, err := database.pool.Exec(ctx, `
 		INSERT INTO supply_identities(id, provider_code, provider_subject_id, provider_account_id, status,
-			canonical_email_normalized, plan_type, workspace_external_id, created_at, updated_at)
-		VALUES ($1,'openai',$2,$2,'ready',$3,'team',$4,$5,$5)`,
+			canonical_email_normalized, plan_type, workspace_external_id, first_seen_at, created_at, updated_at)
+		VALUES ($1,'openai',$2,$2,'ready',$3,'team',$4,$5,$5,$5)`,
 		identityID, supplyIdentityProviderSubject(workspaceID, email), normalizedEmail(email), workspaceID, now.UTC()); err != nil {
 		t.Fatal(err)
 	}

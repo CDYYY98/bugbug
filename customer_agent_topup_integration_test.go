@@ -29,8 +29,8 @@ func TestAgent_R_TOPUP_04_concurrent(t *testing.T) {
 	repo := NewCustomerRepository(database)
 	now := time.Now().UTC()
 
-	parent := mustCreateAgentOrg(t, repo, "agent-parent", 0.4, true, "", 5000, now)
-	child := mustCreateAgentOrg(t, repo, "agent-child", 0.8, false, parent.OrganizationID, 0, now)
+	parent := mustCreateAgentOrg(t, repo, "agent-parent", 1.0, true, "", 5000, now)
+	child := mustCreateAgentOrg(t, repo, "agent-child", 1.2, false, parent.OrganizationID, 0, now)
 
 	var success atomic.Int64
 	var wg sync.WaitGroup
@@ -39,8 +39,8 @@ func TestAgent_R_TOPUP_04_concurrent(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			key := fmt.Sprintf("topup-race-%02d-xxxx", i)
-			// credit 10000 => debit 5000 at 0.4/0.8; parent starts with 5000 so at most one succeeds.
-			_, err := repo.AgentTopup(ctx, parent, child.OrganizationPublic, 10000, key, now)
+			// credit 6000 => debit 5000 at 1.0/1.2; parent starts with 5000 so at most one succeeds.
+			_, err := repo.AgentTopup(ctx, parent, child.OrganizationPublic, 6000, key, now)
 			if err == nil {
 				success.Add(1)
 			}
@@ -56,6 +56,62 @@ func TestAgent_R_TOPUP_04_concurrent(t *testing.T) {
 	}
 	if posted != 0 {
 		t.Fatalf("parent posted=%d want 0", posted)
+	}
+}
+
+func TestAgent_R_TOPUP_10_requiresFreshExpectedDebit(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	defer resetCustomerTestData(t, database)
+	repo := NewCustomerRepository(database)
+	now := time.Now().UTC()
+
+	parent := mustCreateAgentOrg(t, repo, "topup-preview-parent", 1.0, true, "", 10000, now)
+	child := mustCreateAgentOrg(t, repo, "topup-preview-child", 1.2, false, parent.OrganizationID, 0, now)
+	preview, err := repo.PreviewAgentTopup(ctx, parent, child.OrganizationPublic, 1200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.DebitFen != 1000 {
+		t.Fatalf("preview debit=%d want 1000", preview.DebitFen)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_organizations SET rate=1.4, updated_at=$2 WHERE id=$1`,
+		child.OrganizationID, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.AgentTopupWithExpectedDebit(
+		ctx, parent, child.OrganizationPublic, 1200, &preview.DebitFen, "topup-stale-preview", now.Add(2*time.Second),
+	); err != ErrAgentTopupExpectedConflict {
+		t.Fatalf("stale preview error=%v want %v", err, ErrAgentTopupExpectedConflict)
+	}
+	if _, err := repo.AgentTopupWithExpectedDebit(
+		ctx, parent, child.OrganizationPublic, 1200, nil, "topup-missing-preview", now.Add(3*time.Second),
+	); err != ErrAgentTopupExpectedRequired {
+		t.Fatalf("missing expected debit error=%v want %v", err, ErrAgentTopupExpectedRequired)
+	}
+	var parentPosted, childPosted int64
+	if err := database.pool.QueryRow(ctx, `
+		SELECT
+			(SELECT posted_balance_fen FROM customer_wallets WHERE organization_id=$1),
+			(SELECT posted_balance_fen FROM customer_wallets WHERE organization_id=$2)`,
+		parent.OrganizationID, child.OrganizationID).Scan(&parentPosted, &childPosted); err != nil {
+		t.Fatal(err)
+	}
+	if parentPosted != 10000 || childPosted != 0 {
+		t.Fatalf("stale/missing quote changed balances: parent=%d child=%d", parentPosted, childPosted)
 	}
 }
 

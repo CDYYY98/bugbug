@@ -806,7 +806,7 @@ func (repository *CustomerRepository) recordSupplyAccountHealth(ctx context.Cont
 	} else if state == "healthy" {
 		if _, err := tx.Exec(ctx, `
 			UPDATE supply_units unit
-			SET status='ready', updated_at=$2, version=version+1
+			SET status='ready', updated_at=$2, version=unit.version+1
 			FROM supply_account_health health
 			WHERE health.identity_id=$1 AND unit.identity_id=$1
 			  AND unit.id=ANY(health.quarantined_unit_ids)

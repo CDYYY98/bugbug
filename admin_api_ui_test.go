@@ -56,7 +56,7 @@ func TestAdminOperatorFormKeepsStableReferenceAcrossAwait(t *testing.T) {
 	page := string(payload)
 	for _, fragment := range []string{
 		"$('#operator-form').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;",
-		"body:JSON.stringify(formJSON(form))",
+		"body:JSON.stringify({username,role,password:form.password.value})",
 		"form.reset()",
 	} {
 		if !strings.Contains(page, fragment) {

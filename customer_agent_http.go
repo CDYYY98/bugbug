@@ -30,8 +30,15 @@ func (s *Server) customerAgentChildren(w http.ResponseWriter, r *http.Request) {
 			writeError(w, errors.New("无法加载下级"), http.StatusServiceUnavailable)
 			return
 		}
-		rate, isTop, _ := s.customers.LoadOrganizationAgentMeta(r.Context(), principal.OrganizationID)
-		writeJSON(w, map[string]any{"children": children, "rate": rate, "is_top_agent": isTop}, http.StatusOK)
+		meta, err := s.customers.LoadOrganizationAgentPortalMeta(r.Context(), principal.OrganizationID)
+		if err != nil {
+			writeError(w, errors.New("无法加载当前代理资料"), http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, CustomerAgentChildrenResponse{
+			Children:                    children,
+			AgentOrganizationPortalMeta: meta,
+		}, http.StatusOK)
 	case http.MethodPost:
 		body, ok := decodeCustomerJSON[struct {
 			Email             string  `json:"email"`
@@ -58,7 +65,7 @@ func (s *Server) customerAgentChildren(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrAgentInsufficientBalance):
 			writeError(w, errors.New("可用余额不足"), http.StatusPaymentRequired)
 		case errors.Is(err, ErrWeakPassword):
-			writeError(w, errors.New("密码至少 8 位，需包含大小写字母和数字"), http.StatusBadRequest)
+			writeError(w, errors.New("密码必须为 8–72 个 UTF-8 字节，不要求字符组合"), http.StatusBadRequest)
 		case errors.Is(err, errCustomerAlreadyRegistered):
 			writeError(w, errors.New("该邮箱或用户名已注册"), http.StatusConflict)
 		case err != nil:
@@ -82,6 +89,7 @@ func (s *Server) customerAgentTopup(w http.ResponseWriter, r *http.Request) {
 	body, ok := decodeCustomerJSON[struct {
 		ChildOrganizationID string `json:"child_organization_id"`
 		CreditFen           int64  `json:"credit_fen"`
+		ExpectedDebitFen    *int64 `json:"expected_debit_fen"`
 		IdempotencyKey      string `json:"idempotency_key"`
 	}](w, r)
 	if !ok {
@@ -90,7 +98,7 @@ func (s *Server) customerAgentTopup(w http.ResponseWriter, r *http.Request) {
 	if body.IdempotencyKey == "" {
 		body.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
-	result, err := s.customers.AgentTopup(r.Context(), principal, body.ChildOrganizationID, body.CreditFen, body.IdempotencyKey, time.Now())
+	result, err := s.customers.AgentTopupWithExpectedDebit(r.Context(), principal, body.ChildOrganizationID, body.CreditFen, body.ExpectedDebitFen, body.IdempotencyKey, time.Now())
 	switch {
 	case errors.Is(err, ErrAgentNotDirectChild), errors.Is(err, ErrAgentSelfTopup):
 		writeError(w, errors.New("只能给直属下级充值"), http.StatusForbidden)
@@ -98,6 +106,10 @@ func (s *Server) customerAgentTopup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("可用余额不足"), http.StatusPaymentRequired)
 	case errors.Is(err, ErrAgentIdempotencyConflict):
 		writeError(w, errors.New("幂等键已用于不同充值请求"), http.StatusConflict)
+	case errors.Is(err, ErrAgentTopupExpectedRequired):
+		writeFieldError(w, errors.New("必须先预览并提交预期实扣金额"), http.StatusBadRequest, "topup_expected_debit_required", "expected_debit_fen")
+	case errors.Is(err, ErrAgentTopupExpectedConflict):
+		writeError(w, errors.New("充值预期实扣已变化，请重新预览"), http.StatusConflict)
 	case errors.Is(err, ErrAgentRateInvalid):
 		writeError(w, errors.New("充值参数无效"), http.StatusBadRequest)
 	case err != nil:
@@ -188,15 +200,26 @@ func (s *Server) customerAgentTopupPreview(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	debit, err := s.customers.PreviewAgentTopup(r.Context(), principal, body.ChildOrganizationID, body.CreditFen)
+	preview, err := s.customers.PreviewAgentTopup(r.Context(), principal, body.ChildOrganizationID, body.CreditFen)
 	if err != nil {
 		writeError(w, errors.New("无法预览充值"), http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, map[string]any{"credit_fen": body.CreditFen, "debit_fen": debit}, http.StatusOK)
+	writeJSON(w, preview, http.StatusOK)
 }
 
-func (s *Server) customerAgentRate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) customerAgentRateLegacy(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	writeError(
+		w,
+		errors.New("旧改价协议已停用，请先调用 /api/customer/agent/rate/preview，再携带预期状态调用 /api/customer/agent/rate/commit"),
+		http.StatusUpgradeRequired,
+	)
+}
+
+func (s *Server) customerAgentRatePreview(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAgentEnabled(w) {
 		return
 	}
@@ -211,10 +234,8 @@ func (s *Server) customerAgentRate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	err := s.customers.ChangeChildRate(r.Context(), principal, body.ChildOrganizationID, body.Rate, time.Now())
+	preview, err := s.customers.PreviewChildRateChange(r.Context(), principal, body.ChildOrganizationID, body.Rate, time.Now())
 	switch {
-	case errors.Is(err, ErrAgentRateDecreaseForbidden):
-		writeError(w, errors.New("当前不允许直接降低费率，请联系管理员进行资产迁移"), http.StatusConflict)
 	case errors.Is(err, ErrAgentRateInvalid), errors.Is(err, ErrAgentTierInvalid):
 		writeError(w, errors.New("费率无效、倒挂或不在等级表"), http.StatusBadRequest)
 	case errors.Is(err, ErrAgentForbidden):
@@ -222,9 +243,45 @@ func (s *Server) customerAgentRate(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrAgentNotDirectChild):
 		writeError(w, errors.New("只能改直属下级费率"), http.StatusForbidden)
 	case err != nil:
+		writeError(w, errors.New("无法预览改价"), http.StatusBadRequest)
+	default:
+		writeJSON(w, preview, http.StatusOK)
+	}
+}
+
+func (s *Server) customerAgentRateCommit(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	body, ok := decodeCustomerJSON[AgentRateChangeInput](w, r)
+	if !ok {
+		return
+	}
+	if body.IdempotencyKey == "" {
+		body.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	result, err := s.customers.CommitChildRateChange(r.Context(), principal, body, time.Now())
+	switch {
+	case errors.Is(err, ErrAgentExpectedStateConflict), errors.Is(err, ErrAgentIdempotencyConflict):
+		writeError(w, errors.New("改价预期状态或幂等键冲突，请重新预览"), http.StatusConflict)
+	case errors.Is(err, ErrAgentRateResidualHold):
+		writeError(w, errors.New("存在未清理的冻结余额，暂不能降低费率"), http.StatusConflict)
+	case errors.Is(err, ErrAgentRateUnusedCDK):
+		writeError(w, errors.New("存在未使用的自产 CDK，暂不能降低费率"), http.StatusConflict)
+	case errors.Is(err, ErrAgentRateCooldown):
+		writeError(w, errors.New("距上次改价不足 24 小时"), http.StatusTooManyRequests)
+	case errors.Is(err, ErrAgentRateInvalid), errors.Is(err, ErrAgentTierInvalid):
+		writeError(w, errors.New("费率无效、倒挂或不在等级表"), http.StatusBadRequest)
+	case errors.Is(err, ErrAgentForbidden), errors.Is(err, ErrAgentNotDirectChild):
+		writeError(w, errors.New("只能修改允许改价的直属下级"), http.StatusForbidden)
+	case err != nil:
 		writeError(w, errors.New("改价失败"), http.StatusBadRequest)
 	default:
-		w.WriteHeader(http.StatusNoContent)
+		writeJSON(w, result, http.StatusOK)
 	}
 }
 
@@ -248,7 +305,7 @@ func (s *Server) customerAgentResetPassword(w http.ResponseWriter, r *http.Reque
 	case errors.Is(err, ErrAgentNotDirectChild), errors.Is(err, ErrAgentSelfTopup):
 		writeError(w, errors.New("只能重置直属下级密码"), http.StatusForbidden)
 	case errors.Is(err, ErrWeakPassword):
-		writeError(w, errors.New("密码至少 8 位，需包含大小写字母和数字"), http.StatusBadRequest)
+		writeError(w, errors.New("密码必须为 8–72 个 UTF-8 字节，不要求字符组合"), http.StatusBadRequest)
 	case err != nil:
 		writeError(w, errors.New("重置密码失败"), http.StatusBadRequest)
 	default:
@@ -294,7 +351,14 @@ func (s *Server) adminSetTopAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.customers.AdminSetTopAgent(r.Context(), actor, body.OrganizationID, body.IsTopAgent, time.Now()); err != nil {
-		writeError(w, errors.New("设置顶级失败"), http.StatusBadRequest)
+		switch {
+		case errors.Is(err, ErrAdminForbidden):
+			writeErrorContract(w, errors.New("仅 admin 可设置顶级代理"), http.StatusForbidden, "admin_role_required", "", nil)
+		case errors.Is(err, ErrAgentInviteInvalid):
+			writeFieldError(w, errors.New("组织不存在；设为顶级时还要求组织为根且费率为 1.0"), http.StatusConflict, "top_agent_precondition_failed", "organization_id")
+		default:
+			writeFieldError(w, errors.New("组织 public_id 无效"), http.StatusBadRequest, "organization_id_invalid", "organization_id")
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -335,11 +399,11 @@ func (s *Server) adminAgentTiers(w http.ResponseWriter, r *http.Request) {
 		}
 		tier, err := s.customers.UpsertAgentRateTier(r.Context(), actor, body, time.Now())
 		if errors.Is(err, ErrAdminForbidden) {
-			writeError(w, errors.New("仅 admin 可操作"), http.StatusForbidden)
+			writeErrorContract(w, errors.New("仅 admin 可保存费率等级"), http.StatusForbidden, "admin_role_required", "", nil)
 			return
 		}
 		if err != nil {
-			writeError(w, errors.New("保存等级失败"), http.StatusBadRequest)
+			writeFieldsError(w, errors.New("等级名称、启用状态、固定费率档或开户费无效"), http.StatusBadRequest, "agent_tier_fields_invalid", "name", "rate", "open_fee_fen", "status")
 			return
 		}
 		writeJSON(w, tier, http.StatusOK)
@@ -363,19 +427,19 @@ func (s *Server) adminPlatformInvites(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"invites": items}, http.StatusOK)
 	case http.MethodPost:
 		body, ok := decodeCustomerJSON[struct {
-			DefaultRate    float64 `json:"default_rate"`
-			MaxRedemptions int     `json:"max_redemptions"`
+			DefaultRate             float64 `json:"default_rate"`
+			DeprecatedRedemptionCap int     `json:"max_redemptions"`
 		}](w, r)
 		if !ok {
 			return
 		}
-		item, err := s.customers.CreatePlatformInviteCode(r.Context(), actor, body.DefaultRate, body.MaxRedemptions, time.Now())
+		item, err := s.customers.CreatePlatformInviteCode(r.Context(), actor, body.DefaultRate, time.Now())
 		if errors.Is(err, ErrAdminForbidden) {
-			writeError(w, errors.New("仅 admin 可操作"), http.StatusForbidden)
+			writeErrorContract(w, errors.New("仅 admin 可生成平台邀请码"), http.StatusForbidden, "admin_role_required", "", nil)
 			return
 		}
 		if errors.Is(err, ErrAgentTierInvalid) {
-			writeError(w, errors.New("默认费率必须命中启用中的等级档"), http.StatusBadRequest)
+			writeFieldError(w, errors.New("默认费率必须命中启用中的 1.0 等级档"), http.StatusBadRequest, "agent_seed_rate_invalid", "default_rate")
 			return
 		}
 		if err != nil {
@@ -396,10 +460,10 @@ func (s *Server) adminRevokePlatformInvite(w http.ResponseWriter, r *http.Reques
 	code := strings.TrimSpace(r.PathValue("code"))
 	if err := s.customers.RevokePlatformInviteCode(r.Context(), actor, code, time.Now()); err != nil {
 		if errors.Is(err, ErrAdminForbidden) {
-			writeError(w, errors.New("仅 admin 可操作"), http.StatusForbidden)
+			writeErrorContract(w, errors.New("仅 admin 可作废平台邀请码"), http.StatusForbidden, "admin_role_required", "", nil)
 			return
 		}
-		writeError(w, errors.New("作废失败"), http.StatusBadRequest)
+		writeFieldError(w, errors.New("邀请码不存在或已作废"), http.StatusNotFound, "agent_invite_not_found", "code")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

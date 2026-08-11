@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +32,10 @@ type Server struct {
 	registrationLimiter *customerRegistrationLimiter
 	apiLimiter          *customerAPILimiter
 	mailer              *SMTPMailer
+	workerContext       context.Context
+	cancelWorkers       context.CancelFunc
+	workerWait          sync.WaitGroup
+	closeOnce           sync.Once
 }
 
 type requestConfigPatch struct {
@@ -71,15 +76,11 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 			auth.bootstrapOperator(context.Background(), customers)
 		}
 	}
-	server := &Server{store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers, registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv()}
-	if customers != nil {
-		go server.runCommerceOutboxWorker()
-		go server.runShadowAutoReplenishWorker()
-		go server.runPickupFulfillmentWorker()
-		go server.runArrivalMailWorker()
-		if deliveryWarrantyEnabled() {
-			go server.runDeliveryWarrantyWorker()
-		}
+	workerContext, cancelWorkers := context.WithCancel(context.Background())
+	server := &Server{
+		store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers,
+		registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv(),
+		workerContext: workerContext, cancelWorkers: cancelWorkers,
 	}
 	staticFS, err := fs.Sub(webAssets, "static")
 	if err != nil {
@@ -125,6 +126,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	admin.HandleFunc("POST /api/customers", server.adminCreateCustomer)
 	admin.HandleFunc("GET /api/products", server.adminListProducts)
 	admin.HandleFunc("POST /api/products", server.adminUpsertProduct)
+	admin.HandleFunc("PATCH /api/products/{code}/price", server.adminUpdateProductPrice)
 	admin.HandleFunc("POST /api/wallets/topup", server.adminTopupWallet)
 	admin.HandleFunc("POST /api/wallets/topup/direct", server.adminDirectTopupWallet)
 	admin.HandleFunc("POST /api/wallets/topup/request", server.adminRequestTopup)
@@ -134,6 +136,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	admin.HandleFunc("POST /api/redeem-codes", server.adminCreateRedeemCodes)
 	admin.HandleFunc("GET /api/audit", server.adminListAudit)
 	admin.HandleFunc("POST /api/operators", server.adminUpsertOperator)
+	admin.HandleFunc("GET /api/operators", server.adminListOperators)
 	admin.HandleFunc("GET /api/admin-keys", server.adminListAPIKeys)
 	admin.HandleFunc("POST /api/admin-keys", server.adminCreateAPIKey)
 	admin.HandleFunc("DELETE /api/admin-keys/{id}", server.adminRevokeAPIKey)
@@ -192,8 +195,41 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("GET /api/supplier/v1/uploads/{id}", server.supplierGetSupplyUpload)
 	server.mux.HandleFunc("GET /api/supplier/v1/stats", server.supplierSupplyStats)
 	server.mux.HandleFunc("GET /{$}", server.customerIndex)
+	if customerDatabase != nil {
+		server.startWorker(server.runCommerceOutboxWorker)
+		server.startWorker(server.runShadowAutoReplenishWorker)
+		server.startWorker(server.runPickupFulfillmentWorker)
+		server.startWorker(server.runArrivalMailWorker)
+		if deliveryWarrantyEnabled() {
+			server.startWorker(server.runDeliveryWarrantyWorker)
+		}
+	}
 	return server, nil
 }
+
+func (s *Server) startWorker(worker func()) {
+	s.workerWait.Add(1)
+	go func() {
+		defer s.workerWait.Done()
+		worker()
+	}()
+}
+
+// Close stops all background workers and waits until they can no longer touch
+// the repository. Callers should close the server before resetting or closing
+// its PostgreSQL database.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		if s.cancelWorkers != nil {
+			s.cancelWorkers()
+		}
+		s.workerWait.Wait()
+	})
+}
+
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1470,14 +1506,53 @@ func writeJSON(w http.ResponseWriter, value any, status int) {
 }
 
 func writeError(w http.ResponseWriter, err error, status int) {
+	writeErrorContract(w, err, status, "", "", nil)
+}
+
+func writeFieldError(w http.ResponseWriter, err error, status int, code, field string) {
+	fields := []string{}
+	if strings.TrimSpace(field) != "" {
+		fields = []string{strings.TrimSpace(field)}
+	}
+	writeErrorContract(w, err, status, code, field, fields)
+}
+
+func writeFieldsError(w http.ResponseWriter, err error, status int, code string, fields ...string) {
+	clean := make([]string, 0, len(fields))
+	for _, field := range fields {
+		if field = strings.TrimSpace(field); field != "" {
+			clean = append(clean, field)
+		}
+	}
+	writeErrorContract(w, err, status, code, "", clean)
+}
+
+func writeErrorContract(w http.ResponseWriter, err error, status int, code, field string, fields []string) {
 	message := "请求失败"
 	if err != nil && strings.TrimSpace(err.Error()) != "" {
 		message = err.Error()
 	}
-	writeJSON(w, map[string]string{
-		"error": message,
-		"code":  apiErrorCode(status, message),
-	}, status)
+	if strings.TrimSpace(code) == "" {
+		code = apiErrorCode(status, message)
+	}
+	if fields == nil {
+		fields = []string{}
+	}
+	payload := map[string]any{
+		"error":  message, // Backward-compatible human-readable field.
+		"code":   code,
+		"status": status,
+		"fields": fields,
+	}
+	if strings.TrimSpace(field) != "" {
+		payload["field"] = strings.TrimSpace(field)
+	}
+	if value := strings.TrimSpace(w.Header().Get("Retry-After")); value != "" {
+		if seconds, parseErr := strconv.Atoi(value); parseErr == nil && seconds >= 0 {
+			payload["retry_after"] = seconds
+		}
+	}
+	writeJSON(w, payload, status)
 }
 
 func apiErrorCode(status int, message string) string {

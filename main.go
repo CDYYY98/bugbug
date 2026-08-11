@@ -45,6 +45,16 @@ func main() {
 			}
 			log.Printf("Supply PostgreSQL migrations applied")
 		}
+		if err := supplyDatabase.ValidateRequiredSchema(context.Background()); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("Required PostgreSQL schema verified")
+		if agentSystemEnabled() {
+			if err := supplyDatabase.ValidateAgentRateInvariants(context.Background()); err != nil {
+				log.Fatal(err)
+			}
+			log.Printf("Agent rate invariants verified")
+		}
 		if copied, err := BackfillPersonSub2Secrets(context.Background(), supplyDatabase, store); err != nil {
 			log.Fatal(err)
 		} else if copied > 0 {
@@ -93,6 +103,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer server.Close()
 	address := fmt.Sprintf("%s:%d", *host, *port)
 	log.Printf("Codex Flow Go 已启动: http://%s", address)
 	if err := http.ListenAndServe(address, server.Handler()); err != nil {

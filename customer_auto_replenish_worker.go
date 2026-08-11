@@ -15,8 +15,13 @@ func (s *Server) runShadowAutoReplenishWorker() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	lastShadow := time.Time{}
-	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	for {
+		select {
+		case <-s.workerContext.Done():
+			return
+		case <-ticker.C:
+		}
+		ctx, cancel := context.WithTimeout(s.workerContext, 30*time.Second)
 		now := time.Now().UTC()
 		if _, err := s.customers.ProcessAutoReplenishRound(ctx, now, 50, nil); err != nil {
 			log.Printf("live auto-replenish execute: %v", err)

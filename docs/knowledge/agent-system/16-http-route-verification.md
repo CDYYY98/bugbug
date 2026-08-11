@@ -15,7 +15,9 @@
 | GET / POST | `/api/customer/agent/children` |
 | POST | `/api/customer/agent/topup` |
 | POST | `/api/customer/agent/topup/preview` |
-| POST | `/api/customer/agent/rate` |
+| POST | `/api/customer/agent/rate/preview` |
+| POST | `/api/customer/agent/rate/commit` |
+| POST | `/api/customer/agent/rate`（旧协议已停用，固定返回 426；不可绕过 preview/expected state） |
 | POST | `/api/customer/agent/reset-password` |
 | POST | `/api/customer/agent/invite` |
 | GET | `/api/customer/agent/tiers` |
@@ -50,15 +52,15 @@ curl -i https://bugteam.team/api/customer/agent/children
 发布后还应在真实代理账号登录状态下确认响应为 `200`，并包含：
 
 ```json
-{"children":[],"rate":0.2,"is_top_agent":true}
+{"children":[],"rate":1.0,"is_top_agent":true}
 ```
 
 字段值以实际账号为准，但三个顶层字段必须存在。
 
 ## 发布清单
 
-1. 合入代理系统迁移 `migrations/024_agent_system.sql` 和
-   `migrations/025_agent_invite_caps.sql`。
+1. 合入代理系统迁移 `024`、`025`、`028_strict_agent_rate_ladder.sql`
+   和 `030_agent_rate_revaluation.sql`。
 2. 构建并部署包含 `registerAgentRoutes` 的 Go 二进制。
 3. 重启应用后执行上面的无会话 smoke test，结果不得为 404。
 4. 使用客户代理账号验证 children、tiers、CDK batches 三个 GET 请求。

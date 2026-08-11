@@ -59,7 +59,7 @@ func (repository *CustomerRepository) UpsertAgentRateTier(ctx context.Context, a
 		return AgentRateTier{}, errors.New("customer repository is not initialized")
 	}
 	name := strings.TrimSpace(tier.Name)
-	if name == "" || tier.Rate <= 0 || tier.OpenFeeFen < 0 {
+	if name == "" || !isLegalAgentRate(tier.Rate) || tier.OpenFeeFen < 0 {
 		return AgentRateTier{}, ErrAgentTierInvalid
 	}
 	if err := assertRateMeetsFloor(tier.Rate); err != nil {
@@ -69,7 +69,7 @@ func (repository *CustomerRepository) UpsertAgentRateTier(ctx context.Context, a
 	if status == "" {
 		status = "active"
 	}
-	if status != "active" && status != "disabled" {
+	if status != "active" {
 		return AgentRateTier{}, ErrAgentTierInvalid
 	}
 	now = now.UTC()
@@ -104,24 +104,19 @@ func (repository *CustomerRepository) UpsertAgentRateTier(ctx context.Context, a
 }
 
 type PlatformInviteCode struct {
-	Code            string    `json:"code"`
-	DefaultRate     float64   `json:"default_rate"`
-	Active          bool      `json:"active"`
-	CreatedBy       string    `json:"created_by"`
-	CreatedAt       time.Time `json:"created_at"`
-	MaxRedemptions  int       `json:"max_redemptions"`
-	RedemptionCount int       `json:"redemption_count"`
+	Code        string    `json:"code"`
+	DefaultRate float64   `json:"default_rate"`
+	Active      bool      `json:"active"`
+	CreatedBy   string    `json:"created_by"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
-func (repository *CustomerRepository) CreatePlatformInviteCode(ctx context.Context, actor AdminActor, defaultRate float64, maxRedemptions int, now time.Time) (PlatformInviteCode, error) {
+func (repository *CustomerRepository) CreatePlatformInviteCode(ctx context.Context, actor AdminActor, defaultRate float64, now time.Time) (PlatformInviteCode, error) {
 	if !actor.can(adminRoleAdmin) {
 		return PlatformInviteCode{}, ErrAdminForbidden
 	}
-	if defaultRate <= 0 {
+	if rateToMicros(defaultRate) != agentMinimumRateMicros {
 		return PlatformInviteCode{}, ErrAgentRateInvalid
-	}
-	if maxRedemptions < 1 {
-		maxRedemptions = 1
 	}
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -141,15 +136,15 @@ func (repository *CustomerRepository) CreatePlatformInviteCode(ctx context.Conte
 	}
 	now = now.UTC()
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO agent_platform_invite_codes(id, code, default_rate, active, created_by, created_at, max_redemptions, redemption_count)
-		VALUES ($1,$2,$3,TRUE,$4,$5,$6,0)`, id, code, defaultRate, actor.Username, now, maxRedemptions); err != nil {
+		INSERT INTO agent_platform_invite_codes(id, code, default_rate, active, created_by, created_at)
+		VALUES ($1,$2,$3,TRUE,$4,$5)`, id, code, defaultRate, actor.Username, now); err != nil {
 		return PlatformInviteCode{}, fmt.Errorf("create platform invite: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return PlatformInviteCode{}, err
 	}
-	_ = repository.WriteAdminAudit(ctx, actor.Username, "agent.platform_invite.create", "platform_invite", code, map[string]any{"default_rate": defaultRate, "max_redemptions": maxRedemptions}, now)
-	return PlatformInviteCode{Code: code, DefaultRate: defaultRate, Active: true, CreatedBy: actor.Username, CreatedAt: now, MaxRedemptions: maxRedemptions}, nil
+	_ = repository.WriteAdminAudit(ctx, actor.Username, "agent.platform_invite.create", "platform_invite", code, map[string]any{"default_rate": defaultRate, "unlimited": true}, now)
+	return PlatformInviteCode{Code: code, DefaultRate: defaultRate, Active: true, CreatedBy: actor.Username, CreatedAt: now}, nil
 }
 
 func (repository *CustomerRepository) RevokePlatformInviteCode(ctx context.Context, actor AdminActor, code string, now time.Time) error {
@@ -175,7 +170,7 @@ func (repository *CustomerRepository) ListPlatformInviteCodes(ctx context.Contex
 		return nil, ErrAdminForbidden
 	}
 	rows, err := repository.database.pool.Query(ctx, `
-		SELECT code, default_rate::float8, active, created_by, created_at, max_redemptions, redemption_count
+		SELECT code, default_rate::float8, active, created_by, created_at
 		FROM agent_platform_invite_codes ORDER BY created_at DESC LIMIT 100`)
 	if err != nil {
 		return nil, err
@@ -184,7 +179,7 @@ func (repository *CustomerRepository) ListPlatformInviteCodes(ctx context.Contex
 	out := make([]PlatformInviteCode, 0)
 	for rows.Next() {
 		var item PlatformInviteCode
-		if err := rows.Scan(&item.Code, &item.DefaultRate, &item.Active, &item.CreatedBy, &item.CreatedAt, &item.MaxRedemptions, &item.RedemptionCount); err != nil {
+		if err := rows.Scan(&item.Code, &item.DefaultRate, &item.Active, &item.CreatedBy, &item.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -193,19 +188,38 @@ func (repository *CustomerRepository) ListPlatformInviteCodes(ctx context.Contex
 }
 
 func (repository *CustomerRepository) LoadOrganizationAgentMeta(ctx context.Context, organizationID string) (rate float64, isTop bool, err error) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil || organizationID == "" {
-		return 1, false, errors.New("customer repository is not initialized")
-	}
-	err = repository.database.pool.QueryRow(ctx, `
-		SELECT COALESCE(rate::float8, 1), COALESCE(is_top_agent, FALSE)
-		FROM customer_organizations WHERE id=$1`, organizationID).Scan(&rate, &isTop)
+	meta, err := repository.LoadOrganizationAgentPortalMeta(ctx, organizationID)
 	if err != nil {
 		return 1, false, err
 	}
-	if rate <= 0 {
-		rate = 1
+	return meta.Rate, meta.IsTopAgent, nil
+}
+
+func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx context.Context, organizationID string) (AgentOrganizationPortalMeta, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || organizationID == "" {
+		return AgentOrganizationPortalMeta{}, errors.New("customer repository is not initialized")
 	}
-	return rate, isTop, nil
+	var meta AgentOrganizationPortalMeta
+	var defaultRate sql.NullFloat64
+	err := repository.database.pool.QueryRow(ctx, `
+		SELECT
+			COALESCE(rate::float8, 1),
+			COALESCE(is_top_agent, FALSE),
+			CASE WHEN invite_code_active THEN COALESCE(invite_code, '') ELSE '' END,
+			CASE WHEN invite_code_active THEN invite_default_rate::float8 ELSE NULL END
+		FROM customer_organizations
+		WHERE id=$1`, organizationID).Scan(&meta.Rate, &meta.IsTopAgent, &meta.InviteCode, &defaultRate)
+	if err != nil {
+		return AgentOrganizationPortalMeta{}, err
+	}
+	if meta.Rate <= 0 {
+		meta.Rate = 1
+	}
+	if defaultRate.Valid {
+		rate := defaultRate.Float64
+		meta.InviteDefaultRate = &rate
+	}
+	return meta, nil
 }
 
 func (repository *CustomerRepository) ListDirectChildren(ctx context.Context, principal CustomerPrincipal, now time.Time) ([]AgentChildSummary, error) {
@@ -244,6 +258,18 @@ func (repository *CustomerRepository) ListDirectChildren(ctx context.Context, pr
 }
 
 func (repository *CustomerRepository) AgentTopup(ctx context.Context, principal CustomerPrincipal, childPublicID string, creditFen int64, idempotencyKey string, now time.Time) (AgentTopupResult, error) {
+	preview, err := repository.PreviewAgentTopup(ctx, principal, childPublicID, creditFen)
+	if err != nil {
+		return AgentTopupResult{}, err
+	}
+	return repository.agentTopup(ctx, principal, childPublicID, creditFen, &preview.DebitFen, idempotencyKey, now)
+}
+
+func (repository *CustomerRepository) AgentTopupWithExpectedDebit(ctx context.Context, principal CustomerPrincipal, childPublicID string, creditFen int64, expectedDebitFen *int64, idempotencyKey string, now time.Time) (AgentTopupResult, error) {
+	return repository.agentTopup(ctx, principal, childPublicID, creditFen, expectedDebitFen, idempotencyKey, now)
+}
+
+func (repository *CustomerRepository) agentTopup(ctx context.Context, principal CustomerPrincipal, childPublicID string, creditFen int64, expectedDebitFen *int64, idempotencyKey string, now time.Time) (AgentTopupResult, error) {
 	if !agentSystemEnabled() {
 		return AgentTopupResult{}, ErrAgentDisabled
 	}
@@ -257,6 +283,9 @@ func (repository *CustomerRepository) AgentTopup(ctx context.Context, principal 
 	}
 	if err := assertAgentCreditFen(creditFen); err != nil {
 		return AgentTopupResult{}, err
+	}
+	if expectedDebitFen == nil {
+		return AgentTopupResult{}, ErrAgentTopupExpectedRequired
 	}
 	now = now.UTC()
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
@@ -275,6 +304,9 @@ func (repository *CustomerRepository) AgentTopup(ctx context.Context, principal 
 		_ = tx.QueryRow(ctx, `SELECT public_id FROM customer_organizations WHERE id=$1`, existingChildID).Scan(&existingPublic)
 		if existingPublic != childPublicID || existingCredit != creditFen {
 			return AgentTopupResult{}, ErrAgentIdempotencyConflict
+		}
+		if existingDebit != *expectedDebitFen {
+			return AgentTopupResult{}, ErrAgentTopupExpectedConflict
 		}
 		_, _, parentPosted, parentHeld, childPosted, childHeld, lockErr := lockWalletsOrdered(ctx, tx, principal.OrganizationID, existingChildID, now)
 		if lockErr != nil {
@@ -324,6 +356,9 @@ func (repository *CustomerRepository) AgentTopup(ctx context.Context, principal 
 	debit := agentTopupDebitFen(creditFen, parentRate, childRate)
 	if debit < 1 {
 		return AgentTopupResult{}, ErrAgentRateInvalid
+	}
+	if debit != *expectedDebitFen {
+		return AgentTopupResult{}, ErrAgentTopupExpectedConflict
 	}
 
 	parentWallet, childWallet, parentPosted, parentHeld, childPosted, childHeld, err := lockWalletsOrdered(ctx, tx, principal.OrganizationID, childOrgID, now)
@@ -512,7 +547,7 @@ func (repository *CustomerRepository) OpenAgentChild(ctx context.Context, princi
 	if input.EnableInvite {
 		inviteRate := input.InviteDefaultRate
 		if inviteRate <= 0 {
-			return CustomerPrincipal{}, ErrAgentRateInvalid
+			inviteRate = input.Rate
 		}
 		if inviteRate < input.Rate {
 			return CustomerPrincipal{}, ErrAgentRateInvalid
@@ -557,6 +592,9 @@ func (repository *CustomerRepository) SetOwnInviteCode(ctx context.Context, prin
 	var existingCode sql.NullString
 	if err := tx.QueryRow(ctx, `SELECT rate::float8, invite_code FROM customer_organizations WHERE id=$1 FOR UPDATE`, principal.OrganizationID).Scan(&parentRate, &existingCode); err != nil {
 		return "", 0, err
+	}
+	if defaultRate <= 0 {
+		defaultRate = parentRate
 	}
 	if defaultRate < parentRate {
 		return "", 0, ErrAgentRateInvalid
@@ -619,6 +657,14 @@ func (repository *CustomerRepository) MintAgentRedeemCodes(ctx context.Context, 
 		return AdminRedeemCodeGeneration{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	var issuerRate float64
+	if err := tx.QueryRow(ctx, `
+		SELECT rate::float8
+		FROM customer_organizations
+		WHERE id=$1 AND status='active'
+		FOR UPDATE`, principal.OrganizationID).Scan(&issuerRate); err != nil {
+		return AdminRedeemCodeGeneration{}, err
+	}
 	walletID, posted, held, err := lockWalletAvailable(ctx, tx, principal.OrganizationID, now)
 	if err != nil {
 		return AdminRedeemCodeGeneration{}, err
@@ -645,8 +691,8 @@ func (repository *CustomerRepository) MintAgentRedeemCodes(ctx context.Context, 
 		expiresAt = &expires
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO customer_redeem_batches(id, public_id, label, amount_fen, quantity, created_by, expires_at, created_at, issuer_organization_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, batchID, publicID, label, input.AmountFen, input.Quantity, principal.Account, expiresAt, now, principal.OrganizationID); err != nil {
+		INSERT INTO customer_redeem_batches(id, public_id, label, amount_fen, quantity, created_by, expires_at, created_at, issuer_organization_id, issuer_rate_snapshot)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, batchID, publicID, label, input.AmountFen, input.Quantity, principal.Account, expiresAt, now, principal.OrganizationID, issuerRate); err != nil {
 		return AdminRedeemCodeGeneration{}, err
 	}
 	for _, code := range codes {
@@ -717,9 +763,13 @@ func (repository *CustomerRepository) AdminSetTopAgent(ctx context.Context, acto
 	if organizationPublicID == "" {
 		return ErrAgentRateInvalid
 	}
-	tag, err := repository.database.pool.Exec(ctx, `
+	query := `
 		UPDATE customer_organizations SET is_top_agent=$2, updated_at=$3
-		WHERE public_id=$1`, organizationPublicID, isTop, now.UTC())
+		WHERE public_id=$1`
+	if isTop {
+		query += ` AND rate=1.0 AND parent_organization_id IS NULL`
+	}
+	tag, err := repository.database.pool.Exec(ctx, query, organizationPublicID, isTop, now.UTC())
 	if err != nil {
 		return err
 	}
@@ -730,9 +780,9 @@ func (repository *CustomerRepository) AdminSetTopAgent(ctx context.Context, acto
 	return nil
 }
 
-func (repository *CustomerRepository) PreviewAgentTopup(ctx context.Context, principal CustomerPrincipal, childPublicID string, creditFen int64) (debitFen int64, err error) {
+func (repository *CustomerRepository) PreviewAgentTopup(ctx context.Context, principal CustomerPrincipal, childPublicID string, creditFen int64) (AgentTopupPreview, error) {
 	if err := assertAgentCreditFen(creditFen); err != nil {
-		return 0, err
+		return AgentTopupPreview{}, err
 	}
 	var childRate, parentRate float64
 	var parentID sql.NullString
@@ -740,89 +790,325 @@ func (repository *CustomerRepository) PreviewAgentTopup(ctx context.Context, pri
 	if err := repository.database.pool.QueryRow(ctx, `
 		SELECT id, rate::float8, parent_organization_id::text FROM customer_organizations
 		WHERE public_id=$1 AND status='active'`, strings.TrimSpace(childPublicID)).Scan(&childOrgID, &childRate, &parentID); err != nil {
-		return 0, ErrAgentNotDirectChild
+		return AgentTopupPreview{}, ErrAgentNotDirectChild
 	}
 	if !parentID.Valid || parentID.String != principal.OrganizationID {
-		return 0, ErrAgentNotDirectChild
+		return AgentTopupPreview{}, ErrAgentNotDirectChild
 	}
 	if err := repository.database.pool.QueryRow(ctx, `SELECT rate::float8 FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&parentRate); err != nil {
-		return 0, err
+		return AgentTopupPreview{}, err
 	}
 	if childRate < parentRate {
-		return 0, ErrAgentRateInvalid
+		return AgentTopupPreview{}, ErrAgentRateInvalid
 	}
-	return agentTopupDebitFen(creditFen, parentRate, childRate), nil
+	debit := agentTopupDebitFen(creditFen, parentRate, childRate)
+	return AgentTopupPreview{
+		ChildOrganizationPublic: strings.TrimSpace(childPublicID),
+		CreditFen:               creditFen,
+		DebitFen:                debit,
+		ParentRate:              parentRate,
+		ChildRate:               childRate,
+		EstimatedSpreadFen:      creditFen - debit,
+	}, nil
 }
 
-func (repository *CustomerRepository) ChangeChildRate(ctx context.Context, principal CustomerPrincipal, childPublicID string, newRate float64, now time.Time) error {
-	if !agentSystemEnabled() {
-		return ErrAgentDisabled
+type agentRateChangeState struct {
+	preview       AgentRateChangePreview
+	childID       string
+	walletID      string
+	postedFen     int64
+	residualHeld  int64
+	unusedCDKs    int
+	cooldownUntil *time.Time
+}
+
+func (repository *CustomerRepository) inspectChildRateChange(ctx context.Context, tx pgx.Tx, principal CustomerPrincipal, childPublicID string, newRate float64, now time.Time, lock bool) (agentRateChangeState, error) {
+	if !isLegalAgentRate(newRate) {
+		return agentRateChangeState{}, ErrAgentRateInvalid
 	}
-	if newRate <= 0 {
-		return ErrAgentRateInvalid
+	lockClause := ""
+	if lock {
+		lockClause = " FOR UPDATE"
 	}
-	now = now.UTC()
-	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 	var parentRate float64
 	var allowChange bool
-	if err := tx.QueryRow(ctx, `SELECT rate::float8 FROM customer_organizations WHERE id=$1 FOR UPDATE`, principal.OrganizationID).Scan(&parentRate); err != nil {
-		return err
+	if err := tx.QueryRow(ctx, `SELECT rate::float8 FROM customer_organizations WHERE id=$1`+lockClause, principal.OrganizationID).Scan(&parentRate); err != nil {
+		return agentRateChangeState{}, err
 	}
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		SELECT allow_change_rate FROM agent_rate_tiers
 		WHERE status='active' AND abs(rate - $1::numeric) < 0.0000005`, parentRate).Scan(&allowChange)
 	if errors.Is(err, pgx.ErrNoRows) || !allowChange {
-		return ErrAgentForbidden
+		return agentRateChangeState{}, ErrAgentForbidden
 	}
 	if err != nil {
-		return err
+		return agentRateChangeState{}, err
 	}
-	if newRate < parentRate {
-		return ErrAgentRateInvalid // R-TREE-06: cannot go below parent
+	if rateToMicros(newRate) < rateToMicros(parentRate) {
+		return agentRateChangeState{}, ErrAgentRateInvalid
 	}
 	if err := assertActiveTierRate(ctx, tx, newRate); err != nil {
-		return err
+		return agentRateChangeState{}, err
 	}
-	var childOrgID string
+
+	var childID string
 	var parentID sql.NullString
 	var currentRate float64
+	var isTop bool
 	if err := tx.QueryRow(ctx, `
-		SELECT id, parent_organization_id::text, rate::float8 FROM customer_organizations
-		WHERE public_id=$1 AND status='active' FOR UPDATE`, strings.TrimSpace(childPublicID)).Scan(&childOrgID, &parentID, &currentRate); err != nil {
-		return ErrAgentNotDirectChild
+		SELECT id, parent_organization_id::text, rate::float8, is_top_agent
+		FROM customer_organizations
+		WHERE public_id=$1 AND status='active'`+lockClause, strings.TrimSpace(childPublicID)).Scan(&childID, &parentID, &currentRate, &isTop); err != nil {
+		return agentRateChangeState{}, ErrAgentNotDirectChild
 	}
-	if !parentID.Valid || parentID.String != principal.OrganizationID {
-		return ErrAgentNotDirectChild
+	if isTop || !parentID.Valid || parentID.String != principal.OrganizationID {
+		return agentRateChangeState{}, ErrAgentNotDirectChild
 	}
-	if err := assertAgentRateDoesNotDecrease(currentRate, newRate); err != nil {
-		return err
-	}
-	if rateToMicros(currentRate) == rateToMicros(newRate) {
-		return tx.Commit(ctx)
-	}
-	var grandchildInvert bool
+	var childInvert bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM customer_organizations
 			WHERE parent_organization_id=$1 AND status='active' AND rate::float8 < $2::float8
-		)`, childOrgID, newRate).Scan(&grandchildInvert); err != nil {
-		return err
+		)`, childID, newRate).Scan(&childInvert); err != nil {
+		return agentRateChangeState{}, err
 	}
-	if grandchildInvert {
-		return ErrAgentRateInvalid // R-TREE-01/06: cannot invert deeper tree
+	if childInvert {
+		return agentRateChangeState{}, ErrAgentRateInvalid
 	}
-	tag, err := tx.Exec(ctx, `UPDATE customer_organizations SET rate=$2, updated_at=$3 WHERE id=$1`, childOrgID, newRate, now)
+
+	var walletID string
+	var posted, walletVersion int64
+	if err := tx.QueryRow(ctx, `
+		SELECT id, posted_balance_fen, version FROM customer_wallets
+		WHERE organization_id=$1`+lockClause, childID).Scan(&walletID, &posted, &walletVersion); err != nil {
+		return agentRateChangeState{}, err
+	}
+	var activeHeld, residualHeld int64
+	if err := tx.QueryRow(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN state IN ('held','uncertain') AND expires_at > $2
+				THEN GREATEST(original_fen-captured_fen-released_fen, 0) ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN state IN ('held','uncertain')
+				THEN GREATEST(original_fen-captured_fen-released_fen, 0) ELSE 0 END), 0)
+		FROM customer_wallet_holds WHERE wallet_id=$1`, walletID, now).Scan(&activeHeld, &residualHeld); err != nil {
+		return agentRateChangeState{}, err
+	}
+	available := posted - activeHeld
+	if available < 0 {
+		return agentRateChangeState{}, ErrAgentExpectedStateConflict
+	}
+	newAvailable := agentRevaluedAvailableFen(available, currentRate, newRate)
+	burned := available - newAvailable
+
+	var unusedCDKs int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM customer_redeem_batches batch
+		JOIN customer_redeem_codes code ON code.batch_id=batch.id
+		WHERE batch.issuer_organization_id=$1 AND code.state='unused'`, childID).Scan(&unusedCDKs); err != nil {
+		return agentRateChangeState{}, err
+	}
+	var lastChanged sql.NullTime
+	if err := tx.QueryRow(ctx, `
+		SELECT MAX(created_at) FROM agent_rate_change_audits
+		WHERE target_organization_id=$1 AND old_rate <> new_rate`, childID).Scan(&lastChanged); err != nil {
+		return agentRateChangeState{}, err
+	}
+
+	blockers := make([]string, 0, 3)
+	var cooldownUntil *time.Time
+	isDecrease := rateToMicros(newRate) < rateToMicros(currentRate)
+	if isDecrease && residualHeld > 0 {
+		blockers = append(blockers, "residual_hold")
+	}
+	if isDecrease && unusedCDKs > 0 {
+		blockers = append(blockers, "unused_self_issued_cdk")
+	}
+	if rateToMicros(newRate) != rateToMicros(currentRate) && lastChanged.Valid {
+		until := lastChanged.Time.UTC().Add(24 * time.Hour)
+		if until.After(now) {
+			cooldownUntil = &until
+			blockers = append(blockers, "cooldown")
+		}
+	}
+	preview := AgentRateChangePreview{
+		ChildOrganizationPublic: strings.TrimSpace(childPublicID),
+		CurrentRate:             currentRate,
+		NewRate:                 newRate,
+		PostedFen:               posted,
+		HeldFen:                 activeHeld,
+		AvailableFen:            available,
+		NewAvailableFen:         newAvailable,
+		BurnedFen:               burned,
+		WalletVersion:           walletVersion,
+		CanCommit:               len(blockers) == 0,
+		Blockers:                blockers,
+		CooldownUntil:           cooldownUntil,
+	}
+	return agentRateChangeState{
+		preview: preview, childID: childID, walletID: walletID, postedFen: posted,
+		residualHeld: residualHeld, unusedCDKs: unusedCDKs, cooldownUntil: cooldownUntil,
+	}, nil
+}
+
+func (repository *CustomerRepository) PreviewChildRateChange(ctx context.Context, principal CustomerPrincipal, childPublicID string, newRate float64, now time.Time) (AgentRateChangePreview, error) {
+	if !agentSystemEnabled() {
+		return AgentRateChangePreview{}, ErrAgentDisabled
+	}
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return err
+		return AgentRateChangePreview{}, err
 	}
-	if tag.RowsAffected() != 1 {
-		return ErrAgentNotDirectChild
+	defer func() { _ = tx.Rollback(ctx) }()
+	state, err := repository.inspectChildRateChange(ctx, tx, principal, childPublicID, newRate, now.UTC(), false)
+	if err != nil {
+		return AgentRateChangePreview{}, err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return AgentRateChangePreview{}, err
+	}
+	return state.preview, nil
+}
+
+func (repository *CustomerRepository) CommitChildRateChange(ctx context.Context, principal CustomerPrincipal, input AgentRateChangeInput, now time.Time) (AgentRateChangeResult, error) {
+	if !agentSystemEnabled() {
+		return AgentRateChangeResult{}, ErrAgentDisabled
+	}
+	input.ChildOrganizationPublic = strings.TrimSpace(input.ChildOrganizationPublic)
+	input.IdempotencyKey = strings.TrimSpace(input.IdempotencyKey)
+	if input.ChildOrganizationPublic == "" || len(input.IdempotencyKey) < 8 || len(input.IdempotencyKey) > 128 {
+		return AgentRateChangeResult{}, ErrAgentRateInvalid
+	}
+	now = now.UTC()
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return AgentRateChangeResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize an actor's rate commits before reading the idempotency audit so
+	// concurrent first-use requests with the same key replay instead of racing
+	// into the unique constraint.
+	var actorLockID string
+	if err := tx.QueryRow(ctx, `
+		SELECT id FROM customer_organizations WHERE id=$1 FOR UPDATE`,
+		principal.OrganizationID).Scan(&actorLockID); err != nil {
+		return AgentRateChangeResult{}, err
+	}
+
+	var existing AgentRateChangeResult
+	var existingTarget, expectedChild string
+	err = tx.QueryRow(ctx, `
+		SELECT target.public_id, target.id::text, audit.old_rate::float8, audit.new_rate::float8,
+			audit.old_available_fen, audit.new_available_fen, audit.burned_fen
+		FROM agent_rate_change_audits audit
+		JOIN customer_organizations target ON target.id=audit.target_organization_id
+		WHERE audit.actor_organization_id=$1 AND audit.idempotency_key=$2`,
+		principal.OrganizationID, input.IdempotencyKey).Scan(
+		&existing.ChildOrganizationPublic, &existingTarget, &existing.OldRate, &existing.NewRate,
+		&existing.OldAvailableFen, &existing.NewAvailableFen, &existing.BurnedFen)
+	if err == nil {
+		expectedChild = input.ChildOrganizationPublic
+		if existing.ChildOrganizationPublic != expectedChild ||
+			rateToMicros(existing.NewRate) != rateToMicros(input.NewRate) {
+			return AgentRateChangeResult{}, ErrAgentIdempotencyConflict
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return AgentRateChangeResult{}, err
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return AgentRateChangeResult{}, err
+	}
+
+	state, err := repository.inspectChildRateChange(ctx, tx, principal, input.ChildOrganizationPublic, input.NewRate, now, true)
+	if err != nil {
+		return AgentRateChangeResult{}, err
+	}
+	if rateToMicros(input.ExpectedRate) != rateToMicros(state.preview.CurrentRate) ||
+		input.ExpectedAvailableFen != state.preview.AvailableFen ||
+		input.ExpectedWalletVersion != state.preview.WalletVersion {
+		return AgentRateChangeResult{}, ErrAgentExpectedStateConflict
+	}
+	if state.residualHeld > 0 && rateToMicros(input.NewRate) < rateToMicros(state.preview.CurrentRate) {
+		return AgentRateChangeResult{}, ErrAgentRateResidualHold
+	}
+	if state.unusedCDKs > 0 && rateToMicros(input.NewRate) < rateToMicros(state.preview.CurrentRate) {
+		return AgentRateChangeResult{}, ErrAgentRateUnusedCDK
+	}
+	if state.cooldownUntil != nil {
+		return AgentRateChangeResult{}, ErrAgentRateCooldown
+	}
+
+	result := AgentRateChangeResult{
+		ChildOrganizationPublic: input.ChildOrganizationPublic,
+		OldRate:                 state.preview.CurrentRate,
+		NewRate:                 input.NewRate,
+		OldAvailableFen:         state.preview.AvailableFen,
+		NewAvailableFen:         state.preview.NewAvailableFen,
+		BurnedFen:               state.preview.BurnedFen,
+	}
+	noOp := rateToMicros(input.NewRate) == rateToMicros(state.preview.CurrentRate)
+	newPosted := state.postedFen - state.preview.BurnedFen
+	if !noOp {
+		tag, err := tx.Exec(ctx, `
+			UPDATE customer_wallets
+			SET posted_balance_fen=$2, version=version+1, updated_at=$3
+			WHERE id=$1 AND version=$4`, state.walletID, newPosted, now, state.preview.WalletVersion)
+		if err != nil {
+			return AgentRateChangeResult{}, err
+		}
+		if tag.RowsAffected() != 1 {
+			return AgentRateChangeResult{}, ErrAgentExpectedStateConflict
+		}
+		if state.preview.BurnedFen > 0 {
+			ledgerID, idErr := newSupplyID()
+			if idErr != nil {
+				return AgentRateChangeResult{}, idErr
+			}
+			note := fmt.Sprintf("agent_rate_revaluation %.1f->%.1f", state.preview.CurrentRate, input.NewRate)
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at)
+				VALUES ($1,$2,'agent_rate_revaluation_burn',$3,$4,$5)`,
+				ledgerID, state.walletID, -state.preview.BurnedFen, note, now); err != nil {
+				return AgentRateChangeResult{}, err
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE customer_organizations
+			SET rate=$2,
+				invite_default_rate=CASE
+					WHEN invite_code_active AND invite_default_rate < $2 THEN $2
+					ELSE invite_default_rate
+				END,
+				updated_at=$3
+			WHERE id=$1`,
+			state.childID, input.NewRate, now); err != nil {
+			return AgentRateChangeResult{}, err
+		}
+	}
+	auditID, err := newSupplyID()
+	if err != nil {
+		return AgentRateChangeResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO agent_rate_change_audits(
+			id, actor_organization_id, actor_user_id, target_organization_id, idempotency_key,
+			expected_rate, expected_available_fen, expected_wallet_version,
+			old_rate, new_rate, old_posted_fen, new_posted_fen,
+			old_available_fen, new_available_fen, burned_fen, created_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+		auditID, principal.OrganizationID, principal.UserID, state.childID, input.IdempotencyKey,
+		input.ExpectedRate, input.ExpectedAvailableFen, input.ExpectedWalletVersion,
+		state.preview.CurrentRate, input.NewRate, state.postedFen, newPosted,
+		state.preview.AvailableFen, state.preview.NewAvailableFen, state.preview.BurnedFen, now); err != nil {
+		return AgentRateChangeResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return AgentRateChangeResult{}, err
+	}
+	return result, nil
 }
 
 // ResetChildPassword mirrors wk user_czmm: parent (or admin-equivalent top) resets a direct child's login password.

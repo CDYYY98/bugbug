@@ -237,12 +237,15 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 	var amountFen int64
 	var expiresAt *time.Time
 	var issuerOrganizationID sql.NullString
+	var issuerRateSnapshot sql.NullFloat64
 	err = tx.QueryRow(ctx, `
-		SELECT code.id, batch.public_id, batch.amount_fen, batch.expires_at, code.state, batch.issuer_organization_id::text
+		SELECT code.id, batch.public_id, batch.amount_fen, batch.expires_at, code.state,
+			batch.issuer_organization_id::text, batch.issuer_rate_snapshot::float8
 		FROM customer_redeem_codes AS code
 		JOIN customer_redeem_batches AS batch ON batch.id = code.batch_id
 		WHERE code.code_sha256 = $1
-		FOR UPDATE OF code`, customerTokenDigest(canonical)).Scan(&codeID, &batchPublicID, &amountFen, &expiresAt, &state, &issuerOrganizationID)
+		FOR UPDATE OF code`, customerTokenDigest(canonical)).Scan(
+		&codeID, &batchPublicID, &amountFen, &expiresAt, &state, &issuerOrganizationID, &issuerRateSnapshot)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CustomerRedeemResult{}, ErrRedeemCodeInvalid
 	}
@@ -256,14 +259,21 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 		return CustomerRedeemResult{}, ErrRedeemCodeExpired
 	}
 	platformCode := !issuerOrganizationID.Valid || issuerOrganizationID.String == ""
+	var recipientRate float64
+	var isTop bool
+	if err := tx.QueryRow(ctx, `
+		SELECT rate::float8, is_top_agent
+		FROM customer_organizations WHERE id=$1
+		FOR SHARE`, principal.OrganizationID).Scan(&recipientRate, &isTop); err != nil {
+		return CustomerRedeemResult{}, fmt.Errorf("load recipient agent attributes: %w", err)
+	}
 	if platformCode {
-		var isTop bool
-		if err := tx.QueryRow(ctx, `SELECT is_top_agent FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&isTop); err != nil {
-			return CustomerRedeemResult{}, fmt.Errorf("load top agent flag: %w", err)
-		}
 		if !isTop {
 			return CustomerRedeemResult{}, ErrAgentNotTopAgent
 		}
+	} else if !issuerRateSnapshot.Valid ||
+		rateToMicros(recipientRate) < rateToMicros(issuerRateSnapshot.Float64) {
+		return CustomerRedeemResult{}, ErrAgentCDKRateInversion
 	}
 	var walletID, currency string
 	var balanceFen int64
@@ -323,11 +333,17 @@ func (s *Server) adminCreateRedeemCodes(w http.ResponseWriter, r *http.Request) 
 	}
 	created, err := s.customers.CreateRedeemCodes(r.Context(), actor, request, time.Now())
 	if errors.Is(err, ErrAdminForbidden) {
-		writeError(w, errors.New("仅 admin 可生成 CDK"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("仅 admin 可生成 CDK"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	if err != nil {
-		writeError(w, err, http.StatusBadRequest)
+		message := strings.ToLower(strings.TrimSpace(err.Error()))
+		switch {
+		case strings.Contains(message, "expiry"):
+			writeFieldError(w, errors.New("CDK 有效期必须晚于当前时间"), http.StatusBadRequest, "cdk_expiry_invalid", "expires_at")
+		default:
+			writeFieldsError(w, errors.New("CDK 单张额度、数量或标签无效"), http.StatusBadRequest, "cdk_batch_fields_invalid", "amount_fen", "quantity", "label")
+		}
 		return
 	}
 	writeJSON(w, created, http.StatusCreated)
@@ -340,7 +356,7 @@ func (s *Server) adminListRedeemCodes(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.customers.ListRedeemCodeBatches(r.Context(), actor, time.Now(), 100)
 	if errors.Is(err, ErrAdminForbidden) {
-		writeError(w, errors.New("仅 admin 可查看 CDK 批次"), http.StatusForbidden)
+		writeErrorContract(w, errors.New("仅 admin 可查看 CDK 批次"), http.StatusForbidden, "admin_role_required", "", nil)
 		return
 	}
 	if err != nil {
@@ -374,6 +390,8 @@ func (s *Server) customerRedeemCode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("兑换码已过期"), http.StatusGone)
 	case errors.Is(err, ErrAgentNotTopAgent):
 		writeError(w, errors.New("仅顶级代理可兑换平台 CDK"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentCDKRateInversion):
+		writeError(w, errors.New("高费率发行的 CDK 不能兑入更低费率组织"), http.StatusForbidden)
 	case err != nil:
 		writeError(w, errors.New("兑换暂不可用，请稍后重试"), http.StatusServiceUnavailable)
 	default:

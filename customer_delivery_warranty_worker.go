@@ -365,7 +365,7 @@ func (s *Server) runDeliveryWarrantyWorker() {
 		return
 	}
 	run := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+		ctx, cancel := context.WithTimeout(s.workerContext, 50*time.Second)
 		defer cancel()
 		processed, err := s.customers.ProcessDeliveryWarrantyRound(ctx, time.Now().UTC(), nil, nil)
 		if err != nil {
@@ -380,7 +380,12 @@ func (s *Server) runDeliveryWarrantyWorker() {
 	run()
 	ticker := time.NewTicker(deliveryWarrantyPollInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		run()
+	for {
+		select {
+		case <-s.workerContext.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
 	}
 }

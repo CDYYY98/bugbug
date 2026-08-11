@@ -12,8 +12,13 @@ func (s *Server) runCommerceOutboxWorker() {
 	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	for {
+		select {
+		case <-s.workerContext.Done():
+			return
+		case <-ticker.C:
+		}
+		ctx, cancel := context.WithTimeout(s.workerContext, 20*time.Second)
 		for i := 0; i < 10; i++ {
 			ok, err := s.customers.ProcessCommerceOutboxOnce(ctx, time.Now())
 			if err != nil {

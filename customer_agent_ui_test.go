@@ -6,19 +6,60 @@ import (
 	"testing"
 )
 
-func TestCustomerAgentRateUIOnlyOffersMonotonicRates(t *testing.T) {
+func TestCustomerAgentRateUIHasRateControls(t *testing.T) {
 	payload, err := os.ReadFile("templates/customer.html")
 	if err != nil {
 		t.Fatal(err)
 	}
 	page := string(payload)
-	if !strings.Contains(page, `fillRateOptions($('#agent-rate-value'),Number(c.rate))`) {
-		t.Fatal("agent rate dialog must filter tiers from the child's current rate")
+	for _, fragment := range []string{
+		`fillRateOptions($('#agent-rate-value'),agentMyRate,Number(c.rate))`,
+		`/api/customer/agent/rate/preview`,
+		`/api/customer/agent/rate/commit`,
+		`expected_available_fen`,
+		`expected_wallet_version`,
+		`idempotency_key:key`,
+		`数值费率上调：余额不变`,
+		`销毁额`,
+		`residual_hold`,
+		`unused_self_issued_cdk`,
+		`cooldown`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("agent rate UI missing %q", fragment)
+		}
 	}
-	if strings.Contains(page, `fillRateOptions($('#agent-rate-value'),agentMyRate); openAgentModal('#modal-agent-rate')`) {
-		t.Fatal("agent rate dialog still offers rates below the child's current rate")
+	if strings.Contains(page, `api('/api/customer/agent/rate',`) {
+		t.Fatal("agent UI must not call the disabled legacy rate endpoint")
 	}
-	if !strings.Contains(page, "只能保持或提高数值费率，不能直接降低费率") {
-		t.Fatal("agent rate dialog is missing the monotonic-rate safety notice")
+}
+
+func TestCustomerAgentMoneyAndInviteUIContracts(t *testing.T) {
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`下级到账金额（元）`,
+		`expected_debit_fen`,
+		`确认线下已收款`,
+		`预估毛差`,
+		`父费率 / 子费率`,
+		`单张面额（元）`,
+		`function yuanToFen`,
+		`最多两位小数`,
+		`总扣款：`,
+		`邀请码可无限次使用`,
+		`id="agent-invite-rate"></select>`,
+		`id="agent-invite-copy"`,
+		`currentInviteCode=String(data.invite_code||'')`,
+		`data.invite_default_rate`,
+		`$('#agent-invite-copy').disabled=!currentInviteCode`,
+		`copyText(currentInviteCode,'邀请码已复制')`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("agent customer UI missing %q", fragment)
+		}
 	}
 }

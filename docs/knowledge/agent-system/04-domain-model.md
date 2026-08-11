@@ -7,8 +7,8 @@
 | 列 | 类型语义 |
 |----|----------|
 | `parent_organization_id` | NULL=无上级（仅迁移存量或平台种子）；新注册必有上级（admin 种子组织或邀请人） |
-| `rate` | NUMERIC，严格 >0；对应 wk addprice |
-| `is_top_agent` | BOOL；admin 种子邀请码注册为 true |
+| `rate` | NUMERIC，严格命中 `1.0,1.2,...,3.0`；对应售价乘数 |
+| `is_top_agent` | BOOL；admin 种子邀请码注册为 true；顶级必须 `rate=1.0` 且 parent=NULL |
 | `invite_code` | TEXT UNIQUE NULL；开通后可填 |
 | `invite_default_rate` | NUMERIC NULL；邀请注册写入新户 rate；未设置则码不可用于注册 |
 | `invite_code_active` | BOOL；轮换时旧码失效 |
@@ -27,22 +27,22 @@
 | `status` | `active` / `disabled` |
 | `sort_order` | 排序 |
 
-开户所选 rate 必须命中 active 档，且 `>= parent.rate`（允许相等）。
+active 公共档必须恰为 `1.0..3.0`、步长 `0.2`。开户所选 rate 必须命中 active 档，且 `>= parent.rate`（允许相等）。
 
 ## 邀请与审计
 
-- **平台种子邀请**：`agent_platform_invite_codes`（或 org 上标记的平台种子码表）：code、default_rate、active、created_by。
+- **平台种子邀请**：`agent_platform_invite_codes`：code、固定 default_rate=1.0、active、created_by；无限使用，旧的次数上限字段已移除。
 - **代理邀请**：用组织自己的 `invite_code` + `invite_default_rate`。
 - **审计** `customer_invite_redemptions`：invite 来源、新 org、新 user、IP、时间。
 
 ## CDK 发行方
 
 - `customer_redeem_batches.issuer_organization_id` NULL = 平台码。
-- 非 NULL = 代理自产；造码时扣发行人 available，ledger `agent_cdk_mint`。
+- 非 NULL = 代理自产；造码时扣发行人 available，ledger `agent_cdk_mint`，并写 `issuer_rate_snapshot`。
 
 ## 账本 kind 扩展
 
-`agent_topup_debit` | `agent_topup_credit` | `agent_open_fee` | `agent_cdk_mint` | `agent_cdk_mint_refund`（及既有 kinds）。
+`agent_topup_debit` | `agent_topup_credit` | `agent_open_fee` | `agent_cdk_mint` | `agent_cdk_mint_refund` | `agent_rate_revaluation_burn`（及既有 kinds）。
 
 可选：`idempotency_key` 表或 ledger note + 唯一索引防重放。
 

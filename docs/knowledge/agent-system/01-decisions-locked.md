@@ -7,7 +7,7 @@
 | **1A** | 费率差充值 | 下级到账面额 **M**（fen）；上级实扣 `debit = round(M × parent.rate / child.rate)`；上级利润 ≈ `M − debit`。面额语义与 wk 一致。 |
 | **2A** | 全站封闭注册 | 任何人 OTP 注册必须填有效邀请码；无码不能自开根组织。 |
 | **3B** | 买货乘费率 | 对外单价 = `catalog_price_fen × org.rate`，再叠现有剩余时长折算。 |
-| **4A** | 树深不限 | `parent_organization_id` 链可任意深；代码强制 `child.rate >= parent.rate`（允许相等，禁止倒挂）。 |
+| **4A** | 树深不限 | `parent_organization_id` 链可任意深；代码强制 `child.rate >= parent.rate`（允许相等，禁止倒挂）。公共档严格为 `1.0,1.2,...,3.0`，顶级固定 `1.0`。 |
 | **5B** | 造码 + 手动加款 | 代理可用自身可用余额「进货」生成 CDK；上级也可手动给直属下级费率差充值。 |
 | **6B** | 双通道开下级 | ① 邀请码注册 ② 上级面板手动开户（可扣开户费 + 初值充值）。 |
 | **7** | 平台 CDK 仅顶级 | 仅 `is_top_agent=true`（经 admin 种子邀请码注册，或运营脚本指定）可兑 `issuer_organization_id IS NULL` 的平台码。二级及以下不可对平台直充/兑平台码；可兑**任意登录用户持有的代理自产码**到自己钱包。 |
@@ -19,6 +19,8 @@
 3. **现有 verified 用户**：保留；`is_top_agent` 仅运营脚本/admin 指定；**新**注册强制邀请码。
 4. **充值/开户作用域**：仅直属下级（`parent_organization_id = 自己`）。
 5. **舍入**：商业 half-up 到整数 fen（与 `proratedChargeFen` 同风格）；样例钉死在 `R-TOPUP-ROUND`。
+6. **邀请次数**：平台种子码和组织邀请码均不设兑换次数；迁移到无限语义时撤销旧平台码，避免旧单次码静默扩权。
+7. **改费率**：上调数值费率不改余额；下调时 `new_available=floor(available×new_rate/old_rate)`，差额销毁。残余 hold、未用自产 CDK、树倒挂或 24h 冷却期均阻止提交。
 
 ## 否决项
 
@@ -35,4 +37,4 @@
 - **真钱入口**：顶级对平台 CDK / admin 加款。
 - **体系内余额**：上级→下级划转不进平台银行账户。
 - **目录购买力**：`余额 ÷ 费率` 在费率差充值下近似守恒。
-- **硬约束**：`child.rate >= parent.rate`（允许相等）；等级表最低费率须盖住成本地板。
+- **硬约束**：`child.rate >= parent.rate`（允许相等）；所有组织和 active tier 必须命中 `1.0..3.0`、步长 `0.2`，顶级必须是无 parent 的 `1.0`。

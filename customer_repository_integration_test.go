@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -249,9 +250,42 @@ func TestAdminAPICredentialsPersistAndRotate(t *testing.T) {
 	}
 }
 
+const customerTestDataTruncateSQL = `TRUNCATE agent_topup_idempotency, customer_invite_redemptions, agent_platform_invite_codes, customer_redeem_codes, customer_redeem_batches, admin_audit_events, admin_api_credentials, admin_operators, customer_sessions, customer_wallet_holds, customer_wallets, customer_users, customer_organizations, customer_products CASCADE`
+
+func TestCustomerTestDataResetPreservesPublicAgentRateTiers(t *testing.T) {
+	if strings.Contains(customerTestDataTruncateSQL, "agent_rate_tiers") {
+		t.Fatal("shared integration cleanup must preserve migration-owned public rate tiers")
+	}
+}
+
 func resetCustomerTestData(t *testing.T, database *SupplyPostgres) {
 	t.Helper()
-	if _, err := database.pool.Exec(context.Background(), `TRUNCATE agent_topup_idempotency, customer_invite_redemptions, agent_platform_invite_codes, agent_rate_tiers, customer_redeem_codes, customer_redeem_batches, admin_api_credentials, admin_operators, customer_sessions, customer_wallet_holds, customer_wallets, customer_users, customer_organizations, customer_products CASCADE`); err != nil {
+	if _, err := database.pool.Exec(context.Background(), customerTestDataTruncateSQL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(context.Background(), `
+		INSERT INTO agent_rate_tiers(
+			id, name, rate, open_fee_fen, allow_open_child, allow_change_rate,
+			status, sort_order, created_at, updated_at)
+		SELECT value.id::uuid, value.name,
+			value.rate, 0, TRUE, TRUE, 'active', value.sort_order, now(), now()
+		FROM (VALUES
+			('11111111-1111-4111-8111-111111111201', '代理 1.0', 1.0::numeric, 10),
+			('11111111-1111-4111-8111-111111111202', '代理 1.2', 1.2::numeric, 20),
+			('11111111-1111-4111-8111-111111111203', '代理 1.4', 1.4::numeric, 30),
+			('11111111-1111-4111-8111-111111111204', '代理 1.6', 1.6::numeric, 40),
+			('11111111-1111-4111-8111-111111111205', '代理 1.8', 1.8::numeric, 50),
+			('11111111-1111-4111-8111-111111111206', '代理 2.0', 2.0::numeric, 60),
+			('11111111-1111-4111-8111-111111111207', '代理 2.2', 2.2::numeric, 70),
+			('11111111-1111-4111-8111-111111111208', '代理 2.4', 2.4::numeric, 80),
+			('11111111-1111-4111-8111-111111111209', '代理 2.6', 2.6::numeric, 90),
+			('11111111-1111-4111-8111-111111111210', '代理 2.8', 2.8::numeric, 100),
+			('11111111-1111-4111-8111-111111111211', '代理 3.0', 3.0::numeric, 110)
+		) AS value(id, name, rate, sort_order)
+		ON CONFLICT (rate) DO UPDATE SET
+			name=EXCLUDED.name, open_fee_fen=0, allow_open_child=TRUE,
+			allow_change_rate=TRUE, status='active',
+			sort_order=EXCLUDED.sort_order, updated_at=EXCLUDED.updated_at`); err != nil {
 		t.Fatal(err)
 	}
 }

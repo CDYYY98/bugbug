@@ -94,6 +94,7 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer server.Close()
 
 	suffix := now.UnixNano()
 	payloadA := supplyUploadIntegrationPayload(t,

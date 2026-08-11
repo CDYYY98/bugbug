@@ -23,15 +23,26 @@ const (
 	supplyUploadStatusDuplicate = "duplicate"
 	supplyUploadStatusRejected  = "rejected"
 
-	maxSupplyUploadPayloadBytes = 64 << 20
+	maxSupplyUploadPayloadBytes = 256 << 20
 	maxSupplyUploadAccounts     = 10000
+
+	supplyUploadBatchStateReceiving               = "receiving"
+	supplyUploadBatchStateStaging                 = "staging"
+	supplyUploadBatchStateProcessing              = "processing"
+	supplyUploadBatchStateCompleted               = "completed"
+	supplyUploadBatchStateCompletedWithRejections = "completed_with_rejections"
+	supplyUploadBatchStateFailed                  = "failed"
 )
 
 var (
-	ErrSupplyUploadInvalidInput     = errors.New("supply upload input is invalid")
-	ErrSupplyUploadPayloadTooLarge  = errors.New("team-sub2 upload exceeds 64 MiB")
-	ErrSupplyUploadTooManyAccounts  = errors.New("team-sub2 upload contains more than 10000 accounts")
-	ErrSupplyUploadOperatorMismatch = errors.New("supply upload operator does not own account")
+	ErrSupplyUploadInvalidInput      = errors.New("supply upload input is invalid")
+	ErrSupplyUploadPayloadTooLarge   = errors.New("team-sub2 upload exceeds 256 MiB")
+	ErrSupplyUploadTooManyAccounts   = errors.New("team-sub2 upload contains more than 10000 accounts")
+	ErrSupplyUploadOperatorMismatch  = errors.New("supply upload operator does not own account")
+	ErrSupplyUploadProtocolUpgrade   = errors.New("supply upload requires application/x-ndjson streaming protocol")
+	ErrSupplyUploadAdmissionRejected = errors.New("supply upload admission rejected")
+	ErrSupplyUploadIdempotencyConflict = errors.New("supply upload idempotency key conflicts with a different payload")
+	ErrSupplyUploadDisabled          = errors.New("parallel supply ingest is disabled")
 )
 
 type supplyUploadInputError struct {
@@ -70,6 +81,7 @@ type SupplyUploadInput struct {
 type SupplyUploadBatch struct {
 	ID               string             `json:"-"`
 	PublicID         string             `json:"batch_id"`
+	State            string             `json:"state,omitempty"`
 	Operator         string             `json:"operator"`
 	WorkspaceIDs     []string           `json:"workspace_ids"`
 	ProductCode      string             `json:"product_code"`
@@ -81,6 +93,14 @@ type SupplyUploadBatch struct {
 	Updated          int                `json:"updated"`
 	Duplicates       int                `json:"duplicates"`
 	Rejected         int                `json:"rejected"`
+	DeclaredCount    int                `json:"declared_count,omitempty"`
+	ReceivedCount    int                `json:"received_count,omitempty"`
+	StagedCount      int                `json:"staged_count,omitempty"`
+	ProcessedCount   int                `json:"processed_count,omitempty"`
+	ReadyCount       int                `json:"ready_count,omitempty"`
+	SourceBytes      int64              `json:"source_bytes,omitempty"`
+	ErrorCode        string             `json:"error_code,omitempty"`
+	ErrorMessage     string             `json:"error_message,omitempty"`
 	CreatedAt        time.Time          `json:"created_at"`
 	UpdatedAt        time.Time          `json:"updated_at"`
 	PreviewItems     []SupplyUploadItem `json:"preview_items,omitempty"`
@@ -106,6 +126,7 @@ type SupplyUploadBatchDetail struct {
 
 type SupplierUploadBatch struct {
 	PublicID         string    `json:"batch_id"`
+	State            string    `json:"state,omitempty"`
 	OperatorUsername string    `json:"operator_username"`
 	WorkspaceIDs     []string  `json:"workspace_ids"`
 	ProductCode      string    `json:"product_code"`
@@ -390,135 +411,44 @@ func (repository *CustomerRepository) ImportSupplyUpload(ctx context.Context, st
 		return SupplyUploadBatch{}, ErrAdminForbidden
 	}
 
-	batchID, err := newSupplyID()
-	if err != nil {
-		return SupplyUploadBatch{}, err
-	}
-	publicID := "upl_" + strings.ReplaceAll(batchID, "-", "")
-	batch := SupplyUploadBatch{
-		ID:               batchID,
-		PublicID:         publicID,
-		Operator:         operator,
-		ProductCode:      productCode,
-		SourceFilename:   filename,
-		SourceSHA256:     sourceSHA256,
-		ServiceExpiresAt: input.ServiceExpiresAt.UTC(),
-		CreatedAt:        now,
-		UpdatedAt:        now,
-	}
-	seenWorkspaceIDs := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		workspaceID := strings.TrimSpace(item.WorkspaceID)
-		if workspaceID == "" {
-			continue
-		}
-		if _, exists := seenWorkspaceIDs[workspaceID]; exists {
-			continue
-		}
-		seenWorkspaceIDs[workspaceID] = struct{}{}
-		batch.WorkspaceIDs = append(batch.WorkspaceIDs, workspaceID)
-	}
-
 	if input.DryRun {
 		return repository.dryRunSupplyUpload(ctx, productCode, input.ServiceExpiresAt.UTC(), filename, sourceSHA256, operator, items, now)
 	}
 
-	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	ndjsonPayload, accountCount, err := teamSub2PayloadToNDJSON(input.Payload)
 	if err != nil {
-		return SupplyUploadBatch{}, fmt.Errorf("begin supply upload: %w", err)
+		return SupplyUploadBatch{}, invalidSupplyUploadInput(err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var fulfillmentKind string
-	if err := tx.QueryRow(ctx, `
-		SELECT fulfillment_kind
-		FROM customer_products
-		WHERE code = $1 AND enabled`, productCode).Scan(&fulfillmentKind); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return SupplyUploadBatch{}, invalidSupplyUploadInput(errors.New("product is unavailable"))
-		}
-		return SupplyUploadBatch{}, fmt.Errorf("load upload product: %w", err)
+	if accountCount != len(items) {
+		return SupplyUploadBatch{}, invalidSupplyUploadInput(errors.New("team-sub2 account count mismatch"))
 	}
-	if fulfillmentKind != "sub2_bundle_v1" {
-		return SupplyUploadBatch{}, invalidSupplyUploadInput(errors.New("product does not accept team-sub2 accounts"))
+	uniqueKey, err := newSupplyID()
+	if err != nil {
+		return SupplyUploadBatch{}, err
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO supply_upload_batches(
-			id, public_id, operator_username, product_code, source_filename, source_sha256,
-			service_expires_at, total_count, inserted_count, updated_count, duplicate_count,
-			rejected_count, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, 0, 0, 0, $8, $8)`,
-		batch.ID, batch.PublicID, batch.Operator, batch.ProductCode, batch.SourceFilename,
-		batch.SourceSHA256, batch.ServiceExpiresAt, now); err != nil {
-		return SupplyUploadBatch{}, fmt.Errorf("create supply upload batch: %w", err)
+	// Repository imports intentionally create a new batch each call; HTTP clients
+	// must supply their own stable Idempotency-Key for retry safety.
+	idempotencyKey := "import:" + operator + ":" + uniqueKey
+	repository.store = store
+	batch, err := repository.BeginParallelSupplyUpload(ctx, store, actor, ParallelSupplyStreamInput{
+		ProductCode:      productCode,
+		SourceFilename:   filename,
+		ServiceExpiresAt: input.ServiceExpiresAt.UTC(),
+		IdempotencyKey:   idempotencyKey,
+		DeclaredCount:    accountCount,
+		DeclaredBytes:    int64(len(ndjsonPayload)),
+		ContentEncoding:  "identity",
+		Body:             bytes.NewReader(ndjsonPayload),
+	}, now)
+	if err != nil {
+		return SupplyUploadBatch{}, err
 	}
-
-	for _, item := range items {
-		batch.Total++
-		if item.RejectReason != "" {
-			batch.Rejected++
-			if err := insertRejectedSupplyUploadItem(ctx, tx, batch.ID, item, item.RejectReason, now); err != nil {
-				return SupplyUploadBatch{}, err
-			}
-			continue
-		}
-
-		if _, err := tx.Exec(ctx, "SAVEPOINT supply_upload_item"); err != nil {
-			return SupplyUploadBatch{}, fmt.Errorf("create supply upload item savepoint: %w", err)
-		}
-		result, itemErr := repository.importSupplyUploadAccount(ctx, tx, store, batch, item, now)
-		if itemErr == nil {
-			itemID, idErr := newSupplyID()
-			if idErr != nil {
-				itemErr = idErr
-			} else if _, idErr = tx.Exec(ctx, `
-				INSERT INTO supply_upload_items(
-					id, batch_id, item_index, workspace_id, email_normalized, identity_id,
-					supply_unit_id, status, reject_reason, credential_fingerprint, ttl_inherited, created_at)
-				VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::uuid, $8, NULL, $9, $10, $11)`,
-				itemID, batch.ID, item.Index, item.WorkspaceID, item.Email, result.identityID,
-				result.supplyUnitID, result.status, item.CredentialFingerprint, result.ttlInherited, now); idErr != nil {
-				itemErr = fmt.Errorf("record supply upload item %d: %w", item.Index, idErr)
-			}
-		}
-		if itemErr != nil {
-			if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT supply_upload_item"); err != nil {
-				return SupplyUploadBatch{}, fmt.Errorf("rollback supply upload item %d: %w", item.Index, err)
-			}
-			if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT supply_upload_item"); err != nil {
-				return SupplyUploadBatch{}, fmt.Errorf("release rejected supply upload item %d: %w", item.Index, err)
-			}
-			batch.Rejected++
-			if err := insertRejectedSupplyUploadItem(ctx, tx, batch.ID, item, safeSupplyUploadRejectReason(itemErr), now); err != nil {
-				return SupplyUploadBatch{}, err
-			}
-			continue
-		}
-		if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT supply_upload_item"); err != nil {
-			return SupplyUploadBatch{}, fmt.Errorf("release supply upload item %d: %w", item.Index, err)
-		}
-		switch result.status {
-		case supplyUploadStatusInserted:
-			batch.Inserted++
-		case supplyUploadStatusUpdated:
-			batch.Updated++
-		case supplyUploadStatusDuplicate:
-			batch.Duplicates++
-		default:
-			return SupplyUploadBatch{}, fmt.Errorf("unexpected supply upload status %q", result.status)
-		}
+	batch, err = repository.WaitSupplyUploadBatch(ctx, batch.PublicID, 2*time.Minute)
+	if err != nil {
+		return SupplyUploadBatch{}, err
 	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE supply_upload_batches
-		SET total_count = $2, inserted_count = $3, updated_count = $4,
-			duplicate_count = $5, rejected_count = $6, updated_at = $7
-		WHERE id = $1`, batch.ID, batch.Total, batch.Inserted, batch.Updated,
-		batch.Duplicates, batch.Rejected, now); err != nil {
-		return SupplyUploadBatch{}, fmt.Errorf("finish supply upload batch: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return SupplyUploadBatch{}, fmt.Errorf("commit supply upload: %w", err)
+	if batch.State == supplyUploadBatchStateFailed {
+		return SupplyUploadBatch{}, fmt.Errorf("supply upload failed: %s", batch.ErrorMessage)
 	}
 	_ = repository.WriteAdminAudit(ctx, batch.Operator, "supply.upload.import", "supply_upload_batch", batch.PublicID, map[string]any{
 		"product_code":       batch.ProductCode,
@@ -530,8 +460,37 @@ func (repository *CustomerRepository) ImportSupplyUpload(ctx context.Context, st
 		"updated":            batch.Updated,
 		"duplicates":         batch.Duplicates,
 		"rejected":           batch.Rejected,
+		"state":              batch.State,
 	}, now)
 	return batch, nil
+}
+
+func teamSub2PayloadToNDJSON(payload []byte) ([]byte, int, error) {
+	if len(payload) == 0 {
+		return nil, 0, errors.New("team-sub2 upload is empty")
+	}
+	var envelope struct {
+		Accounts []json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		return nil, 0, fmt.Errorf("decode team-sub2 JSON: %w", err)
+	}
+	if len(envelope.Accounts) == 0 {
+		return nil, 0, errors.New("team-sub2 JSON must contain a non-empty accounts array")
+	}
+	if len(envelope.Accounts) > maxSupplyUploadAccounts {
+		return nil, 0, ErrSupplyUploadTooManyAccounts
+	}
+	var buffer bytes.Buffer
+	for _, raw := range envelope.Accounts {
+		canonical := raw
+		if compacted := new(bytes.Buffer); json.Compact(compacted, raw) == nil {
+			canonical = compacted.Bytes()
+		}
+		buffer.Write(canonical)
+		buffer.WriteByte('\n')
+	}
+	return buffer.Bytes(), len(envelope.Accounts), nil
 }
 
 type supplyUploadImportResult struct {
@@ -556,17 +515,26 @@ func supplyIdentityProviderSubject(workspaceID, email string) string {
 func (repository *CustomerRepository) ensureSupplyUploadIdentityOwner(ctx context.Context, tx pgx.Tx, identityID, operator string) error {
 	var owner string
 	err := tx.QueryRow(ctx, `
-		SELECT batch.operator_username
-		FROM supply_upload_items item
-		JOIN supply_upload_batches batch ON batch.id = item.batch_id
-		WHERE item.identity_id = $1::uuid AND item.status = 'inserted'
-		ORDER BY batch.created_at, item.created_at, item.item_index
-		LIMIT 1`, identityID).Scan(&owner)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrSupplyUploadOperatorMismatch
-	}
+		SELECT COALESCE(owner_operator, '')
+		FROM supply_identities
+		WHERE id = $1::uuid`, identityID).Scan(&owner)
 	if err != nil {
 		return fmt.Errorf("load identity upload owner: %w", err)
+	}
+	if owner == "" {
+		err = tx.QueryRow(ctx, `
+			SELECT batch.operator_username
+			FROM supply_upload_items item
+			JOIN supply_upload_batches batch ON batch.id = item.batch_id
+			WHERE item.identity_id = $1::uuid AND item.status = 'inserted'
+			ORDER BY batch.created_at, item.created_at, item.item_index
+			LIMIT 1`, identityID).Scan(&owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrSupplyUploadOperatorMismatch
+		}
+		if err != nil {
+			return fmt.Errorf("load identity upload owner: %w", err)
+		}
 	}
 	if !supplyUploadOwnerMatches(owner, operator) {
 		return ErrSupplyUploadOperatorMismatch
@@ -753,16 +721,8 @@ func (repository *CustomerRepository) dryRunSupplyUpload(ctx context.Context, pr
 			state = &supplyUploadDryRunIdentityState{}
 			var identityID, owner string
 			err := repository.database.pool.QueryRow(ctx, `
-				SELECT identity.id, COALESCE(ownership.operator_username, '')
+				SELECT identity.id, COALESCE(identity.owner_operator, '')
 				FROM supply_identities identity
-				LEFT JOIN LATERAL (
-				    SELECT batch.operator_username
-				    FROM supply_upload_items item
-				    JOIN supply_upload_batches batch ON batch.id = item.batch_id
-				    WHERE item.identity_id = identity.id AND item.status = 'inserted'
-				    ORDER BY batch.created_at, item.created_at, item.item_index
-				    LIMIT 1
-				) ownership ON TRUE
 				WHERE identity.workspace_external_id = $1
 				  AND identity.canonical_email_normalized = $2
 				  AND identity.status <> 'retired'`, workspaceID, email).Scan(&identityID, &owner)
@@ -1022,10 +982,14 @@ func (repository *CustomerRepository) ListSupplyUploadBatches(ctx context.Contex
 		limit = 200
 	}
 	rows, err := repository.database.pool.Query(ctx, `
-		SELECT batch.id, batch.public_id, batch.operator_username, batch.product_code,
+		SELECT batch.id, batch.public_id, COALESCE(batch.state, 'completed'), batch.operator_username, batch.product_code,
 			batch.source_filename, batch.source_sha256, batch.service_expires_at,
 			batch.total_count, batch.inserted_count, batch.updated_count, batch.duplicate_count,
-			batch.rejected_count, batch.created_at, batch.updated_at,
+			batch.rejected_count, COALESCE(batch.declared_count, batch.total_count), COALESCE(batch.received_count, batch.total_count),
+			COALESCE(batch.staged_count, batch.total_count), COALESCE(batch.processed_count, batch.total_count),
+			COALESCE(batch.ready_count, batch.inserted_count + batch.updated_count + batch.duplicate_count),
+			COALESCE(batch.source_bytes, 0), COALESCE(batch.error_code, ''), COALESCE(batch.error_message, ''),
+			batch.created_at, batch.updated_at,
 			ARRAY(
 				SELECT DISTINCT item.workspace_id
 				FROM supply_upload_items AS item
@@ -1042,7 +1006,7 @@ func (repository *CustomerRepository) ListSupplyUploadBatches(ctx context.Contex
 	defer rows.Close()
 	result := make([]SupplyUploadBatch, 0)
 	for rows.Next() {
-		batch, err := scanSupplyUploadBatch(rows)
+		batch, err := scanSupplyUploadBatchExtended(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1067,10 +1031,14 @@ func (repository *CustomerRepository) GetSupplyUploadBatch(ctx context.Context, 
 		return SupplyUploadBatchDetail{}, errors.New("upload batch id is required")
 	}
 	row := repository.database.pool.QueryRow(ctx, `
-		SELECT batch.id, batch.public_id, batch.operator_username, batch.product_code,
+		SELECT batch.id, batch.public_id, COALESCE(batch.state, 'completed'), batch.operator_username, batch.product_code,
 			batch.source_filename, batch.source_sha256, batch.service_expires_at,
 			batch.total_count, batch.inserted_count, batch.updated_count, batch.duplicate_count,
-			batch.rejected_count, batch.created_at, batch.updated_at,
+			batch.rejected_count, COALESCE(batch.declared_count, batch.total_count), COALESCE(batch.received_count, batch.total_count),
+			COALESCE(batch.staged_count, batch.total_count), COALESCE(batch.processed_count, batch.total_count),
+			COALESCE(batch.ready_count, batch.inserted_count + batch.updated_count + batch.duplicate_count),
+			COALESCE(batch.source_bytes, 0), COALESCE(batch.error_code, ''), COALESCE(batch.error_message, ''),
+			batch.created_at, batch.updated_at,
 			ARRAY(
 				SELECT DISTINCT item.workspace_id
 				FROM supply_upload_items AS item
@@ -1079,7 +1047,7 @@ func (repository *CustomerRepository) GetSupplyUploadBatch(ctx context.Context, 
 			)
 		FROM supply_upload_batches AS batch
 		WHERE batch.public_id = $1 AND ($2::boolean OR batch.operator_username = $3)`, publicID, all, operator)
-	batch, err := scanSupplyUploadBatch(row)
+	batch, err := scanSupplyUploadBatchExtended(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SupplyUploadBatchDetail{}, ErrNotFound
@@ -1169,10 +1137,14 @@ func (repository *CustomerRepository) ListSupplierUploadBatches(ctx context.Cont
 		limit = 200
 	}
 	rows, err := repository.database.pool.Query(ctx, `
-		SELECT batch.id, batch.public_id, batch.operator_username, batch.product_code,
+		SELECT batch.id, batch.public_id, COALESCE(batch.state, 'completed'), batch.operator_username, batch.product_code,
 			batch.source_filename, batch.source_sha256, batch.service_expires_at,
 			batch.total_count, batch.inserted_count, batch.updated_count, batch.duplicate_count,
-			batch.rejected_count, batch.created_at, batch.updated_at,
+			batch.rejected_count, COALESCE(batch.declared_count, batch.total_count), COALESCE(batch.received_count, batch.total_count),
+			COALESCE(batch.staged_count, batch.total_count), COALESCE(batch.processed_count, batch.total_count),
+			COALESCE(batch.ready_count, batch.inserted_count + batch.updated_count + batch.duplicate_count),
+			COALESCE(batch.source_bytes, 0), COALESCE(batch.error_code, ''), COALESCE(batch.error_message, ''),
+			batch.created_at, batch.updated_at,
 			ARRAY(
 				SELECT DISTINCT item.workspace_id
 				FROM supply_upload_items AS item
@@ -1189,7 +1161,7 @@ func (repository *CustomerRepository) ListSupplierUploadBatches(ctx context.Cont
 	defer rows.Close()
 	result := make([]SupplierUploadBatch, 0)
 	for rows.Next() {
-		batch, err := scanSupplyUploadBatch(rows)
+		batch, err := scanSupplyUploadBatchExtended(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan supplier upload batch: %w", err)
 		}
@@ -1214,10 +1186,14 @@ func (repository *CustomerRepository) GetSupplierUploadBatch(ctx context.Context
 		return SupplierUploadBatchDetail{}, ErrNotFound
 	}
 	row := repository.database.pool.QueryRow(ctx, `
-		SELECT batch.id, batch.public_id, batch.operator_username, batch.product_code,
+		SELECT batch.id, batch.public_id, COALESCE(batch.state, 'completed'), batch.operator_username, batch.product_code,
 			batch.source_filename, batch.source_sha256, batch.service_expires_at,
 			batch.total_count, batch.inserted_count, batch.updated_count, batch.duplicate_count,
-			batch.rejected_count, batch.created_at, batch.updated_at,
+			batch.rejected_count, COALESCE(batch.declared_count, batch.total_count), COALESCE(batch.received_count, batch.total_count),
+			COALESCE(batch.staged_count, batch.total_count), COALESCE(batch.processed_count, batch.total_count),
+			COALESCE(batch.ready_count, batch.inserted_count + batch.updated_count + batch.duplicate_count),
+			COALESCE(batch.source_bytes, 0), COALESCE(batch.error_code, ''), COALESCE(batch.error_message, ''),
+			batch.created_at, batch.updated_at,
 			ARRAY(
 				SELECT DISTINCT item.workspace_id
 				FROM supply_upload_items AS item
@@ -1226,7 +1202,7 @@ func (repository *CustomerRepository) GetSupplierUploadBatch(ctx context.Context
 			)
 		FROM supply_upload_batches AS batch
 		WHERE batch.public_id = $1 AND batch.operator_username = $2`, publicID, operator)
-	batch, err := scanSupplyUploadBatch(row)
+	batch, err := scanSupplyUploadBatchExtended(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SupplierUploadBatchDetail{}, ErrNotFound
@@ -1294,6 +1270,7 @@ func (repository *CustomerRepository) SupplierUploadStats(ctx context.Context, a
 func supplierUploadBatchProjection(batch SupplyUploadBatch) SupplierUploadBatch {
 	return SupplierUploadBatch{
 		PublicID:         batch.PublicID,
+		State:            batch.State,
 		OperatorUsername: batch.Operator,
 		WorkspaceIDs:     append([]string(nil), batch.WorkspaceIDs...),
 		ProductCode:      batch.ProductCode,

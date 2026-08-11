@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/mail"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -32,6 +33,8 @@ type CustomerRepository struct {
 	artifactKey     ArtifactEncryptionKey
 	lastDevOTP      string
 	lastDevOTPEmail string
+	ingestOnce      sync.Once
+	ingest          *supplyIngestRuntime
 }
 
 type CustomerPrincipal struct {

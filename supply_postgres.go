@@ -25,6 +25,7 @@ var requiredSupplyMigrations = []string{
 	"028_strict_agent_rate_ladder.sql",
 	"029_product_price_governance.sql",
 	"030_agent_rate_revaluation.sql",
+	"031_parallel_supply_ingest.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -48,6 +49,8 @@ func OpenSupplyPostgres(ctx context.Context, databaseURL string) (*SupplyPostgre
 	if err != nil {
 		return nil, fmt.Errorf("parse supply database URL: %w", err)
 	}
+	config.MaxConns = int32(supplyEnvIntDefault("CODEXFLOW_PG_POOL_MAX_CONNS", 16))
+	config.MinConns = int32(supplyEnvIntDefault("CODEXFLOW_PG_POOL_MIN_CONNS", 4))
 	config.MaxConnLifetime = 30 * time.Minute
 	config.MaxConnIdleTime = 5 * time.Minute
 	config.HealthCheckPeriod = time.Minute
@@ -209,6 +212,22 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				  AND table_record.relname='customer_wallet_ledger'
 				  AND constraint_record.conname='customer_wallet_ledger_kind_check'
 				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%agent_rate_revaluation_burn%'
+			)`,
+		},
+		{
+			label: "supply_upload_staging",
+			query: `SELECT to_regclass('supply_upload_staging') IS NOT NULL`,
+		},
+		{
+			label: "supply_upload_shards",
+			query: `SELECT to_regclass('supply_upload_shards') IS NOT NULL`,
+		},
+		{
+			label: "supply_identities.owner_operator",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='supply_identities' AND column_name='owner_operator'
 			)`,
 		},
 	}

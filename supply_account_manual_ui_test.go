@@ -135,8 +135,8 @@ func TestAdminSupplyUploadUIUsesCompositeDedupeAnd64MiBLimit(t *testing.T) {
 		`function supplyAccountEmail(account)`,
 		`const target=supplyAccountTarget(account)`,
 		`if(seen.has(target.key))summary.duplicates++`,
-		`file.size>64*1024*1024`,
-		`文件超过 64 MiB`,
+		`file.size>256*1024*1024`,
+		`文件超过 256 MiB`,
 		`按 (workspace_id, email) 去重`,
 		`复合键重复`,
 	} {

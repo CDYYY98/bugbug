@@ -213,6 +213,8 @@ func (s *Server) customerAgentRate(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.customers.ChangeChildRate(r.Context(), principal, body.ChildOrganizationID, body.Rate, time.Now())
 	switch {
+	case errors.Is(err, ErrAgentRateDecreaseForbidden):
+		writeError(w, errors.New("当前不允许直接降低费率，请联系管理员进行资产迁移"), http.StatusConflict)
 	case errors.Is(err, ErrAgentRateInvalid), errors.Is(err, ErrAgentTierInvalid):
 		writeError(w, errors.New("费率无效、倒挂或不在等级表"), http.StatusBadRequest)
 	case errors.Is(err, ErrAgentForbidden):
@@ -361,8 +363,8 @@ func (s *Server) adminPlatformInvites(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"invites": items}, http.StatusOK)
 	case http.MethodPost:
 		body, ok := decodeCustomerJSON[struct {
-			DefaultRate     float64 `json:"default_rate"`
-			MaxRedemptions  int     `json:"max_redemptions"`
+			DefaultRate    float64 `json:"default_rate"`
+			MaxRedemptions int     `json:"max_redemptions"`
 		}](w, r)
 		if !ok {
 			return

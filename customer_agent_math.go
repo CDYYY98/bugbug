@@ -50,6 +50,20 @@ func assertRateMeetsFloor(rate float64) error {
 	return nil
 }
 
+// assertAgentRateDoesNotDecrease prevents an existing balance or transferable
+// bearer asset from gaining purchasing power when the organization's rate is
+// changed. A numerically lower rate is a better discount and therefore must go
+// through a future controlled asset-migration flow instead of this endpoint.
+func assertAgentRateDoesNotDecrease(currentRate, newRate float64) error {
+	if currentRate <= 0 || newRate <= 0 {
+		return ErrAgentRateInvalid
+	}
+	if rateToMicros(newRate) < rateToMicros(currentRate) {
+		return ErrAgentRateDecreaseForbidden
+	}
+	return nil
+}
+
 // agentDealUnitPriceFen = half-up(catalogFen * rate).
 func agentDealUnitPriceFen(catalogFen int64, rate float64) int64 {
 	if catalogFen <= 0 || rate <= 0 {

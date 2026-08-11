@@ -299,8 +299,14 @@ func (repository *CustomerRepository) AgentTopup(ctx context.Context, principal 
 	var childRate, parentRate float64
 	var parentID sql.NullString
 	if err := tx.QueryRow(ctx, `
+		SELECT rate::float8 FROM customer_organizations
+		WHERE id=$1 FOR SHARE`, principal.OrganizationID).Scan(&parentRate); err != nil {
+		return AgentTopupResult{}, err
+	}
+	if err := tx.QueryRow(ctx, `
 		SELECT id, rate::float8, parent_organization_id::text FROM customer_organizations
-		WHERE public_id=$1 AND status='active'`, childPublicID).Scan(&childOrgID, &childRate, &parentID); err != nil {
+		WHERE public_id=$1 AND status='active'
+		FOR SHARE`, childPublicID).Scan(&childOrgID, &childRate, &parentID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return AgentTopupResult{}, ErrAgentNotDirectChild
 		}
@@ -311,9 +317,6 @@ func (repository *CustomerRepository) AgentTopup(ctx context.Context, principal 
 	}
 	if !parentID.Valid || parentID.String != principal.OrganizationID {
 		return AgentTopupResult{}, ErrAgentNotDirectChild
-	}
-	if err := tx.QueryRow(ctx, `SELECT rate::float8 FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&parentRate); err != nil {
-		return AgentTopupResult{}, err
 	}
 	if childRate < parentRate {
 		return AgentTopupResult{}, ErrAgentRateInvalid
@@ -786,13 +789,20 @@ func (repository *CustomerRepository) ChangeChildRate(ctx context.Context, princ
 	}
 	var childOrgID string
 	var parentID sql.NullString
+	var currentRate float64
 	if err := tx.QueryRow(ctx, `
-		SELECT id, parent_organization_id::text FROM customer_organizations
-		WHERE public_id=$1 AND status='active' FOR UPDATE`, strings.TrimSpace(childPublicID)).Scan(&childOrgID, &parentID); err != nil {
+		SELECT id, parent_organization_id::text, rate::float8 FROM customer_organizations
+		WHERE public_id=$1 AND status='active' FOR UPDATE`, strings.TrimSpace(childPublicID)).Scan(&childOrgID, &parentID, &currentRate); err != nil {
 		return ErrAgentNotDirectChild
 	}
 	if !parentID.Valid || parentID.String != principal.OrganizationID {
 		return ErrAgentNotDirectChild
+	}
+	if err := assertAgentRateDoesNotDecrease(currentRate, newRate); err != nil {
+		return err
+	}
+	if rateToMicros(currentRate) == rateToMicros(newRate) {
+		return tx.Commit(ctx)
 	}
 	var grandchildInvert bool
 	if err := tx.QueryRow(ctx, `

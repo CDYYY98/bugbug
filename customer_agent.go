@@ -13,19 +13,20 @@ import (
 )
 
 var (
-	ErrAgentInviteRequired      = errors.New("invite code is required")
-	ErrAgentInviteInvalid       = errors.New("invite code is invalid")
-	ErrAgentInviteRateUnset     = errors.New("invite default rate is not set")
-	ErrAgentInviteExhausted     = errors.New("invite code redemptions exhausted")
-	ErrAgentRateInvalid         = errors.New("agent rate is invalid")
-	ErrAgentNotDirectChild      = errors.New("target is not a direct child organization")
-	ErrAgentInsufficientBalance = errors.New("insufficient available balance")
-	ErrAgentForbidden           = errors.New("agent operation forbidden")
-	ErrAgentDisabled            = errors.New("agent system is disabled")
-	ErrAgentSelfTopup           = errors.New("cannot top up self")
-	ErrAgentIdempotencyConflict = errors.New("agent topup idempotency conflict")
-	ErrAgentNotTopAgent         = errors.New("only top agents may redeem platform codes")
-	ErrAgentTierInvalid         = errors.New("rate tier is invalid")
+	ErrAgentInviteRequired        = errors.New("invite code is required")
+	ErrAgentInviteInvalid         = errors.New("invite code is invalid")
+	ErrAgentInviteRateUnset       = errors.New("invite default rate is not set")
+	ErrAgentInviteExhausted       = errors.New("invite code redemptions exhausted")
+	ErrAgentRateInvalid           = errors.New("agent rate is invalid")
+	ErrAgentNotDirectChild        = errors.New("target is not a direct child organization")
+	ErrAgentInsufficientBalance   = errors.New("insufficient available balance")
+	ErrAgentForbidden             = errors.New("agent operation forbidden")
+	ErrAgentDisabled              = errors.New("agent system is disabled")
+	ErrAgentSelfTopup             = errors.New("cannot top up self")
+	ErrAgentIdempotencyConflict   = errors.New("agent topup idempotency conflict")
+	ErrAgentNotTopAgent           = errors.New("only top agents may redeem platform codes")
+	ErrAgentTierInvalid           = errors.New("rate tier is invalid")
+	ErrAgentRateDecreaseForbidden = errors.New("agent rate decrease requires controlled asset migration")
 )
 
 type AgentRateTier struct {
@@ -58,12 +59,12 @@ type AgentTopupResult struct {
 }
 
 type AgentOpenChildInput struct {
-	Email            string
-	Username         string
-	Password         string
-	Rate             float64
-	InitialCreditFen int64
-	EnableInvite     bool
+	Email             string
+	Username          string
+	Password          string
+	Rate              float64
+	InitialCreditFen  int64
+	EnableInvite      bool
 	InviteDefaultRate float64
 }
 

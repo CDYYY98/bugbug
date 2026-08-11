@@ -1,17 +1,18 @@
 package main
 
 import (
+	"errors"
 	"math"
 	"testing"
 )
 
 func TestAgent_R_TOPUP_01_and_ROUND(t *testing.T) {
 	cases := []struct {
-		name                 string
-		credit               int64
-		parent, child        float64
-		wantDebit            int64
-		wantPowerDeltaMax    int64
+		name              string
+		credit            int64
+		parent, child     float64
+		wantDebit         int64
+		wantPowerDeltaMax int64
 	}{
 		{"wk-example-fen", 10000, 0.4, 0.8, 5000, 1},
 		{"wk-example-yuan-as-fen", 100, 0.4, 0.8, 50, 1},
@@ -132,6 +133,21 @@ func TestAgent_R_TREE_06_rateMustNotUndercutParent(t *testing.T) {
 	}
 	if 0.8 < parent {
 		t.Fatal("R-TREE-06 higher must accept")
+	}
+}
+
+func TestAgent_R_TREE_07_rateCannotDecrease(t *testing.T) {
+	if err := assertAgentRateDoesNotDecrease(1.0, 0.2); !errors.Is(err, ErrAgentRateDecreaseForbidden) {
+		t.Fatalf("rate decrease error=%v want %v", err, ErrAgentRateDecreaseForbidden)
+	}
+	if err := assertAgentRateDoesNotDecrease(0.4, 0.4); err != nil {
+		t.Fatalf("same rate must be idempotent: %v", err)
+	}
+	if err := assertAgentRateDoesNotDecrease(0.4, 0.8); err != nil {
+		t.Fatalf("numerically higher rate must remain allowed: %v", err)
+	}
+	if err := assertAgentRateDoesNotDecrease(0, 0.8); !errors.Is(err, ErrAgentRateInvalid) {
+		t.Fatalf("invalid current rate error=%v want %v", err, ErrAgentRateInvalid)
 	}
 }
 

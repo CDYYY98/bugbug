@@ -1,0 +1,67 @@
+# 16 - 代理 HTTP 路由与发布验收
+
+## 事故根因
+
+代理系统首次合入时已经包含业务 handler 和客户/Admin UI，但 `NewServer` 没有把
+`customer_agent_http.go` 中的 handler 注册到 `http.ServeMux`。因此页面能够发起请求，
+请求也能经过 Cloudflare 和 Go 的公共中间件，但最终由 ServeMux 返回 `404 page not found`。
+
+这类 404 不是 Nginx、Cloudflare、登录态或 `CODEXFLOW_AGENT_V1` 功能开关导致的。
+
+## Customer API
+
+| Method | Path |
+|---|---|
+| GET / POST | `/api/customer/agent/children` |
+| POST | `/api/customer/agent/topup` |
+| POST | `/api/customer/agent/topup/preview` |
+| POST | `/api/customer/agent/rate` |
+| POST | `/api/customer/agent/reset-password` |
+| POST | `/api/customer/agent/invite` |
+| GET | `/api/customer/agent/tiers` |
+| POST | `/api/customer/agent/cdk/mint` |
+| GET | `/api/customer/agent/cdk/batches` |
+| POST | `/api/customer/agent/cdk/revoke` |
+
+## Admin API
+
+| Method | Path |
+|---|---|
+| POST | `/admin/api/agent/top-agent` |
+| GET / POST | `/admin/api/agent/tiers` |
+| GET / POST | `/admin/api/agent/platform-invites` |
+| DELETE | `/admin/api/agent/platform-invites/{code}` |
+
+Admin 路由在内部 Admin mux 中以 `/api/agent/*` 注册，外层 `/admin/` 使用
+`http.StripPrefix`，所以公网路径必须保留 `/admin/api/agent/*`。
+
+## 状态码判定
+
+对 `GET /api/customer/agent/children` 使用无 Cookie、无 Token 的请求：
+
+- `401`：路由存在，代理功能开启，客户尚未登录；
+- `503`：路由存在，但 `CODEXFLOW_AGENT_V1=0`；
+- `404`：失败，通常表示路由未注册或部署的二进制版本不包含本修复。
+
+```bash
+curl -i https://bugteam.team/api/customer/agent/children
+```
+
+发布后还应在真实代理账号登录状态下确认响应为 `200`，并包含：
+
+```json
+{"children":[],"rate":0.2,"is_top_agent":true}
+```
+
+字段值以实际账号为准，但三个顶层字段必须存在。
+
+## 发布清单
+
+1. 合入代理系统迁移 `migrations/024_agent_system.sql` 和
+   `migrations/025_agent_invite_caps.sql`。
+2. 构建并部署包含 `registerAgentRoutes` 的 Go 二进制。
+3. 重启应用后执行上面的无会话 smoke test，结果不得为 404。
+4. 使用客户代理账号验证 children、tiers、CDK batches 三个 GET 请求。
+5. 使用 Admin 身份验证 tiers、platform invites 和 top-agent 操作。
+6. 保留 `TestRegisterAgentRoutes` 与 `TestNewServerExposesCustomerAgentChildren`
+   作为路由回归测试。

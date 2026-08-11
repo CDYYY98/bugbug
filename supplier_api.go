@@ -37,29 +37,27 @@ func (s *Server) supplierCreateSupplyUpload(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	now := time.Now()
-	input, err := parseSupplyUploadHTTPRequest(w, r, now)
+	input, err := parseParallelSupplyUploadRequest(w, r, now)
 	if err != nil {
 		writeSupplyUploadClientError(w, err)
 		return
 	}
-	batch, err := s.customers.ImportSupplyUpload(r.Context(), s.store, actor, input, now)
+	if input.DryRun {
+		writeErrorContract(w, errors.New("dry-run is not supported by the asynchronous supplier upload endpoint"), http.StatusBadRequest, "supply_upload_dry_run_removed", "dry_run", nil)
+		return
+	}
+	batch, err := s.customers.BeginParallelSupplyUpload(r.Context(), s.store, actor, input, now)
 	if errors.Is(err, ErrAdminForbidden) {
 		writeError(w, errors.New("Admin API token role is insufficient for supply upload"), http.StatusForbidden)
 		return
 	}
-	if errors.Is(err, ErrSupplyUploadInvalidInput) {
+	if err != nil {
 		writeSupplyUploadClientError(w, err)
 		return
 	}
-	if err != nil {
-		writeError(w, errors.New("supplier upload service is unavailable"), http.StatusServiceUnavailable)
-		return
-	}
-	status := http.StatusCreated
-	if input.DryRun {
-		status = http.StatusOK
-	}
-	writeJSON(w, map[string]any{"batch": supplierUploadBatchProjection(batch), "dry_run": input.DryRun}, status)
+	location := "/api/supplier/v1/uploads/" + batch.PublicID
+	w.Header().Set("Location", location)
+	writeJSON(w, map[string]any{"batch": supplierUploadBatchProjection(batch), "location": location}, http.StatusAccepted)
 }
 
 func (s *Server) supplierListSupplyUploads(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +104,37 @@ func (s *Server) supplierGetSupplyUpload(w http.ResponseWriter, r *http.Request)
 		writeError(w, errors.New("supplier upload detail is unavailable"), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, detail, http.StatusOK)
+	writeJSON(w, map[string]any{"batch": detail.Batch}, http.StatusOK)
+}
+
+func (s *Server) supplierListSupplyUploadItems(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.supplierActor(w, r, adminRoleViewer)
+	if !ok {
+		return
+	}
+	limit := 500
+	if value := r.URL.Query().Get("limit"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 1 || parsed > 1000 {
+			writeError(w, errors.New("limit must be between 1 and 1000"), http.StatusBadRequest)
+			return
+		}
+		limit = parsed
+	}
+	items, next, err := s.customers.ListSupplyUploadItemsPage(r.Context(), actor, r.PathValue("id"), r.URL.Query().Get("cursor"), limit)
+	if errors.Is(err, ErrNotFound) {
+		writeError(w, errors.New("supplier upload batch was not found"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrAdminForbidden) {
+		writeError(w, errors.New("supplier upload items are forbidden"), http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		writeSupplyUploadClientError(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"items": items, "next_cursor": next}, http.StatusOK)
 }
 
 func (s *Server) supplierSupplyStats(w http.ResponseWriter, r *http.Request) {

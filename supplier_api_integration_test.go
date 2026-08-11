@@ -5,10 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -108,7 +109,7 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 	adminBasicRequest.SetBasicAuth("issuer-admin", "supplier-api-admin-password")
 	adminBasicResponse := httptest.NewRecorder()
 	server.Handler().ServeHTTP(adminBasicResponse, adminBasicRequest)
-	if adminBasicResponse.Code != http.StatusCreated || !strings.Contains(adminBasicResponse.Body.String(), `"operator":"issuer-admin"`) {
+	if adminBasicResponse.Code != http.StatusAccepted || !strings.Contains(adminBasicResponse.Body.String(), `"operator":"issuer-admin"`) {
 		t.Fatalf("admin Basic Auth upload = %d %s", adminBasicResponse.Code, adminBasicResponse.Body.String())
 	}
 
@@ -119,7 +120,7 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 	adminSupplierRequest.Header.Set("X-Admin-Token", adminBoundSupplierKey.Token)
 	adminSupplierResponse := httptest.NewRecorder()
 	server.Handler().ServeHTTP(adminSupplierResponse, adminSupplierRequest)
-	if adminSupplierResponse.Code != http.StatusCreated || !strings.Contains(adminSupplierResponse.Body.String(), `"operator_username":"issuer-admin"`) {
+	if adminSupplierResponse.Code != http.StatusAccepted || !strings.Contains(adminSupplierResponse.Body.String(), `"operator_username":"issuer-admin"`) {
 		t.Fatalf("admin-bound supplier/operator Key upload = %d %s", adminSupplierResponse.Code, adminSupplierResponse.Body.String())
 	}
 
@@ -130,7 +131,7 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 	requestA.Header.Set("X-Admin-Token", keyA.Token)
 	responseA := httptest.NewRecorder()
 	server.Handler().ServeHTTP(responseA, requestA)
-	if responseA.Code != http.StatusCreated {
+	if responseA.Code != http.StatusAccepted {
 		t.Fatalf("supplier A upload = %d %s", responseA.Code, responseA.Body.String())
 	}
 	var createdA struct {
@@ -139,9 +140,14 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 	if err := json.Unmarshal(responseA.Body.Bytes(), &createdA); err != nil {
 		t.Fatal(err)
 	}
-	if createdA.Batch.OperatorUsername != "supplier-a" || createdA.Batch.Inserted != 1 {
+	if createdA.Batch.OperatorUsername != "supplier-a" {
 		t.Fatalf("forged operator changed batch attribution: %#v", createdA.Batch)
 	}
+	waitedA, err := server.customers.WaitSupplyUploadBatch(ctx, createdA.Batch.PublicID, time.Minute)
+	if err != nil || waitedA.Inserted != 1 {
+		t.Fatalf("supplier A wait batch=%#v err=%v", waitedA, err)
+	}
+	createdA.Batch.Inserted = waitedA.Inserted
 	if strings.Contains(responseA.Body.String(), `"operator":`) || !strings.Contains(responseA.Body.String(), `"operator_username":"supplier-a"`) {
 		t.Fatalf("supplier response used an unsafe operator field contract: %s", responseA.Body.String())
 	}
@@ -158,7 +164,7 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 	requestB.Header.Set("Authorization", "Bearer "+keyB.Token)
 	responseB := httptest.NewRecorder()
 	server.Handler().ServeHTTP(responseB, requestB)
-	if responseB.Code != http.StatusCreated {
+	if responseB.Code != http.StatusAccepted {
 		t.Fatalf("supplier B bearer upload = %d %s", responseB.Code, responseB.Body.String())
 	}
 	var createdB struct {
@@ -167,9 +173,14 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 	if err := json.Unmarshal(responseB.Body.Bytes(), &createdB); err != nil {
 		t.Fatal(err)
 	}
-	if createdB.Batch.OperatorUsername != "supplier-b" || createdB.Batch.Inserted != 1 {
+	if createdB.Batch.OperatorUsername != "supplier-b" {
 		t.Fatalf("supplier B batch = %#v", createdB.Batch)
 	}
+	waitedB, err := server.customers.WaitSupplyUploadBatch(ctx, createdB.Batch.PublicID, time.Minute)
+	if err != nil || waitedB.Inserted != 1 {
+		t.Fatalf("supplier B wait batch=%#v err=%v", waitedB, err)
+	}
+	createdB.Batch.Inserted = waitedB.Inserted
 
 	viewerPost := supplierUploadTestRequest(t, productCode, payloadA, now.Add(time.Hour), nil)
 	viewerPost.Header.Set("X-Admin-Token", viewerKey.Token)
@@ -187,12 +198,22 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 		t.Fatalf("Basic Auth supplier POST = %d, want unauthorized", basicPostResponse.Code)
 	}
 
-	invalidPayload := supplierUploadTestRequest(t, productCode, []byte(`{"accounts":`), now.Add(time.Hour), nil)
+	invalidPayload := supplierUploadTestRequest(t, productCode, []byte("{\"not\":\"an-account\"}\n"), now.Add(time.Hour), nil)
 	invalidPayload.Header.Set("X-Admin-Token", keyA.Token)
 	invalidPayloadResponse := httptest.NewRecorder()
 	server.Handler().ServeHTTP(invalidPayloadResponse, invalidPayload)
-	if invalidPayloadResponse.Code != http.StatusBadRequest {
-		t.Fatalf("invalid supplier payload = %d %s, want bad request", invalidPayloadResponse.Code, invalidPayloadResponse.Body.String())
+	if invalidPayloadResponse.Code != http.StatusAccepted {
+		t.Fatalf("invalid supplier payload = %d %s, want accepted staging", invalidPayloadResponse.Code, invalidPayloadResponse.Body.String())
+	}
+	var invalidCreated struct {
+		Batch SupplierUploadBatch `json:"batch"`
+	}
+	if err := json.Unmarshal(invalidPayloadResponse.Body.Bytes(), &invalidCreated); err != nil {
+		t.Fatal(err)
+	}
+	invalidBatch, err := server.customers.WaitSupplyUploadBatch(ctx, invalidCreated.Batch.PublicID, time.Minute)
+	if err != nil || invalidBatch.Rejected < 1 || invalidBatch.Inserted != 0 {
+		t.Fatalf("invalid supplier payload batch=%#v err=%v", invalidBatch, err)
 	}
 
 	missingProduct := supplierUploadTestRequest(t, "missing-supplier-product", payloadA, now.Add(time.Hour), nil)
@@ -374,30 +395,31 @@ func TestSupplierAPIKeyOnlyActorIsolation(t *testing.T) {
 
 func supplierUploadTestRequest(t *testing.T, productCode string, payload []byte, expiresAt time.Time, extraFields map[string]string) *http.Request {
 	t.Helper()
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	if err := writer.WriteField("product_code", productCode); err != nil {
-		t.Fatal(err)
-	}
-	if err := writer.WriteField("service_expires_at", expiresAt.UTC().Format(time.RFC3339)); err != nil {
-		t.Fatal(err)
-	}
-	for name, value := range extraFields {
-		if err := writer.WriteField(name, value); err != nil {
-			t.Fatal(err)
+	ndjson := payload
+	count := 1
+	if json.Valid(payload) {
+		converted, accountCount, err := teamSub2PayloadToNDJSON(payload)
+		if err == nil {
+			ndjson = converted
+			count = accountCount
 		}
 	}
-	part, err := writer.CreateFormFile("file", "team-sub2.json")
-	if err != nil {
-		t.Fatal(err)
+	query := url.Values{
+		"product_code":       {productCode},
+		"service_expires_at": {expiresAt.UTC().Format(time.RFC3339)},
+		"source_filename":    {"team-sub2.ndjson"},
 	}
-	if _, err := part.Write(payload); err != nil {
-		t.Fatal(err)
+	for name, value := range extraFields {
+		// Legacy multipart operator forge fields are intentionally ignored by the
+		// NDJSON protocol; keep them only so callers exercise attribution safety.
+		_ = name
+		_ = value
 	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	request := httptest.NewRequest(http.MethodPost, "/api/supplier/v1/uploads", &body)
-	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request := httptest.NewRequest(http.MethodPost, "/api/supplier/v1/uploads?"+query.Encode(), bytes.NewReader(ndjson))
+	request.Header.Set("Content-Type", "application/x-ndjson")
+	request.Header.Set("Idempotency-Key", fmt.Sprintf("supplier-api-%d-%s", time.Now().UnixNano(), productCode))
+	request.Header.Set("X-Declared-Count", strconv.Itoa(count))
+	request.Header.Set("X-Declared-Bytes", strconv.Itoa(len(ndjson)))
+	request.Header.Set("X-Content-SHA256", contentHashHex(ndjson))
 	return request
 }

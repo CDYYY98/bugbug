@@ -1,8 +1,9 @@
 # Sub2 账号供货、去重与真实交付
 
-> 日期：2026-08-11
-> 状态：对应 `supply_upload.go`、`supply_upload_server.go`、`supplier_api.go`、`customer_pickup_fulfillment.go`、`customer_pickup_artifact.go` 与 migrations `012`、`014`、`015`、`026`、`027`。
+> 日期：2026-08-12
+> 状态：对应并行入库 `supply_parallel_*.go`、`supply_upload.go`、`supply_upload_server.go`、`supplier_api.go`、`customer_pickup_fulfillment.go`、`customer_pickup_artifact.go` 与 migrations `012`、`014`、`015`、`026`、`027`、`031`。
 > 身份键、TTL 锚定、售后按邮箱及 teampro T-01～T-09 的权威规格见 [knowledge/supply-identity-ttl/](./knowledge/supply-identity-ttl/)，尤其是 [11-teampro-supply-contract.md](./knowledge/supply-identity-ttl/11-teampro-supply-contract.md)。
+> 并行入库协议与压测/发布清单见 [knowledge/supply-parallel-ingest/](./knowledge/supply-parallel-ingest/)。
 > 安全边界：运营上传的 access/refresh/id token 只保存到 Redis AES-GCM 密文；PostgreSQL、运营响应、审计和日志不得保存或回显 Token 原文。
 
 ---
@@ -10,16 +11,17 @@
 ## 1. 完整数据流
 
 ```text
-运营人员上传 team-sub2 JSON
-  -> 从 access_token JWT 提取 workspace_id
-  -> 按 (workspace_id,email) 串行去重
-  -> Redis AES-GCM 保存真实 account object
-  -> PostgreSQL 保存 identity / credential secret_ref / ready unit / 上传批次
+运营/teampro 流式上传 NDJSON(+可选 zstd)
+  -> 加权准入 / Idempotency-Key
+  -> 并行解析校验 + AES-GCM + Redis 版本密文 pipeline
+  -> pgx CopyFrom 写入 logged staging
+  -> identity hash shard + SKIP LOCKED finaliser
+  -> 集合式写入 identity / revision / TTL / unit / upload items
+  -> 批次 completed(+rejections) 后账号 ready 可售
   -> 客户 take 使用 FOR UPDATE SKIP LOCKED 原子分配
   -> 按 secret_ref 批量解密并校验真实 Sub2 凭据
   -> 按 Team 剩余服务时间阶梯结算
   -> ready -> reserved -> delivered
-  -> 返回同一订单唯一、可重复读取的真实 Sub2 artifact
 ```
 
 Redis 是真实凭据仓；PostgreSQL 是批次、身份、库存、分配、订单和账本的事务真相源。二者不能互相替代。
@@ -32,9 +34,10 @@ Redis 是真实凭据仓；PostgreSQL 是批次、身份、库存、分配、订
 
 | 方法 | 路径 | 成功 | 用途 |
 |---|---|---|---|
-| `POST` | `/admin/api/supply/uploads` | `201` | 上传并入库一个 team-sub2 文件 |
+| `POST` | `/admin/api/supply/uploads` | `202` | NDJSON 流式接单并异步入库 |
 | `GET` | `/admin/api/supply/uploads` | `200` | 最近 100 个上传批次 |
-| `GET` | `/admin/api/supply/uploads/{id}` | `200` | 批次及逐账号明细 |
+| `GET` | `/admin/api/supply/uploads/{id}` | `200` | 批次进度/状态 |
+| `GET` | `/admin/api/supply/uploads/{id}/items` | `200` | 分页逐账号结果 |
 | `GET` | `/admin/api/supply/operators/stats` | `200` | 按认证操作员聚合供货量 |
 
 `/admin/api/supply/*` 是内部管理接口，只接受浏览器 Basic Auth 或 `scope=admin` 的 Key。`POST` 要求 `operator+`；三个 `GET` 接口允许 `viewer+`。只有 `admin` 拥有全量视图；operator、finance、viewer 的列表、详情和统计均按本人 `operator_username` 过滤，跨操作员详情返回不泄露归属的 `404`。只有 admin 能创建、查看和撤销 Key。
@@ -49,14 +52,19 @@ Redis 是真实凭据仓；PostgreSQL 是批次、身份、库存、分配、订
 
 ### 2.2 POST 请求
 
-`Content-Type: multipart/form-data`，字段：
+`Content-Type: application/x-ndjson`（可选 `Content-Encoding: zstd`）。旧 multipart 同步 API 已移除，返回 `415 supply_upload_protocol_upgrade_required`。
 
-| 字段 | 必填 | 规则 |
-|---|---|---|
-| `file` | 是 | team-sub2 JSON；非空；文件最大 64 MiB，multipart request 另留 framing 余量；`accounts` 数量 1–10000，至少支持 3000 条/批 |
-| `product_code` | 是 | 必须是已启用商品，且 `fulfillment_kind = sub2_bundle_v1` |
-| `service_expires_at` | 是 | Team 实际服务到期时间，必须晚于当前时间；接受 RFC3339 或 `YYYY-MM-DDTHH:mm` |
-| `dry_run` | 否 | form `dry_run=true` / `1`，或 query `?dry_run=1` / `true`；预演不写 PostgreSQL/Redis，返回 `200`；真实上传返回 `201` |
+| 位置 | 字段 | 必填 | 规则 |
+|---|---|---|---|
+| body | NDJSON lines | 是 | 每行一个 account JSON 对象；未压缩最大 256 MiB；账号数 1–10000 |
+| header | `Idempotency-Key` | 是 | 同 key 同 payload 返回原 batch；同 key 不同 payload 返回 `409` |
+| header | `X-Declared-Count` | 是 | 声明账号数，必须与实际行数一致 |
+| header | `X-Declared-Bytes` | 是 | 声明原始字节数，必须与实际 body 一致 |
+| query | `product_code` | 是 | 已启用且 `fulfillment_kind = sub2_bundle_v1` |
+| query | `service_expires_at` | 是 | Team 实际服务到期时间，必须晚于当前时间 |
+| query | `source_filename` | 否 | 来源文件名 |
+
+成功返回 `202` + `{batch, location}`；客户端轮询 `GET .../{id}` 至 `completed` / `completed_with_rejections` / `failed`，再用 `.../items` 分页对账。
 
 示例：
 

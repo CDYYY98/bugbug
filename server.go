@@ -146,6 +146,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	admin.HandleFunc("POST /api/supply/uploads", server.adminCreateSupplyUpload)
 	admin.HandleFunc("GET /api/supply/uploads", server.adminListSupplyUploads)
 	admin.HandleFunc("GET /api/supply/uploads/{id}", server.adminGetSupplyUpload)
+	admin.HandleFunc("GET /api/supply/uploads/{id}/items", server.adminListSupplyUploadItems)
 	admin.HandleFunc("GET /api/supply/operators/stats", server.adminListSupplyOperatorStats)
 	admin.HandleFunc("GET /api/supply/accounts/health", server.adminListSupplyAccountHealth)
 	admin.HandleFunc("POST /api/supply/accounts/scan", server.adminScanSupplyAccounts)
@@ -193,6 +194,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("POST /api/supplier/v1/uploads", server.supplierCreateSupplyUpload)
 	server.mux.HandleFunc("GET /api/supplier/v1/uploads", server.supplierListSupplyUploads)
 	server.mux.HandleFunc("GET /api/supplier/v1/uploads/{id}", server.supplierGetSupplyUpload)
+	server.mux.HandleFunc("GET /api/supplier/v1/uploads/{id}/items", server.supplierListSupplyUploadItems)
 	server.mux.HandleFunc("GET /api/supplier/v1/stats", server.supplierSupplyStats)
 	server.mux.HandleFunc("GET /{$}", server.customerIndex)
 	if customerDatabase != nil {
@@ -203,6 +205,10 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 		if deliveryWarrantyEnabled() {
 			server.startWorker(server.runDeliveryWarrantyWorker)
 		}
+		server.startWorker(func() {
+			customers.RunSupplyIngestWorkers(workerContext)
+			<-workerContext.Done()
+		})
 	}
 	return server, nil
 }

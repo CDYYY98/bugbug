@@ -93,15 +93,26 @@ func TestUpdateSupplyAccountCredentialsHidesForeignOperatorIdentity(t *testing.T
 	if err != nil || brokenBatch.Inserted != 1 {
 		t.Fatalf("broken-secret import batch=%#v err=%v", brokenBatch, err)
 	}
-	if err := store.client.Del(ctx, store.key("sub2:workspace:"+brokenWorkspaceID+sub2PersonEmailMarker+brokenEmail)).Err(); err != nil {
-		t.Fatal(err)
-	}
 	scanAccounts, err := repository.loadCentralSupplyAccountsByTargets(ctx, AdminActor{Username: "root", Role: adminRoleAdmin}, []supplyAccountTarget{
 		{WorkspaceID: workspaceID, Email: email},
 		{WorkspaceID: brokenWorkspaceID, Email: brokenEmail},
 	}, true)
 	if err != nil || len(scanAccounts) != 2 {
 		t.Fatalf("scan accounts=%#v err=%v", scanAccounts, err)
+	}
+	// Parallel ingest stores versioned secret_refs; delete the active revision key
+	// (and the person-key mirror) so the scan path surfaces a partial credential miss.
+	for _, account := range scanAccounts {
+		if account.WorkspaceID != brokenWorkspaceID {
+			continue
+		}
+		keys := []string{store.key("sub2:workspace:" + brokenWorkspaceID + sub2PersonEmailMarker + brokenEmail)}
+		if workspace, emailValue, fingerprint, parseErr := parseSub2VersionedSecretRef(account.SecretRef); parseErr == nil {
+			keys = append(keys, store.versionedSub2RedisKey(workspace, emailValue, fingerprint))
+		}
+		if err := store.client.Del(ctx, keys...).Err(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var probes int32
 	probeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

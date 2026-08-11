@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -208,10 +207,7 @@ func OpenStoreWithRedis(projectDir, redisURL, prefix string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse CODEXFLOW_REDIS_URL: %w", err)
 	}
-	poolSize := runtime.GOMAXPROCS(0) * 16
-	if poolSize < 64 {
-		poolSize = 64
-	}
+	poolSize := 64
 	if value := strings.TrimSpace(os.Getenv("CODEXFLOW_REDIS_POOL_SIZE")); value != "" {
 		parsed, parseErr := strconv.Atoi(value)
 		if parseErr != nil || parsed < 1 {
@@ -986,11 +982,26 @@ func (s *Store) AuthorizedSub2AccountResultsBySecretRefs(ctx context.Context, se
 	results := make([]AuthorizedSub2SecretResult, len(secretRefs))
 	workspaces := make([]string, len(secretRefs))
 	emails := make([]string, len(secretRefs))
+	versioned := make([]bool, len(secretRefs))
 	pipe := s.client.Pipeline()
 	commands := make([]*redis.MapStringStringCmd, len(secretRefs))
 	legacyCommands := make([]*redis.MapStringStringCmd, len(secretRefs))
 	validCommands := 0
 	for index, secretRef := range secretRefs {
+		if isSub2VersionedSecretRef(secretRef) {
+			workspaceID, email, fingerprint, err := parseSub2VersionedSecretRef(secretRef)
+			if err != nil {
+				results[index].Err = fmt.Errorf("secret_ref %d: %w", index+1, err)
+				continue
+			}
+			workspaces[index] = workspaceID
+			emails[index] = email
+			versioned[index] = true
+			validCommands++
+			commands[index] = pipe.HGetAll(ctx, s.versionedSub2RedisKey(workspaceID, email, fingerprint))
+			legacyCommands[index] = pipe.HGetAll(ctx, s.versionedSub2RedisKey(workspaceID, email, fingerprint))
+			continue
+		}
 		workspaceID, email, err := parseSub2SecretRef(secretRef)
 		if err != nil {
 			results[index].Err = fmt.Errorf("secret_ref %d: %w", index+1, err)
@@ -1043,7 +1054,12 @@ func (s *Store) AuthorizedSub2AccountResultsBySecretRefs(ctx context.Context, se
 		}
 		workspaceID := workspaces[index]
 		email := emails[index]
-		fields := pickAuthorizedSub2Fields(command.Val(), legacyCommands[index].Val(), email)
+		var fields map[string]string
+		if versioned[index] {
+			fields = command.Val()
+		} else {
+			fields = pickAuthorizedSub2Fields(command.Val(), legacyCommands[index].Val(), email)
+		}
 		if fields == nil || fields["account_cipher"] == "" {
 			results[index].Err = fmt.Errorf("sub2 credential %d was not found", index+1)
 			continue

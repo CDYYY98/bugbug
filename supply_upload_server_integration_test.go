@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -52,33 +53,25 @@ func TestSupplyUploadAdminAPIImportsWithoutLeakingCredentials(t *testing.T) {
 	}
 	defer server.Close()
 	payload := supplyUploadIntegrationPayload(t, "workspace-api-upload", "api-upload@example.com", "api-v1")
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	if err := writer.WriteField("product_code", productCode); err != nil {
-		t.Fatal(err)
-	}
-	if err := writer.WriteField("service_expires_at", now.Add(time.Hour).Format(time.RFC3339)); err != nil {
-		t.Fatal(err)
-	}
-	if err := writer.WriteField("operator", "forged-operator"); err != nil {
-		t.Fatal(err)
-	}
-	part, err := writer.CreateFormFile("file", "team-sub2.json")
+	ndjson, count, err := teamSub2PayloadToNDJSON(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := part.Write(payload); err != nil {
-		t.Fatal(err)
+	expires := now.Add(time.Hour).Format(time.RFC3339)
+	query := url.Values{
+		"product_code":       {productCode},
+		"service_expires_at": {expires},
+		"source_filename":    {"team-sub2.ndjson"},
 	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	request := httptest.NewRequest(http.MethodPost, "/admin/api/supply/uploads", &body)
-	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request := httptest.NewRequest(http.MethodPost, "/admin/api/supply/uploads?"+query.Encode(), bytes.NewReader(ndjson))
+	request.Header.Set("Content-Type", "application/x-ndjson")
+	request.Header.Set("Idempotency-Key", "admin-api-upload-"+strconv.FormatInt(now.UnixNano(), 10))
+	request.Header.Set("X-Declared-Count", strconv.Itoa(count))
+	request.Header.Set("X-Declared-Bytes", strconv.Itoa(len(ndjson)))
+	request.Header.Set("X-Content-SHA256", contentHashHex(ndjson))
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusCreated {
+	if response.Code != http.StatusAccepted {
 		t.Fatalf("upload response = %d %s", response.Code, response.Body.String())
 	}
 	for _, secret := range []string{"refresh-api-v1", "id-api-v1", "signature-fixture"} {
@@ -92,22 +85,36 @@ func TestSupplyUploadAdminAPIImportsWithoutLeakingCredentials(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.Batch.Inserted != 1 || created.Batch.Operator != "dev" || created.Batch.Operator == "forged-operator" || len(created.Batch.WorkspaceIDs) != 1 || created.Batch.WorkspaceIDs[0] != "workspace-api-upload" {
-		t.Fatalf("created batch = %#v", created.Batch)
+	batch, err := server.customers.WaitSupplyUploadBatch(ctx, created.Batch.PublicID, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch.Inserted != 1 || batch.Operator != "dev" || batch.Operator == "forged-operator" || len(batch.WorkspaceIDs) != 1 || batch.WorkspaceIDs[0] != "workspace-api-upload" {
+		t.Fatalf("created batch = %#v", batch)
 	}
 
 	listResponse := httptest.NewRecorder()
 	server.Handler().ServeHTTP(listResponse, httptest.NewRequest(http.MethodGet, "/admin/api/supply/uploads", nil))
-	if listResponse.Code != http.StatusOK || !strings.Contains(listResponse.Body.String(), created.Batch.PublicID) {
+	if listResponse.Code != http.StatusOK || !strings.Contains(listResponse.Body.String(), batch.PublicID) {
 		t.Fatalf("list response = %d %s", listResponse.Code, listResponse.Body.String())
 	}
 	if !strings.Contains(listResponse.Body.String(), `"operator":"dev"`) || !strings.Contains(listResponse.Body.String(), `"workspace_ids":["workspace-api-upload"]`) {
 		t.Fatalf("list response omitted supplier/workspace metadata: %s", listResponse.Body.String())
 	}
 	detailResponse := httptest.NewRecorder()
-	server.Handler().ServeHTTP(detailResponse, httptest.NewRequest(http.MethodGet, "/admin/api/supply/uploads/"+created.Batch.PublicID, nil))
-	if detailResponse.Code != http.StatusOK || !strings.Contains(detailResponse.Body.String(), `"operator":"dev"`) || !strings.Contains(detailResponse.Body.String(), `"workspace_id":"workspace-api-upload"`) {
+	server.Handler().ServeHTTP(detailResponse, httptest.NewRequest(http.MethodGet, "/admin/api/supply/uploads/"+batch.PublicID, nil))
+	if detailResponse.Code != http.StatusOK || !strings.Contains(detailResponse.Body.String(), `"operator":"dev"`) || !strings.Contains(detailResponse.Body.String(), `"workspace_ids":["workspace-api-upload"]`) {
 		t.Fatalf("detail response omitted supplier/workspace metadata: %d %s", detailResponse.Code, detailResponse.Body.String())
+	}
+	itemsResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(itemsResponse, httptest.NewRequest(http.MethodGet, "/admin/api/supply/uploads/"+batch.PublicID+"/items?limit=50", nil))
+	if itemsResponse.Code != http.StatusOK || !strings.Contains(itemsResponse.Body.String(), `"workspace_id":"workspace-api-upload"`) {
+		t.Fatalf("items response omitted workspace metadata: %d %s", itemsResponse.Code, itemsResponse.Body.String())
+	}
+	for _, secret := range []string{"refresh-api-v1", "id-api-v1", "signature-fixture"} {
+		if strings.Contains(detailResponse.Body.String(), secret) || strings.Contains(itemsResponse.Body.String(), secret) {
+			t.Fatalf("detail/items response leaked credential %q", secret)
+		}
 	}
 	statsResponse := httptest.NewRecorder()
 	server.Handler().ServeHTTP(statsResponse, httptest.NewRequest(http.MethodGet, "/admin/api/supply/operators/stats", nil))

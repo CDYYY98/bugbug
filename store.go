@@ -78,6 +78,14 @@ func parseSub2SecretRef(secretRef string) (workspaceID, email string, err error)
 	return workspaceID, email, nil
 }
 
+func parseAnySub2SecretRef(secretRef string) (workspaceID, email string, err error) {
+	if isSub2VersionedSecretRef(secretRef) {
+		workspaceID, email, _, err = parseSub2VersionedSecretRef(secretRef)
+		return workspaceID, email, err
+	}
+	return parseSub2SecretRef(secretRef)
+}
+
 func validateSub2WorkspaceIDToken(workspaceID string) error {
 	if len(workspaceID) < 3 || len(workspaceID) > 128 {
 		return errors.New("secret_ref workspace_id is invalid")
@@ -1096,7 +1104,7 @@ func (s *Store) AuthorizedSub2AccountResultsBySecretRefs(ctx context.Context, se
 }
 
 func parseSub2WorkspaceSecretRef(secretRef string) (string, error) {
-	workspaceID, _, err := parseSub2SecretRef(secretRef)
+	workspaceID, _, err := parseAnySub2SecretRef(secretRef)
 	return workspaceID, err
 }
 

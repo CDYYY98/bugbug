@@ -69,16 +69,24 @@ Redis 是真实凭据仓；PostgreSQL 是批次、身份、库存、分配、订
 示例：
 
 ```bash
+COUNT=$(wc -l < team-sub2.ndjson)
+BYTES=$(wc -c < team-sub2.ndjson)
+SHA256=$(sha256sum team-sub2.ndjson | cut -d' ' -f1)
 curl -u '<operator>:<password>' \
-  -F 'file=@team-sub2.json;type=application/json' \
-  -F 'product_code=team_1h' \
-  -F 'service_expires_at=2026-08-01T12:00:00+08:00' \
-  https://<host>/admin/api/supply/uploads
+  -H 'Content-Type: application/x-ndjson' \
+  -H 'Idempotency-Key: operator-a-20260812-001' \
+  -H "X-Declared-Count: ${COUNT}" \
+  -H "X-Declared-Bytes: ${BYTES}" \
+  -H "X-Content-SHA256: ${SHA256}" \
+  --data-binary '@team-sub2.ndjson' \
+  'https://<host>/admin/api/supply/uploads?product_code=team_1h&service_expires_at=2026-08-12T12%3A00%3A00%2B08%3A00&source_filename=team-sub2.ndjson'
 ```
 
 `credentials.expires_at` 是凭据/JWT 到期时间，只进入 credential revision 元数据；它不是 Team 商品剩余服务时间。阶梯计费只使用运营人员显式提交的 `service_expires_at`。
 
-Admin `/admin/api/supply/uploads` 与 Supplier `/api/supplier/v1/uploads` 共用同一 dry-run 语义和响应字段：顶层返回 `dry_run`，batch 汇总计数表示预计结果；dry-run 不持久化批次，也不返回可查询的 detail items。两类接口的差别只在 scope、操作员隔离和 Supplier 详情的字段脱敏。
+Admin `/admin/api/supply/uploads` 与 Supplier `/api/supplier/v1/uploads` 共用同一异步
+NDJSON 入库协议；`dry_run` 已移除并返回 `supply_upload_dry_run_removed`。两类接口的差别
+只在 scope、操作员隔离和 Supplier 详情的字段脱敏。
 
 ### 2.3 workspace_id 解析和去重
 

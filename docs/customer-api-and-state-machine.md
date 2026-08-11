@@ -380,7 +380,7 @@ cancel_release
 | `GET` | `/admin/api/audit` | `200` | 运营审计事件 |
 | `POST` | `/admin/api/outbox/process` | `200` | 手动推进 commerce outbox |
 | `POST` | `/admin/api/inventory/seed` | `410` | 已停用；历史 `owned.invalid` 占位库存由 migration 013 隔离 |
-| `POST` | `/admin/api/supply/uploads` | `201` | multipart 上传真实 team-sub2；workspace 去重并进入 PG 可售库存 |
+| `POST` | `/admin/api/supply/uploads` | `202` | NDJSON 异步上传真实 team-sub2；按 `(workspace_id,email)` 去重并进入 PG 可售库存 |
 | `GET` | `/admin/api/supply/uploads` | `200` | 供货批次列表 |
 | `GET` | `/admin/api/supply/uploads/{id}` | `200` | 批次逐账号结果 |
 | `GET` | `/admin/api/supply/operators/stats` | `200` | 分操作员供货统计 |

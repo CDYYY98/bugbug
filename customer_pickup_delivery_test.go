@@ -87,6 +87,45 @@ func TestCustomerPickupTakeResultDoesNotSerializeArtifact(t *testing.T) {
 	}
 }
 
+func TestApplyCurrentPickupCredentialsReplacesOnlyMatchingDeliveredIdentity(t *testing.T) {
+	const workspaceID = "workspace-current-download"
+	const email = "current@example.test"
+	token := supplyUploadTestJWT(t, map[string]any{
+		"email":                       email,
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	oldAccount := json.RawMessage(`{"credentials":{"access_token":"old","email":"` + email + `"}}`)
+	currentAccount := json.RawMessage(`{"credentials":{"access_token":"` + token + `","refresh_token":"new-refresh","email":"` + email + `"}}`)
+	delivery := pickupSub2Delivery{
+		Document: Sub2Document{Accounts: []json.RawMessage{oldAccount}, Proxies: []any{}},
+		Items: []SupplyDeliveryItem{{
+			Ordinal:     1,
+			WorkspaceID: workspaceID,
+			Email:       email,
+			Sub2Account: oldAccount,
+		}},
+	}
+	secrets := []AuthorizedSub2Secret{{
+		WorkspaceID: workspaceID,
+		Email:       email,
+		Account:     currentAccount,
+	}}
+	if err := applyCurrentPickupCredentials(&delivery, secrets); err != nil {
+		t.Fatal(err)
+	}
+	if string(delivery.Document.Accounts[0]) != string(currentAccount) ||
+		string(delivery.Items[0].Sub2Account) != string(currentAccount) ||
+		!json.Valid(delivery.Payload) {
+		t.Fatalf("current credential was not applied: %#v", delivery)
+	}
+
+	mismatched := secrets
+	mismatched[0].Email = "other@example.test"
+	if err := applyCurrentPickupCredentials(&delivery, mismatched); err == nil {
+		t.Fatal("mismatched current credential was accepted")
+	}
+}
+
 func TestPickupPushRequestDigestNormalizesGroupOrder(t *testing.T) {
 	item := SupplyDeliveryItem{Sub2Account: json.RawMessage(`{"credentials":{"email":"a@example.test"}}`)}
 	left := CustomerHubAdapterConfig{GroupIDs: []int{8, 2}, AccountConcurrency: 30, UpdateExisting: true}

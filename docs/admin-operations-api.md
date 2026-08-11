@@ -52,7 +52,7 @@ HTML：
 | `GET` | `/admin/api/audit` | `200` | 运营审计 |
 | `POST` | `/admin/api/outbox/process` | `200` | 推进 commerce outbox |
 | `POST` | `/admin/api/inventory/seed` | `410` | 已停用；`owned.invalid` 占位库存无真实凭据，不可交付 |
-| `POST` | `/admin/api/supply/uploads` | `201` | 上传 team-sub2 JSON，按 `(workspace_id,email)` 去重并写入真实可售库存 |
+| `POST` | `/admin/api/supply/uploads` | `202` | 以 NDJSON 流创建异步 team-sub2 入库批次，按 `(workspace_id,email)` 去重 |
 | `GET` | `/admin/api/supply/uploads` | `200` | 最近 100 个供货批次 |
 | `GET` | `/admin/api/supply/uploads/{id}` | `200` | 批次与逐账号 inserted/updated/duplicate/rejected 明细 |
 | `GET` | `/admin/api/supply/operators/stats` | `200` | 按认证操作员统计批次和供货数量 |
@@ -119,23 +119,41 @@ Scope 规则：
 
 ### 2.3 真实 Sub2 供货
 
-`POST /admin/api/supply/uploads` 使用 `multipart/form-data`：
+`POST /admin/api/supply/uploads` 使用 `application/x-ndjson` 流。原始
+`{"accounts":[...]}` 导出文件必须由调用方逐账号转换为一行一个 JSON object；
+仓库中的 `examples/supplier_bulk_upload.py` 已执行该转换。
 
-| 字段 | 规则 |
+| 请求项 | 规则 |
 |---|---|
-| `file` | 必填 team-sub2 JSON；非空且不超过 64 MiB；`accounts` 为 1–10000 条，至少支持 3000 条/批 |
-| `product_code` | 必填；商品必须 enabled 且 `fulfillment_kind=sub2_bundle_v1` |
-| `service_expires_at` | 必填 Team 实际到期时间；必须晚于当前时间；RFC3339 或 `YYYY-MM-DDTHH:mm` |
+| Body | 必填 NDJSON；每行一个 team-sub2 account object；1–10000 条，最多 256 MiB |
+| `Content-Type` | 必须为 `application/x-ndjson` |
+| `Idempotency-Key` | 必填；同 key、同元数据和同正文返回原批次；同 key、不同请求返回 `409` |
+| `X-Declared-Count` | 必填；声明行数，必须与实际行数一致 |
+| `X-Declared-Bytes` | 必填；声明原始 body 字节数，必须与实际字节数一致 |
+| `X-Content-SHA256` | 必填；小写十六进制 body SHA-256 |
+| `product_code` query | 必填；商品必须 enabled 且 `fulfillment_kind=sub2_bundle_v1` |
+| `service_expires_at` query | 必填 Team 实际到期时间；必须晚于当前时间；RFC3339 或 `YYYY-MM-DDTHH:mm` |
+| `source_filename` query | 建议传入；仅作安全审计元数据 |
 
 `workspace_id` 只从 `credentials.access_token` JWT payload 的 `https://api.openai.com/auth.chatgpt_account_id` 提取。`credentials.organization_id` **禁止**替代 workspace；邮箱取 `credentials.email` 并归一化为 `lower(trim)`。身份和文件内去重键均为 `(workspace_id,email)`。
 
-操作员归属来自已认证 `AdminActor.Username`，响应字段统一为 `operator_username`，不读取客户端提交的姓名。批次响应含 `batch_id/operator_username/workspace_ids/product_code/source_filename/source_sha256/service_expires_at/total/inserted/updated/duplicates/rejected/timestamps`；详情含逐条 workspace、状态、拒绝原因和单向 credential fingerprint，绝不返回 Token 或原始 account JSON。
+成功创建返回 `202`、`Location` 和初始 batch。调用方必须轮询
+`GET /admin/api/supply/uploads/{id}`，直到 `completed`、
+`completed_with_rejections` 或 `failed`。`429` 会返回 `Retry-After`，调用方应以同一
+Idempotency-Key 重试。操作员归属来自已认证 `AdminActor.Username`，响应字段统一为
+`operator_username`，不读取客户端提交的姓名。批次响应含
+`batch_id/operator_username/workspace_ids/product_code/source_filename/source_sha256/service_expires_at/total/inserted/updated/duplicates/rejected/timestamps`；
+详情含逐条 workspace、状态、拒绝原因和单向 credential fingerprint，绝不返回 Token
+或原始 account JSON。
 
 权限：`POST /admin/api/supply/uploads` 要求 `operator` 或更高角色；`GET` 批次列表、详情和统计允许 `viewer` 或更高角色。只有 `admin` 能查看全部操作员；`operator`、`finance`、`viewer` 的列表、详情和统计都按自己的 `operator_username` 过滤，猜测他人批次 ID 返回不泄露归属的 `404`。
 
 管理台入口：`/admin/` → **账号供货 / 记录**；左侧上传 team-sub2，右侧查看允许范围内的操作员统计，下方“上传批次”展示供货员、`workspace_id` 和逐账号安全明细。
 
-真实 account object 以 AES-GCM 密文保存在 Redis；PostgreSQL 的 `supply_credential_revisions.secret_ref` 保存 `redis:sub2:workspace:<workspace_id>:email:<email_normalized>`。上传、库存、真实交付和并发约束详见 `docs/supply-upload-and-delivery.md`。
+真实 account object 以 AES-GCM 密文保存在 Redis；并行入库使用不可变版本引用
+`redis:sub2:v1:<workspace-token>:<email-token>:<credential-fingerprint>`，读取端仍兼容历史
+`redis:sub2:workspace:<workspace_id>:email:<email_normalized>` 引用。上传、库存、真实交付和
+并发约束详见 `docs/supply-upload-and-delivery.md`。
 
 ### 2.4 账号健康与售后
 

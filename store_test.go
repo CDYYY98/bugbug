@@ -22,6 +22,24 @@ func openTestStore(t *testing.T) *Store {
 	return store
 }
 
+func TestParseAnySub2SecretRefSupportsLegacyAndVersionedRefs(t *testing.T) {
+	const workspaceID = "workspace-versioned"
+	const email = "person@example.test"
+	const fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for name, secretRef := range map[string]string{
+		"legacy":    sub2PersonSecretRef(workspaceID, email),
+		"versioned": sub2VersionedSecretRef(workspaceID, email, fingerprint),
+	} {
+		gotWorkspace, gotEmail, err := parseAnySub2SecretRef(secretRef)
+		if err != nil {
+			t.Fatalf("%s ref: %v", name, err)
+		}
+		if gotWorkspace != workspaceID || gotEmail != email {
+			t.Fatalf("%s ref parsed as %q/%q", name, gotWorkspace, gotEmail)
+		}
+	}
+}
+
 func TestStoreEncryptsSensitiveValues(t *testing.T) {
 	store := openTestStore(t)
 	defer store.Close()

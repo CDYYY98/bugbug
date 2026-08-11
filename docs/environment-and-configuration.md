@@ -25,6 +25,7 @@
 | `CODEXFLOW_R2_SECRET_ACCESS_KEY` | R2 | 无 | secret |
 | `CODEXFLOW_ARTIFACT_KEY_ID` | R2 加解密 | 无 | 密钥版本 id |
 | `CODEXFLOW_ARTIFACT_KEY` | R2 加解密 | 无 | 32-byte key 的 base64/编码材料 |
+| `CODEXFLOW_HUB_LIVE_PUSH` | 客户 Hub 外部写入 | 空（关闭） | 仅值为 `1` 时允许真实 Hub validate/import/propagate；还需客户 Hub 自身 `live_push_enabled=true` |
 | `CODEXFLOW_TEST_DATABASE_URL` | 仅测试 | 无 | 集成测试；生产勿设 |
 | `CODEXFLOW_SMTP_ENABLED` | 邮箱 OTP/到货信 | 空 | `1` 启用发信 |
 | `CODEXFLOW_SMTP_HOST` | SMTP | 空 | 如 `smtp.resend.com` |
@@ -71,7 +72,7 @@
 
 - 存：账号池、代理、join/team-auth 任务、结果、日志，以及运营上传的真实 Sub2 account object
 - 敏感字段：AES-GCM；密钥来自 `CODEXFLOW_MASTER_KEY` 或 `runs/go/.master-key`
-- Sub2 逻辑引用：`redis:sub2:workspace:<workspace_id>`；实际 Redis key 还带 `CODEXFLOW_REDIS_PREFIX`
+- Sub2 逻辑引用：`redis:sub2:workspace:<workspace_id>:email:<email_normalized>`；迁移窗口可只读回落旧纯 WS ref；实际 Redis key 还带 `CODEXFLOW_REDIS_PREFIX`
 - **不是**客户余额/订单/库存状态真相源；这些仍在 PostgreSQL
 - 生产多实例必须使用相同 Redis、相同 prefix 和相同 `CODEXFLOW_MASTER_KEY`，否则上传节点写入的账号无法被 take 节点解密
 
@@ -109,6 +110,14 @@ CODEXFLOW_ARTIFACT_KEY=<32-byte material>
 未配置 R2 时，订单 `take` 仍以 `storage_state=inline` 返回真实 artifact。配置完整 R2 + 32-byte artifact key 后，take 写 `pending` outbox，随后上传 AES-GCM 密文并转为 `ready`；Sub2 下载格式/文件名为 `sub2_bundle_v1` / `sub2.json`，预签名链接有效期 1 小时。
 
 R2 只改变下载存储方式，不改变 PostgreSQL 结算幂等性。上传到 R2 的对象也不得以明文形式进入访问日志或对象元数据。
+
+### 3.5 teampro、Hub 门闩与大批请求
+
+- teampro 首供 + 售后使用 `scope=admin + role=operator` 的 Admin API Key，并固定绑定首次供货的 `operator_username`；普通外部供货默认使用 `scope=supplier`。
+- Key 不写入本服务 `.env`；应保存在 teampro 的受控 secret store。轮换顺序为“同绑定新 Key → Probe → 滚动切流 → 撤销旧 Key”，详见 `knowledge/supply-identity-ttl/11-teampro-supply-contract.md`。
+- `CODEXFLOW_HUB_LIVE_PUSH` 默认关闭。只有已授权联调才设为 `1`；关闭时 propagate 返回明确阻断，不得把它当随机重试错误。
+- 应用接受最大 64 MiB upload 文件，并为 multipart framing 预留额外 request 空间。反向代理建议 `client_max_body_size 66m`、upload/scan 读写超时至少 120 秒。
+- 若有 CDN/WAF/LB，必须逐层同步 body 和 timeout；生产开启 teampro Live 前先完成 3000 账号 HTTP 验收。
 
 ---
 
@@ -153,5 +162,5 @@ go test ./...
 
 1. 新增 env 必须改本文件 + `operations-deployment-boundaries.md`（若影响发布）。
 2. 密钥只出现在 600 文件；文档用占位符。
-3. 轮换 R2/Admin 后做：`401/200` 路由烟测 +（如适用）`-verify-r2`。
+3. 轮换 R2/Admin 后做：`401/200` 路由烟测 +（如适用）`-verify-r2`。teampro Admin Key 必须先 Probe 和切流，最后才撤销旧 Key。
 4. 禁止把 `.env` 提交 git 或贴进 issue。

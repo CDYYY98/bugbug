@@ -10,7 +10,121 @@ import (
 	"time"
 )
 
-const maxSupplyUploadBytes = 16 << 20
+const (
+	// maxSupplyUploadBytes remains the file payload limit used by callers and
+	// tests. The HTTP body gets a separate allowance for multipart boundaries
+	// and form fields so a full 64 MiB file is not rejected by framing overhead.
+	maxSupplyUploadBytes                = maxSupplyUploadPayloadBytes
+	maxSupplyUploadRequestBytes         = maxSupplyUploadPayloadBytes + 1<<20
+	maxSupplyUploadMultipartMemoryBytes = 8 << 20
+
+	supplyUploadCodePayloadTooLarge  = "supply_upload_payload_too_large"
+	supplyUploadCodeTooManyAccounts  = "supply_upload_account_limit_exceeded"
+	supplyUploadCodeOperatorMismatch = "supply_upload_operator_mismatch"
+)
+
+type supplyUploadMultipartLimits struct {
+	payloadBytes int64
+	requestBytes int64
+	memoryBytes  int64
+}
+
+var defaultSupplyUploadMultipartLimits = supplyUploadMultipartLimits{
+	payloadBytes: maxSupplyUploadPayloadBytes,
+	requestBytes: maxSupplyUploadRequestBytes,
+	memoryBytes:  maxSupplyUploadMultipartMemoryBytes,
+}
+
+func parseSupplyUploadHTTPRequest(w http.ResponseWriter, r *http.Request, now time.Time) (SupplyUploadInput, error) {
+	return parseSupplyUploadHTTPRequestWithLimits(w, r, now, defaultSupplyUploadMultipartLimits)
+}
+
+func parseSupplyUploadHTTPRequestWithLimits(w http.ResponseWriter, r *http.Request, now time.Time, limits supplyUploadMultipartLimits) (SupplyUploadInput, error) {
+	if r == nil || r.Body == nil {
+		return SupplyUploadInput{}, errors.New("supply upload multipart form is required")
+	}
+	if limits.payloadBytes <= 0 || limits.requestBytes <= limits.payloadBytes || limits.memoryBytes <= 0 {
+		return SupplyUploadInput{}, errors.New("supply upload limits are invalid")
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, limits.requestBytes)
+	if err := r.ParseMultipartForm(limits.memoryBytes); err != nil {
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			return SupplyUploadInput{}, ErrSupplyUploadPayloadTooLarge
+		}
+		return SupplyUploadInput{}, errors.New("supply upload multipart form is invalid")
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		return SupplyUploadInput{}, errors.New("file is required and must be a team-sub2 JSON export")
+	}
+	defer file.Close()
+	payload, err := io.ReadAll(io.LimitReader(file, limits.payloadBytes+1))
+	if err != nil {
+		return SupplyUploadInput{}, errors.New("read uploaded file failed")
+	}
+	if len(payload) == 0 {
+		return SupplyUploadInput{}, errors.New("uploaded file is empty")
+	}
+	if int64(len(payload)) > limits.payloadBytes {
+		return SupplyUploadInput{}, ErrSupplyUploadPayloadTooLarge
+	}
+
+	serviceExpiresAt, err := parseSupplyServiceExpiry(r.FormValue("service_expires_at"), now)
+	if err != nil {
+		return SupplyUploadInput{}, err
+	}
+	productCode := strings.ToLower(strings.TrimSpace(r.FormValue("product_code")))
+	if productCode == "" || len(productCode) > 80 {
+		return SupplyUploadInput{}, errors.New("product_code is required")
+	}
+	items, err := ParseTeamSub2Upload(payload)
+	if err != nil {
+		return SupplyUploadInput{}, err
+	}
+
+	dryRunForm := strings.TrimSpace(r.FormValue("dry_run"))
+	dryRunQuery := strings.TrimSpace(r.URL.Query().Get("dry_run"))
+	dryRun := dryRunForm == "1" || strings.EqualFold(dryRunForm, "true") ||
+		dryRunQuery == "1" || strings.EqualFold(dryRunQuery, "true")
+	digest := sha256.Sum256(payload)
+	return SupplyUploadInput{
+		ProductCode:      productCode,
+		SourceFilename:   header.Filename,
+		SourceSHA256:     fmt.Sprintf("%x", digest[:]),
+		ServiceExpiresAt: serviceExpiresAt,
+		Payload:          payload,
+		DryRun:           dryRun,
+		parsedItems:      items,
+	}, nil
+}
+
+func writeSupplyUploadClientError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrSupplyUploadPayloadTooLarge):
+		writeJSON(w, map[string]string{
+			"error": ErrSupplyUploadPayloadTooLarge.Error(),
+			"code":  supplyUploadCodePayloadTooLarge,
+		}, http.StatusRequestEntityTooLarge)
+	case errors.Is(err, ErrSupplyUploadTooManyAccounts):
+		writeJSON(w, map[string]string{
+			"error": ErrSupplyUploadTooManyAccounts.Error(),
+			"code":  supplyUploadCodeTooManyAccounts,
+		}, http.StatusBadRequest)
+	case errors.Is(err, ErrSupplyUploadOperatorMismatch):
+		writeJSON(w, map[string]string{
+			"error": ErrSupplyUploadOperatorMismatch.Error(),
+			"code":  supplyUploadCodeOperatorMismatch,
+		}, http.StatusForbidden)
+	default:
+		writeError(w, err, http.StatusBadRequest)
+	}
+}
 
 func (s *Server) adminCreateSupplyUpload(w http.ResponseWriter, r *http.Request) {
 	actor, ok := s.adminActor(w, r)
@@ -21,57 +135,19 @@ func (s *Server) adminCreateSupplyUpload(w http.ResponseWriter, r *http.Request)
 		writeError(w, errors.New("当前操作员没有账号供货权限"), http.StatusForbidden)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxSupplyUploadBytes)
-	if err := r.ParseMultipartForm(maxSupplyUploadBytes); err != nil {
-		var maxBytesError *http.MaxBytesError
-		if errors.As(err, &maxBytesError) {
-			writeError(w, errors.New("上传文件不能超过 16 MiB"), http.StatusRequestEntityTooLarge)
-			return
-		}
-		writeError(w, errors.New("上传表单过大或格式无效"), http.StatusBadRequest)
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	file, header, err := r.FormFile("file")
+	now := time.Now()
+	input, err := parseSupplyUploadHTTPRequest(w, r, now)
 	if err != nil {
-		writeError(w, errors.New("file 是必填的 team-sub2 JSON 文件"), http.StatusBadRequest)
+		writeSupplyUploadClientError(w, err)
 		return
 	}
-	defer file.Close()
-	payload, err := io.ReadAll(io.LimitReader(file, maxSupplyUploadBytes+1))
-	if err != nil {
-		writeError(w, errors.New("读取上传文件失败"), http.StatusBadRequest)
-		return
-	}
-	if len(payload) == 0 || len(payload) > maxSupplyUploadBytes {
-		writeError(w, errors.New("上传文件必须非空且不超过 16 MiB"), http.StatusBadRequest)
-		return
-	}
-	serviceExpiresAt, err := parseSupplyServiceExpiry(r.FormValue("service_expires_at"), time.Now())
-	if err != nil {
-		writeError(w, err, http.StatusBadRequest)
-		return
-	}
-	digest := sha256.Sum256(payload)
-	dryRun := strings.EqualFold(strings.TrimSpace(r.FormValue("dry_run")), "true") ||
-		r.FormValue("dry_run") == "1" ||
-		r.URL.Query().Get("dry_run") == "1"
-	batch, err := s.customers.ImportSupplyUpload(r.Context(), s.store, actor, SupplyUploadInput{
-		ProductCode:      r.FormValue("product_code"),
-		SourceFilename:   header.Filename,
-		SourceSHA256:     fmt.Sprintf("%x", digest[:]),
-		ServiceExpiresAt: serviceExpiresAt,
-		Payload:          payload,
-		DryRun:           dryRun,
-	}, time.Now())
+	batch, err := s.customers.ImportSupplyUpload(r.Context(), s.store, actor, input, now)
 	if errors.Is(err, ErrAdminForbidden) {
 		writeError(w, errors.New("当前操作员没有账号供货权限"), http.StatusForbidden)
 		return
 	}
 	if errors.Is(err, ErrSupplyUploadInvalidInput) {
-		writeError(w, err, http.StatusBadRequest)
+		writeSupplyUploadClientError(w, err)
 		return
 	}
 	if err != nil {
@@ -79,10 +155,10 @@ func (s *Server) adminCreateSupplyUpload(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	status := http.StatusCreated
-	if dryRun {
+	if input.DryRun {
 		status = http.StatusOK
 	}
-	writeJSON(w, map[string]any{"batch": batch, "dry_run": dryRun}, status)
+	writeJSON(w, map[string]any{"batch": batch, "dry_run": input.DryRun}, status)
 }
 
 func (s *Server) adminListSupplyUploads(w http.ResponseWriter, r *http.Request) {

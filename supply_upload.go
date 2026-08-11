@@ -23,11 +23,16 @@ const (
 	supplyUploadStatusDuplicate = "duplicate"
 	supplyUploadStatusRejected  = "rejected"
 
-	maxSupplyUploadPayloadBytes = 16 << 20
+	maxSupplyUploadPayloadBytes = 64 << 20
 	maxSupplyUploadAccounts     = 10000
 )
 
-var ErrSupplyUploadInvalidInput = errors.New("supply upload input is invalid")
+var (
+	ErrSupplyUploadInvalidInput     = errors.New("supply upload input is invalid")
+	ErrSupplyUploadPayloadTooLarge  = errors.New("team-sub2 upload exceeds 64 MiB")
+	ErrSupplyUploadTooManyAccounts  = errors.New("team-sub2 upload contains more than 10000 accounts")
+	ErrSupplyUploadOperatorMismatch = errors.New("supply upload operator does not own account")
+)
 
 type supplyUploadInputError struct {
 	err error
@@ -39,6 +44,10 @@ func (err supplyUploadInputError) Error() string {
 
 func (err supplyUploadInputError) Unwrap() error {
 	return ErrSupplyUploadInvalidInput
+}
+
+func (err supplyUploadInputError) Is(target error) bool {
+	return target == ErrSupplyUploadInvalidInput || errors.Is(err.err, target)
 }
 
 func invalidSupplyUploadInput(err error) error {
@@ -55,6 +64,7 @@ type SupplyUploadInput struct {
 	ServiceExpiresAt time.Time
 	Payload          []byte
 	DryRun           bool
+	parsedItems      []SupplyUploadAccountCandidate
 }
 
 type SupplyUploadBatch struct {
@@ -174,7 +184,7 @@ func ParseTeamSub2Upload(payload []byte) ([]SupplyUploadAccountCandidate, error)
 		return nil, errors.New("team-sub2 upload is empty")
 	}
 	if len(payload) > maxSupplyUploadPayloadBytes {
-		return nil, fmt.Errorf("team-sub2 upload exceeds %d bytes", maxSupplyUploadPayloadBytes)
+		return nil, ErrSupplyUploadPayloadTooLarge
 	}
 	var envelope struct {
 		Accounts []json.RawMessage `json:"accounts"`
@@ -186,7 +196,7 @@ func ParseTeamSub2Upload(payload []byte) ([]SupplyUploadAccountCandidate, error)
 		return nil, errors.New("team-sub2 JSON must contain a non-empty accounts array")
 	}
 	if len(envelope.Accounts) > maxSupplyUploadAccounts {
-		return nil, fmt.Errorf("team-sub2 upload contains more than %d accounts", maxSupplyUploadAccounts)
+		return nil, ErrSupplyUploadTooManyAccounts
 	}
 
 	items := make([]SupplyUploadAccountCandidate, 0, len(envelope.Accounts))
@@ -353,9 +363,13 @@ func (repository *CustomerRepository) ImportSupplyUpload(ctx context.Context, st
 	if !input.ServiceExpiresAt.After(now) {
 		return SupplyUploadBatch{}, invalidSupplyUploadInput(errors.New("service_expires_at must be in the future"))
 	}
-	items, err := ParseTeamSub2Upload(input.Payload)
-	if err != nil {
-		return SupplyUploadBatch{}, invalidSupplyUploadInput(err)
+	items := input.parsedItems
+	if items == nil {
+		var err error
+		items, err = ParseTeamSub2Upload(input.Payload)
+		if err != nil {
+			return SupplyUploadBatch{}, invalidSupplyUploadInput(err)
+		}
 	}
 
 	payloadDigest := sha256.Sum256(input.Payload)
@@ -548,15 +562,44 @@ func (repository *CustomerRepository) ensureSupplyUploadIdentityOwner(ctx contex
 		ORDER BY batch.created_at, item.created_at, item.item_index
 		LIMIT 1`, identityID).Scan(&owner)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrAdminForbidden
+		return ErrSupplyUploadOperatorMismatch
 	}
 	if err != nil {
 		return fmt.Errorf("load identity upload owner: %w", err)
 	}
-	if strings.ToLower(strings.TrimSpace(owner)) != strings.ToLower(strings.TrimSpace(operator)) {
-		return ErrAdminForbidden
+	if !supplyUploadOwnerMatches(owner, operator) {
+		return ErrSupplyUploadOperatorMismatch
 	}
 	return nil
+}
+
+func supplyUploadOwnerMatches(owner, operator string) bool {
+	owner = strings.ToLower(strings.TrimSpace(owner))
+	operator = strings.ToLower(strings.TrimSpace(operator))
+	return owner != "" && operator != "" && owner == operator
+}
+
+type supplyUploadDryRunIdentityState struct {
+	exists      bool
+	owner       string
+	fingerprint string
+}
+
+func applySupplyUploadDryRunState(state *supplyUploadDryRunIdentityState, operator, fingerprint string) string {
+	if !state.exists {
+		state.exists = true
+		state.owner = strings.ToLower(strings.TrimSpace(operator))
+		state.fingerprint = fingerprint
+		return supplyUploadStatusInserted
+	}
+	if !supplyUploadOwnerMatches(state.owner, operator) {
+		return supplyUploadStatusRejected
+	}
+	if state.fingerprint == fingerprint {
+		return supplyUploadStatusDuplicate
+	}
+	state.fingerprint = fingerprint
+	return supplyUploadStatusUpdated
 }
 
 func (repository *CustomerRepository) importSupplyUploadAccount(ctx context.Context, tx pgx.Tx, store *Store, batch SupplyUploadBatch, item SupplyUploadAccountCandidate, now time.Time) (supplyUploadImportResult, error) {
@@ -684,6 +727,7 @@ func (repository *CustomerRepository) dryRunSupplyUpload(ctx context.Context, pr
 		UpdatedAt:        now,
 	}
 	seenWorkspaceIDs := make(map[string]struct{}, len(items))
+	virtualIdentities := make(map[string]*supplyUploadDryRunIdentityState, len(items))
 	for _, item := range items {
 		batch.Total++
 		if item.RejectReason != "" {
@@ -698,47 +742,56 @@ func (repository *CustomerRepository) dryRunSupplyUpload(ctx context.Context, pr
 				batch.WorkspaceIDs = append(batch.WorkspaceIDs, workspaceID)
 			}
 		}
-		var identityID, owner string
-		err := repository.database.pool.QueryRow(ctx, `
-			SELECT identity.id, ownership.operator_username
-			FROM supply_identities identity
-			JOIN LATERAL (
-			    SELECT batch.operator_username
-			    FROM supply_upload_items item
-			    JOIN supply_upload_batches batch ON batch.id = item.batch_id
-			    WHERE item.identity_id = identity.id AND item.status = 'inserted'
-			    ORDER BY batch.created_at, item.created_at, item.item_index
-			    LIMIT 1
-			) ownership ON TRUE
-			WHERE identity.workspace_external_id = $1
-			  AND identity.canonical_email_normalized = $2
-			  AND identity.status <> 'retired'`, workspaceID, email).Scan(&identityID, &owner)
-		if errors.Is(err, pgx.ErrNoRows) {
+		identityKey := supplyIdentityLockKey(workspaceID, email)
+		state := virtualIdentities[identityKey]
+		if state == nil {
+			state = &supplyUploadDryRunIdentityState{}
+			var identityID, owner string
+			err := repository.database.pool.QueryRow(ctx, `
+				SELECT identity.id, COALESCE(ownership.operator_username, '')
+				FROM supply_identities identity
+				LEFT JOIN LATERAL (
+				    SELECT batch.operator_username
+				    FROM supply_upload_items item
+				    JOIN supply_upload_batches batch ON batch.id = item.batch_id
+				    WHERE item.identity_id = identity.id AND item.status = 'inserted'
+				    ORDER BY batch.created_at, item.created_at, item.item_index
+				    LIMIT 1
+				) ownership ON TRUE
+				WHERE identity.workspace_external_id = $1
+				  AND identity.canonical_email_normalized = $2
+				  AND identity.status <> 'retired'`, workspaceID, email).Scan(&identityID, &owner)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return SupplyUploadBatch{}, fmt.Errorf("dry-run load identity: %w", err)
+			}
+			if err == nil {
+				state.exists = true
+				state.owner = owner
+				if supplyUploadOwnerMatches(owner, operator) {
+					if err := repository.database.pool.QueryRow(ctx, `
+						SELECT COALESCE((
+							SELECT fingerprint
+							FROM supply_credential_revisions
+							WHERE identity_id = $1 AND kind = 'session' AND revoked_at IS NULL
+							ORDER BY observed_at DESC, created_at DESC
+							LIMIT 1
+						), '')`, identityID).Scan(&state.fingerprint); err != nil {
+						return SupplyUploadBatch{}, fmt.Errorf("dry-run load fingerprint: %w", err)
+					}
+				}
+			}
+			virtualIdentities[identityKey] = state
+		}
+
+		switch applySupplyUploadDryRunState(state, operator, item.CredentialFingerprint) {
+		case supplyUploadStatusInserted:
 			batch.Inserted++
-			continue
-		}
-		if err != nil {
-			return SupplyUploadBatch{}, fmt.Errorf("dry-run load identity: %w", err)
-		}
-		if strings.ToLower(strings.TrimSpace(owner)) != strings.ToLower(strings.TrimSpace(operator)) {
-			batch.Inserted++
-			continue
-		}
-		var fingerprint string
-		if err := repository.database.pool.QueryRow(ctx, `
-			SELECT COALESCE((
-				SELECT fingerprint
-				FROM supply_credential_revisions
-				WHERE identity_id = $1 AND kind = 'session' AND revoked_at IS NULL
-				ORDER BY observed_at DESC, created_at DESC
-				LIMIT 1
-			), '')`, identityID).Scan(&fingerprint); err != nil {
-			return SupplyUploadBatch{}, fmt.Errorf("dry-run load fingerprint: %w", err)
-		}
-		if fingerprint == item.CredentialFingerprint {
-			batch.Duplicates++
-		} else {
+		case supplyUploadStatusUpdated:
 			batch.Updated++
+		case supplyUploadStatusDuplicate:
+			batch.Duplicates++
+		case supplyUploadStatusRejected:
+			batch.Rejected++
 		}
 	}
 	return batch, nil

@@ -3,6 +3,8 @@
 > 日期：2026-08-11  
 > 主机：extract `/www/wwwroot/codexflow`  
 > 分支：`feat/supply-identity-email-ttl`
+>
+> 本页“已执行/冒烟”只证明 026/027 身份与 TTL 版本曾部署。teampro 批量/请求兼容收口属于后续 PR，**尚不能据此认定生产已部署**；必须核对新 build SHA 并重新跑本页验收。
 
 ## 已执行
 
@@ -35,7 +37,10 @@
 | uploads | 支持 `dry_run=1` / form `dry_run=true` |
 | exists | `GET|POST /admin/api/supply/accounts/exists` |
 | 售后 PUT | `PUT /admin/api/supply/accounts/{workspace_id}/credentials?email=` |
-| scan/propagate | body 可 `targets:[{workspace_id,email}]`；仅 `workspace_ids` = 该 WS 下全部账号；批上限按账号数 ≤50 |
+| scan/propagate | 本 PR 目标：支持 `targets`、`workspace_ids + email`、仅 `workspace_ids` 三种请求；scan / propagate / resolve 上限统一为 5000 账号；需部署新 build 后验收 |
+| uploads 容量 | 本 PR 目标：单文件 64 MiB、至少 3000 账号、逐邮箱 items 完整；需部署新 build 后验收 |
+
+完整的待部署验收、Key 轮换与回滚步骤见 [11-teampro-supply-contract.md](11-teampro-supply-contract.md)。
 
 ## 审计修复回传（同分支后续提交）
 

@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
+
+const manualSupplyAccountPropagationWorkers = 12
 
 type SupplyAccountPropagationResult struct {
 	WorkspaceID string `json:"workspace_id"`
@@ -57,25 +60,61 @@ func (repository *CustomerRepository) PropagateSupplyAccountCredentialsLoaded(ct
 	if repository.store == nil {
 		return nil, errors.New("credential store is not initialized")
 	}
-	if _, err := repository.syncDeliveryWarranties(ctx, now); err != nil {
+	clock := newManualSupplyAccountClock(now)
+	if _, err := repository.syncDeliveryWarranties(ctx, clock()); err != nil {
 		return nil, fmt.Errorf("sync delivery warranties before propagation: %w", err)
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
-	results := make([]SupplyAccountPropagationResult, 0, len(accounts))
-	var propagationErrors []error
-	for _, account := range accounts {
-		result, propagateErr := repository.propagateSupplyAccount(ctx, actor, account, now, client)
-		results = append(results, result)
-		if propagateErr != nil {
-			propagationErrors = append(propagationErrors, fmt.Errorf("workspace %s email %s: %w", account.WorkspaceID, account.Email, propagateErr))
-		}
+	return runManualSupplyAccountPropagations(accounts, manualSupplyAccountPropagationWorkers, clock, func(account centralSupplyAccount, jobNow time.Time) (SupplyAccountPropagationResult, error) {
+		return repository.propagateSupplyAccount(ctx, actor, account, jobNow, clock, client)
+	})
+}
+
+func runManualSupplyAccountPropagations(accounts []centralSupplyAccount, workerLimit int, clock manualSupplyAccountClock, propagate func(centralSupplyAccount, time.Time) (SupplyAccountPropagationResult, error)) ([]SupplyAccountPropagationResult, error) {
+	results := make([]SupplyAccountPropagationResult, len(accounts))
+	propagationErrors := make([]error, len(accounts))
+	jobs := make(chan int, len(accounts))
+	for index := range accounts {
+		jobs <- index
 	}
+	close(jobs)
+
+	workerCount := workerLimit
+	if workerCount < 1 {
+		workerCount = 1
+	}
+	if len(accounts) < workerCount {
+		workerCount = len(accounts)
+	}
+	var wait sync.WaitGroup
+	wait.Add(workerCount)
+	for worker := 0; worker < workerCount; worker++ {
+		go func() {
+			defer wait.Done()
+			for index := range jobs {
+				account := accounts[index]
+				jobNow := time.Now().UTC()
+				if clock != nil {
+					jobNow = clock()
+				}
+				result, propagateErr := propagate(account, jobNow)
+				results[index] = result
+				if propagateErr != nil {
+					propagationErrors[index] = fmt.Errorf("workspace %s email %s: %w", account.WorkspaceID, account.Email, propagateErr)
+				}
+			}
+		}()
+	}
+	wait.Wait()
 	return results, errors.Join(propagationErrors...)
 }
 
-func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context, actor AdminActor, account centralSupplyAccount, now time.Time, client *http.Client) (SupplyAccountPropagationResult, error) {
+func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context, actor AdminActor, account centralSupplyAccount, jobNow time.Time, clock manualSupplyAccountClock, client *http.Client) (SupplyAccountPropagationResult, error) {
+	if clock == nil {
+		clock = newManualSupplyAccountClock(jobNow)
+	}
 	result := SupplyAccountPropagationResult{WorkspaceID: account.WorkspaceID, Email: account.Email, State: "unauthorized"}
 	connection, err := repository.database.pool.Acquire(ctx)
 	if err != nil {
@@ -128,18 +167,18 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 	}
 	credentialJSON, parsedFingerprint, _, err := parseManualSub2Credential(secrets[0].Account, email, account.WorkspaceID)
 	if err != nil {
-		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", "stored credential identity is invalid", now, false)
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", "stored credential identity is invalid", clock(), false)
 		result.State = "manual_review"
 		result.Message = "stored credential identity is invalid"
 		return result, err
 	}
 	if parsedFingerprint != fingerprint {
-		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", "credential fingerprint does not match PostgreSQL revision", now, false)
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", "credential fingerprint does not match PostgreSQL revision", clock(), false)
 		result.State = "manual_review"
 		result.Message = "credential fingerprint mismatch"
 		return result, errors.New("credential fingerprint mismatch")
 	}
-	targets, err := repository.loadSupplyAccountPropagationTargets(ctx, account.IdentityID, now)
+	targets, err := repository.loadSupplyAccountPropagationTargets(ctx, account.IdentityID, clock())
 	if err != nil {
 		return result, err
 	}
@@ -155,7 +194,7 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 	targetErrors := make([]error, 0)
 	for _, target := range targets {
 		idempotencyKey := "credential-propagation:" + target.DeliveryItemID + ":" + fingerprint
-		attempt, existingState, err := repository.prepareSupplyAccountPropagation(ctx, actor, account, target, fingerprint, idempotencyKey, now)
+		attempt, existingState, err := repository.prepareSupplyAccountPropagation(ctx, actor, account, target, fingerprint, idempotencyKey, clock())
 		if err != nil {
 			result.Failed++
 			targetErrors = append(targetErrors, fmt.Errorf("Hub %s prepare: %w", target.Config.HubID, err))
@@ -172,7 +211,7 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 		if err != nil {
 			result.Failed++
 			targetErrors = append(targetErrors, fmt.Errorf("Hub %s adapter: %w", target.Config.HubID, err))
-			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "failed", "", 0, err.Error(), now)
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "failed", "", 0, err.Error(), clock())
 			continue
 		}
 		hubAccount, err := adapter.MatchSub2Account(ctx, target.Email, target.WorkspaceID)
@@ -186,8 +225,9 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 			} else {
 				manualReview = true
 			}
-			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, "", 0, redactedMessage, now)
-			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, mapPropagationWarrantyState(state), target.HubAccountID, redactedMessage, 0, now.Add(deliveryWarrantyPollInterval), now, false)
+			failedAt := clock()
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, "", 0, redactedMessage, failedAt)
+			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, mapPropagationWarrantyState(state), target.HubAccountID, redactedMessage, 0, failedAt.Add(deliveryWarrantyPollInterval), failedAt, false)
 			continue
 		}
 		hubAccountID := strconv.FormatInt(hubAccount.ID, 10)
@@ -199,15 +239,16 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 			if errors.Is(err, ErrSupplyOperationUncertain) {
 				state = "uncertain"
 			}
-			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, hubAccountID, 0, redactedMessage, now)
-			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, "retry_wait", hubAccountID, redactedMessage, 0, now.Add(deliveryWarrantyPollInterval), now, false)
+			failedAt := clock()
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, hubAccountID, 0, redactedMessage, failedAt)
+			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, "retry_wait", hubAccountID, redactedMessage, 0, failedAt.Add(deliveryWarrantyPollInterval), failedAt, false)
 			var management *CustomerHubManagementError
 			if errors.As(err, &management) && management.Unauthorized() {
-				_ = repository.markHubManagementUnauthorized(ctx, target.HubID, redactedMessage, now)
+				_ = repository.markHubManagementUnauthorized(ctx, target.HubID, redactedMessage, failedAt)
 			}
 			continue
 		}
-		_ = repository.markSupplyAccountPropagationVerifying(ctx, idempotencyKey, hubAccountID, now)
+		_ = repository.markSupplyAccountPropagationVerifying(ctx, idempotencyKey, hubAccountID, clock())
 		verify, verifyErr := adapter.TestSub2Account(ctx, hubAccount.ID)
 		if verifyErr != nil || verify.HubUnauthorized || verify.AccountUnauthorized || !verify.OK {
 			result.Failed++
@@ -222,7 +263,6 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 				status = verify.AccountStatusCode
 				if verify.HubUnauthorized {
 					status = verify.HubStatusCode
-					_ = repository.markHubManagementUnauthorized(ctx, target.HubID, safeManualAccountError(message), now)
 				}
 				if verify.AccountUnauthorized {
 					state = "failed"
@@ -231,45 +271,51 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 				targetErrors = append(targetErrors, fmt.Errorf("Hub %s verification failed with status %d", target.Config.HubID, status))
 			}
 			message = safeManualAccountError(message)
-			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, hubAccountID, status, message, now)
+			failedAt := clock()
+			if verify.HubUnauthorized {
+				_ = repository.markHubManagementUnauthorized(ctx, target.HubID, message, failedAt)
+			}
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, state, hubAccountID, status, message, failedAt)
 			warrantyState := "retry_wait"
 			if credentialUnauthorized {
 				warrantyState = "suspected_401"
 			}
-			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, warrantyState, hubAccountID, message, status, now.Add(deliveryWarrantyPollInterval), now, false)
+			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, warrantyState, hubAccountID, message, status, failedAt.Add(deliveryWarrantyPollInterval), failedAt, false)
 			continue
 		}
 		verifiedCredential = true
 		result.Succeeded++
-		_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "succeeded", hubAccountID, http.StatusOK, "", now)
-		_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, "healthy", hubAccountID, "", http.StatusOK, now.Add(deliveryWarrantyPollInterval), now, true)
+		succeededAt := clock()
+		_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "succeeded", hubAccountID, http.StatusOK, "", succeededAt)
+		_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, "healthy", hubAccountID, "", http.StatusOK, succeededAt.Add(deliveryWarrantyPollInterval), succeededAt, true)
 	}
 
+	completedAt := clock()
 	switch {
 	case credentialUnauthorized:
 		result.State = "unauthorized"
 		result.Message = "updated credential still returned 401"
-		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "unauthorized", result.Message, now, false)
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "unauthorized", result.Message, completedAt, false)
 	case verifiedCredential && result.Failed == 0:
 		result.State = "healthy"
-		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "healthy", "", now, true)
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "healthy", "", completedAt, true)
 	case verifiedCredential:
 		result.State = "transient"
 		result.Message = "credential verified, but some customer Hubs still require retry"
-		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "transient", result.Message, now, false)
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "transient", result.Message, completedAt, false)
 	case manualReview:
 		result.State = "manual_review"
 		result.Message = "one or more customer Hub accounts could not be matched exactly"
-		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", result.Message, now, false)
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", result.Message, completedAt, false)
 	default:
 		result.State = "transient"
 		result.Message = "customer Hub propagation was not verified"
-		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "transient", result.Message, now, false)
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "transient", result.Message, completedAt, false)
 	}
 	_ = repository.WriteAdminAudit(ctx, actor.Username, "supply.account.credentials.propagate", "supply_identity", account.IdentityID, map[string]any{
 		"workspace_id": account.WorkspaceID, "targets": result.Targets,
 		"succeeded": result.Succeeded, "failed": result.Failed, "skipped": result.Skipped,
-	}, now)
+	}, completedAt)
 	return result, supplyAccountPropagationResultError(result, targetErrors)
 }
 

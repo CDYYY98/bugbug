@@ -16,8 +16,8 @@ uploads → Redis 密存凭据 → PG identity + ready unit → 客户货架 tak
 
 Team 工厂现实：同一 `chatgpt_account_id`（Team `workspace_id`）下可同时存在成百上千个已授权成品邮箱。
 
-当前 teambug 用 **纯 workspace** 做供给身份唯一键 → 同车 800 成品被压成 **1** 件库存 → 商业口径错误。  
-同时 unit 货架钟用 `now+1h`，表单 `service_expires_at` 不驱动 unit TTL → 补号易刷新时钟，与「一车一锚点」不符。
+改造前 teambug 用 **纯 workspace** 做供给身份唯一键 → 同车 800 成品被压成 **1** 件库存 → 商业口径错误。
+改造前 unit 货架钟也使用 `now+1h`，表单 `service_expires_at` 不驱动 unit TTL → 补号易刷新时钟，与「一车一锚点」不符。现行契约已改为 `(workspace,email)` 与 WS 首传 TTL 锚点。
 
 ## 与 teampro 的关系
 

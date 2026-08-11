@@ -45,3 +45,19 @@
 
 现有「同邮箱跨两 WS → 两 identity」用例保留。  
 现有「同 WS 两账号被压成 1」用例须改写为「两邮箱 → 两 unit」。
+
+## teampro 收口验收（T-01～T-09）
+
+| ID | 场景 | 必须结果 |
+|---|---|---|
+| T-01 | scan / propagate / resolve 3000 个账号 | 不因旧 50/500 上限返回 400；代码上限统一 5000 |
+| T-02 | 单文件 uploads 3000 个账号 | 64 MiB body 可接收；detail `items` 数与账号数一致 |
+| T-03 | `{"workspace_ids":["ws"],"email":"a@x.com"}` | scan / propagate 只处理该邮箱 |
+| T-04 | 同 WS 上传新邮箱 | 新 identity + 新 unit；继承 WS TTL 锚点 |
+| T-05 | 同身份重传 | 同指纹 `duplicate`；异指纹 `updated`；TTL pinned |
+| T-06 | 401 后 PUT 新凭据 | 同 identity / unit，仅替换 secret；expires 不变；同指纹重试幂等 |
+| T-07 | 大批上传详情 | 每个邮箱一条 inserted / duplicate / updated / rejected item |
+| T-08 | PUT email 定位 | 支持 query，body 可回落；query/body 冲突明确拒绝 |
+| T-09 | exists / dry_run / 门闩 | 无副作用探测、稳定错误分类、未 healthy 禁止 propagate |
+
+完整请求、Key 轮换、部署和回滚步骤见 [11-teampro-supply-contract.md](11-teampro-supply-contract.md)。

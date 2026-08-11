@@ -1,13 +1,9 @@
 package main
 
 import (
-	"crypto/sha256"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -40,74 +36,30 @@ func (s *Server) supplierCreateSupplyUpload(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxSupplyUploadBytes)
-	if err := r.ParseMultipartForm(maxSupplyUploadBytes); err != nil {
-		var maxBytesError *http.MaxBytesError
-		if errors.As(err, &maxBytesError) {
-			writeError(w, errors.New("upload exceeds 16 MiB"), http.StatusRequestEntityTooLarge)
-			return
-		}
-		writeError(w, errors.New("multipart upload is invalid"), http.StatusBadRequest)
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeError(w, errors.New("file is required and must be a team-sub2 JSON export"), http.StatusBadRequest)
-		return
-	}
-	defer file.Close()
-	payload, err := io.ReadAll(io.LimitReader(file, maxSupplyUploadBytes+1))
-	if err != nil {
-		writeError(w, errors.New("read uploaded file failed"), http.StatusBadRequest)
-		return
-	}
-	if len(payload) == 0 {
-		writeError(w, errors.New("uploaded file is empty"), http.StatusBadRequest)
-		return
-	}
-	if len(payload) > maxSupplyUploadBytes {
-		writeError(w, errors.New("upload exceeds 16 MiB"), http.StatusRequestEntityTooLarge)
-		return
-	}
 	now := time.Now()
-	serviceExpiresAt, err := parseSupplyServiceExpiry(r.FormValue("service_expires_at"), now)
+	input, err := parseSupplyUploadHTTPRequest(w, r, now)
 	if err != nil {
-		writeError(w, err, http.StatusBadRequest)
+		writeSupplyUploadClientError(w, err)
 		return
 	}
-	productCode := strings.ToLower(strings.TrimSpace(r.FormValue("product_code")))
-	if productCode == "" || len(productCode) > 80 {
-		writeError(w, errors.New("product_code is required"), http.StatusBadRequest)
-		return
-	}
-	if _, err := ParseTeamSub2Upload(payload); err != nil {
-		writeError(w, err, http.StatusBadRequest)
-		return
-	}
-	digest := sha256.Sum256(payload)
-	batch, err := s.customers.ImportSupplyUpload(r.Context(), s.store, actor, SupplyUploadInput{
-		ProductCode:      productCode,
-		SourceFilename:   header.Filename,
-		SourceSHA256:     fmt.Sprintf("%x", digest[:]),
-		ServiceExpiresAt: serviceExpiresAt,
-		Payload:          payload,
-	}, now)
+	batch, err := s.customers.ImportSupplyUpload(r.Context(), s.store, actor, input, now)
 	if errors.Is(err, ErrAdminForbidden) {
 		writeError(w, errors.New("Admin API token role is insufficient for supply upload"), http.StatusForbidden)
 		return
 	}
 	if errors.Is(err, ErrSupplyUploadInvalidInput) {
-		writeError(w, err, http.StatusBadRequest)
+		writeSupplyUploadClientError(w, err)
 		return
 	}
 	if err != nil {
 		writeError(w, errors.New("supplier upload service is unavailable"), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, map[string]any{"batch": supplierUploadBatchProjection(batch)}, http.StatusCreated)
+	status := http.StatusCreated
+	if input.DryRun {
+		status = http.StatusOK
+	}
+	writeJSON(w, map[string]any{"batch": supplierUploadBatchProjection(batch), "dry_run": input.DryRun}, status)
 }
 
 func (s *Server) supplierListSupplyUploads(w http.ResponseWriter, r *http.Request) {

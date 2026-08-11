@@ -21,7 +21,8 @@ from typing import Any, Iterable
 import requests
 
 
-MAX_UPLOAD_BYTES = 16 * 1024 * 1024
+MAX_UPLOAD_MIB = 64
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MIB * 1024 * 1024
 MAX_UPLOAD_ACCOUNTS = 10_000
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 TOKEN_ENVIRONMENT_VARIABLE = "CODEXFLOW_SUPPLIER_TOKEN"
@@ -53,7 +54,7 @@ def parse_args() -> argparse.Namespace:
         help=f"supplier-scope Admin API token; prefer the {TOKEN_ENVIRONMENT_VARIABLE} environment variable",
     )
     parser.add_argument("--connect-timeout", type=float, default=10.0, help="Connect timeout in seconds")
-    parser.add_argument("--read-timeout", type=float, default=60.0, help="Response read timeout in seconds")
+    parser.add_argument("--read-timeout", type=float, default=180.0, help="Response read timeout in seconds")
     parser.add_argument("--retries", type=int, default=3, help="Retries after the first attempt")
     parser.add_argument("--backoff", type=float, default=1.0, help="Initial exponential backoff in seconds")
     parser.add_argument(
@@ -125,7 +126,7 @@ def validate_upload_file(path: Path) -> int:
     if size == 0:
         raise SupplierUploadError(f"file is empty: {path.name}")
     if size > MAX_UPLOAD_BYTES:
-        raise SupplierUploadError(f"file exceeds 16 MiB: {path.name}")
+        raise SupplierUploadError(f"file exceeds {MAX_UPLOAD_MIB} MiB: {path.name}")
     try:
         with path.open("r", encoding="utf-8-sig") as source:
             payload = json.load(source)

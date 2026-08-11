@@ -144,6 +144,43 @@ func TestAuthorizedSub2AccountsBySecretRefs(t *testing.T) {
 	}
 }
 
+func TestAuthorizedSub2AccountResultsBySecretRefsIsolatesBrokenItems(t *testing.T) {
+	store := openTestStore(t)
+	defer store.Close()
+	ctx := context.Background()
+	goodOne := []byte(`{"credentials":{"email":"one@example.test","access_token":"one"}}`)
+	goodTwo := []byte(`{"credentials":{"email":"two@example.test","access_token":"two"}}`)
+	if err := store.UpsertAuthorizedSub2Account(ctx, "workspace-one", "one@example.test", goodOne, nowISO()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertAuthorizedSub2Account(ctx, "workspace-two", "two@example.test", goodTwo, nowISO()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.client.Set(ctx, store.key("sub2:workspace:workspace-missing"+sub2PersonEmailMarker+"missing@example.test"), "broken-type", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	results, err := store.AuthorizedSub2AccountResultsBySecretRefs(ctx, []string{
+		sub2PersonSecretRef("workspace-one", "one@example.test"),
+		sub2PersonSecretRef("workspace-missing", "missing@example.test"),
+		sub2PersonSecretRef("workspace-two", "two@example.test"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("results = %d, want 3", len(results))
+	}
+	if results[0].Err != nil || string(results[0].Secret.Account) != string(goodOne) {
+		t.Fatalf("first result = %#v", results[0])
+	}
+	if results[1].Err == nil {
+		t.Fatalf("missing credential unexpectedly succeeded: %#v", results[1])
+	}
+	if results[2].Err != nil || string(results[2].Secret.Account) != string(goodTwo) {
+		t.Fatalf("third result = %#v", results[2])
+	}
+}
+
 func TestStoreDeduplicatesAccountsByWorkspace(t *testing.T) {
 	store := openTestStore(t)
 	defer store.Close()

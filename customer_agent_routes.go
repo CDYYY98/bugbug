@@ -1,0 +1,27 @@
+package main
+
+import "net/http"
+
+// registerAgentRoutes keeps the customer and admin Agent API surface together.
+// The handlers live in customer_agent_http.go; without these registrations the
+// customer console falls through to ServeMux's 404 handler.
+func registerAgentRoutes(server *Server, publicMux, adminMux *http.ServeMux) {
+	publicMux.HandleFunc("GET /api/customer/agent/children", server.customerAgentChildren)
+	publicMux.HandleFunc("POST /api/customer/agent/children", server.customerAgentChildren)
+	publicMux.HandleFunc("POST /api/customer/agent/topup", server.customerAgentTopup)
+	publicMux.HandleFunc("POST /api/customer/agent/topup/preview", server.customerAgentTopupPreview)
+	publicMux.HandleFunc("POST /api/customer/agent/rate", server.customerAgentRate)
+	publicMux.HandleFunc("POST /api/customer/agent/reset-password", server.customerAgentResetPassword)
+	publicMux.HandleFunc("POST /api/customer/agent/invite", server.customerAgentInvite)
+	publicMux.HandleFunc("GET /api/customer/agent/tiers", server.customerAgentTiers)
+	publicMux.HandleFunc("POST /api/customer/agent/cdk/mint", server.customerAgentCDKMint)
+	publicMux.HandleFunc("GET /api/customer/agent/cdk/batches", server.customerAgentCDKBatches)
+	publicMux.HandleFunc("POST /api/customer/agent/cdk/revoke", server.customerAgentCDKRevoke)
+
+	adminMux.HandleFunc("POST /api/agent/top-agent", server.adminSetTopAgent)
+	adminMux.HandleFunc("GET /api/agent/tiers", server.adminAgentTiers)
+	adminMux.HandleFunc("POST /api/agent/tiers", server.adminAgentTiers)
+	adminMux.HandleFunc("GET /api/agent/platform-invites", server.adminPlatformInvites)
+	adminMux.HandleFunc("POST /api/agent/platform-invites", server.adminPlatformInvites)
+	adminMux.HandleFunc("DELETE /api/agent/platform-invites/{code}", server.adminRevokePlatformInvite)
+}

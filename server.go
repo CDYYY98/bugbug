@@ -151,6 +151,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	admin.HandleFunc("GET /api/supply/accounts/exists", server.adminSupplyAccountExists)
 	admin.HandleFunc("POST /api/supply/accounts/exists", server.adminSupplyAccountExists)
 	admin.HandleFunc("GET /api/supply/ingress-waves", server.adminListIngressWaves)
+	registerAgentRoutes(server, server.mux, admin)
 	server.mux.Handle("/admin/", http.StripPrefix("/admin", admin))
 	server.mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/", http.StatusMovedPermanently)

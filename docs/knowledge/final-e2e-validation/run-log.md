@@ -206,3 +206,12 @@
 - PostgreSQL `idle in transaction=0`。
 - 批次计数不变量违规=0。
 - 每个 identity 的 active revision 数量异常=0。
+
+### 07:41 隔离资源清理
+
+- 停止隔离应用 `127.0.0.1:18080` 和 mock Hub `127.0.0.1:18443`；两端口均确认关闭。
+- 按隔离前缀删除 1287 个测试 Redis key。
+- 删除 `codexflow_e2e_20260812` 和 `codexflow_e2e_tests_20260812` 两个测试数据库；
+  PostgreSQL 复核残留数为 0。
+- 删除提链服务器受限测试目录及其中原始 JSON、生成的 NDJSON、Cookie、mock 状态和临时密钥。
+- 脱敏结论、问题和验收矩阵已保存在本知识库；生产进程和生产数据未改动。

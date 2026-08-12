@@ -366,12 +366,19 @@ func (repository *CustomerRepository) DownloadPickupArtifact(ctx context.Context
 	if err != nil {
 		return "", "", nil, err
 	}
+	if format == pickupDownloadSub2 {
+		// Sub2 download only needs the canonical JSON payload. Use a lighter
+		// ReadCommitted path that skips hub push-item materialization while
+		// still binding the latest authorized credentials.
+		delivery, err := repository.loadPickupSub2Download(ctx, principal, publicID)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return "sub2-" + delivery.PublicOrderID + ".json", "application/json; charset=utf-8", delivery.Payload, nil
+	}
 	delivery, err := repository.loadPickupSub2Delivery(ctx, principal, publicID, true, true)
 	if err != nil {
 		return "", "", nil, err
-	}
-	if format == pickupDownloadSub2 {
-		return "sub2-" + delivery.PublicOrderID + ".json", "application/json; charset=utf-8", delivery.Payload, nil
 	}
 	if err := preparePickupDeliveryForHub(&delivery, "cpa", delivery.TakenAt); err != nil {
 		return "", "", nil, err
@@ -382,6 +389,197 @@ func (repository *CustomerRepository) DownloadPickupArtifact(ctx context.Context
 	}
 	_ = now
 	return "cpa-" + delivery.PublicOrderID + ".zip", "application/zip", artifact.Payload, nil
+}
+
+// loadPickupSub2Download builds a downloadable Sub2 payload for the customer
+// download API. Unlike the hub push loader it uses ReadCommitted, skips
+// push-item materialization, and only joins secret_refs needed to refresh
+// rotated credentials into the JSON artifact.
+func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context, principal CustomerPrincipal, publicID string) (pickupSub2Delivery, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || repository.store == nil ||
+		principal.OrganizationID == "" || strings.TrimSpace(publicID) == "" {
+		return pickupSub2Delivery{}, ErrPickupNotFound
+	}
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("begin pickup download read: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var delivery pickupSub2Delivery
+	var deliveredQuantity, orderedQuantity int
+	err = tx.QueryRow(ctx, `
+		SELECT pickup.id, pickup.public_id, COALESCE(pickup.delivery_batch_id::text, ''), pickup.state,
+		       product.fulfillment_kind,
+		       COALESCE(NULLIF(product.name, ''), product.code),
+		       COALESCE(pickup.delivered_quantity, 0), pickup.quantity
+		FROM customer_pickup_orders pickup
+		JOIN customer_products product ON product.id = pickup.product_id
+		WHERE pickup.public_id = $1 AND pickup.organization_id = $2`, publicID, principal.OrganizationID).Scan(
+		&delivery.InternalOrderID, &delivery.PublicOrderID, &delivery.BatchID, &delivery.State,
+		&delivery.FulfillmentKind, &delivery.ProductName, &deliveredQuantity, &orderedQuantity,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pickupSub2Delivery{}, ErrPickupNotFound
+	}
+	if err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("load pickup download: %w", err)
+	}
+	downloadable := delivery.State == "completed" || delivery.State == "partial" ||
+		(delivery.State == "cancelled" && deliveredQuantity > 0)
+	if !downloadable {
+		return pickupSub2Delivery{}, ErrPickupNotReady
+	}
+	if delivery.FulfillmentKind != supplyFormatSub2 {
+		return pickupSub2Delivery{}, ErrPickupPushUnsupported
+	}
+
+	takeRows, err := tx.Query(ctx, `
+		SELECT take.taken_at, take.artifact_json, COALESCE(NULLIF(take.product_name_snapshot, ''), $2)
+		FROM customer_pickup_takes take
+		WHERE take.pickup_order_id = $1
+		ORDER BY take.wave_ordinal ASC, take.taken_at ASC`, delivery.InternalOrderID, delivery.ProductName)
+	if err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("load pickup download waves: %w", err)
+	}
+	merged := Sub2Document{Proxies: []any{}}
+	var latestTaken time.Time
+	seenPeople := make(map[string]struct{}, deliveredQuantity)
+	for takeRows.Next() {
+		var raw json.RawMessage
+		var takenAt time.Time
+		var name string
+		if err := takeRows.Scan(&takenAt, &raw, &name); err != nil {
+			takeRows.Close()
+			return pickupSub2Delivery{}, fmt.Errorf("scan pickup download wave: %w", err)
+		}
+		doc, _, err := normalizePickupSub2Artifact(raw, takenAt)
+		if err != nil {
+			takeRows.Close()
+			return pickupSub2Delivery{}, err
+		}
+		if strings.TrimSpace(name) != "" {
+			delivery.ProductName = name
+		}
+		for _, account := range doc.Accounts {
+			workspace, workspaceErr := workspaceFromSub2Account(account)
+			email, emailErr := emailFromSub2Account(account)
+			if workspaceErr != nil || emailErr != nil || workspace == "" || email == "" {
+				takeRows.Close()
+				return pickupSub2Delivery{}, ErrPickupArtifact
+			}
+			person := workspace + "\x00" + email
+			if _, exists := seenPeople[person]; exists {
+				takeRows.Close()
+				return pickupSub2Delivery{}, ErrPickupArtifact
+			}
+			seenPeople[person] = struct{}{}
+			merged.Accounts = append(merged.Accounts, account)
+		}
+		latestTaken = takenAt
+	}
+	if err := takeRows.Err(); err != nil {
+		takeRows.Close()
+		return pickupSub2Delivery{}, err
+	}
+	takeRows.Close()
+	if len(merged.Accounts) == 0 || len(merged.Accounts) != deliveredQuantity ||
+		(delivery.State == "completed" && len(merged.Accounts) != orderedQuantity) {
+		return pickupSub2Delivery{}, ErrPickupArtifact
+	}
+	delivery.TakenAt = latestTaken.UTC()
+	merged.ExportedAt = delivery.TakenAt.Format(time.RFC3339)
+	delivery.Document = merged
+
+	secretRows, err := tx.Query(ctx, `
+		SELECT COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id),
+		       COALESCE(NULLIF(item.email_snapshot, ''), identity.canonical_email_normalized, ''),
+		       credential.secret_ref
+		FROM supply_delivery_batches batch
+		JOIN supply_delivery_items item ON item.batch_id = batch.id
+		JOIN supply_units unit ON unit.id = item.supply_unit_id
+		JOIN supply_identities identity ON identity.id = unit.identity_id
+		JOIN LATERAL (
+			SELECT revision.secret_ref
+			FROM supply_credential_revisions revision
+			WHERE revision.identity_id = COALESCE(item.identity_id_snapshot, identity.id)
+			  AND revision.kind = 'session'
+			  AND revision.revoked_at IS NULL
+			ORDER BY revision.observed_at DESC, revision.created_at DESC, revision.id DESC
+			LIMIT 1
+		) credential ON TRUE
+		WHERE batch.commerce_order_id = $1 AND item.state = 'delivered'
+		ORDER BY batch.wave_ordinal ASC NULLS LAST, batch.created_at, item.ordinal, item.id`, delivery.InternalOrderID)
+	if err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("load pickup download credentials: %w", err)
+	}
+	type downloadSecret struct {
+		workspace string
+		email     string
+		secretRef string
+	}
+	secretsMeta := make([]downloadSecret, 0, len(delivery.Document.Accounts))
+	seenItemPeople := make(map[string]struct{}, len(delivery.Document.Accounts))
+	for secretRows.Next() {
+		var meta downloadSecret
+		if err := secretRows.Scan(&meta.workspace, &meta.email, &meta.secretRef); err != nil {
+			secretRows.Close()
+			return pickupSub2Delivery{}, fmt.Errorf("scan pickup download credential: %w", err)
+		}
+		person := strings.TrimSpace(meta.workspace) + "\x00" + normalizedEmail(meta.email)
+		if strings.TrimSpace(meta.workspace) == "" || normalizedEmail(meta.email) == "" || strings.TrimSpace(meta.secretRef) == "" {
+			secretRows.Close()
+			return pickupSub2Delivery{}, ErrPickupArtifact
+		}
+		if _, exists := seenItemPeople[person]; exists {
+			secretRows.Close()
+			return pickupSub2Delivery{}, ErrPickupArtifact
+		}
+		seenItemPeople[person] = struct{}{}
+		secretsMeta = append(secretsMeta, meta)
+	}
+	if err := secretRows.Err(); err != nil {
+		secretRows.Close()
+		return pickupSub2Delivery{}, err
+	}
+	secretRows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("commit pickup download read: %w", err)
+	}
+	if len(secretsMeta) != len(delivery.Document.Accounts) {
+		return pickupSub2Delivery{}, ErrPickupArtifact
+	}
+
+	secretRefs := make([]string, len(secretsMeta))
+	delivery.Items = make([]SupplyDeliveryItem, len(secretsMeta))
+	for index, meta := range secretsMeta {
+		accountWorkspace, workspaceErr := workspaceFromSub2Account(delivery.Document.Accounts[index])
+		accountEmail, emailErr := emailFromSub2Account(delivery.Document.Accounts[index])
+		if workspaceErr != nil || emailErr != nil ||
+			accountWorkspace != strings.TrimSpace(meta.workspace) ||
+			normalizedEmail(accountEmail) != normalizedEmail(meta.email) {
+			return pickupSub2Delivery{}, ErrPickupArtifact
+		}
+		secretRefs[index] = meta.secretRef
+		delivery.Items[index] = SupplyDeliveryItem{
+			Ordinal:     index + 1,
+			WorkspaceID: strings.TrimSpace(meta.workspace),
+			Email:       normalizedEmail(meta.email),
+			OrderID:     delivery.PublicOrderID,
+			ProductName: delivery.ProductName,
+			ReferenceAt: delivery.TakenAt,
+			State:       supplyItemAllocated,
+			Sub2Account: append(json.RawMessage(nil), delivery.Document.Accounts[index]...),
+		}
+	}
+	secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, secretRefs)
+	if err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("load current pickup credentials: %w", err)
+	}
+	if err := applyCurrentPickupCredentials(&delivery, secrets); err != nil {
+		return pickupSub2Delivery{}, err
+	}
+	return delivery, nil
 }
 
 func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, principal CustomerPrincipal, publicID, hubPublicID string, now time.Time, client *http.Client) (CustomerPickupPushResult, error) {

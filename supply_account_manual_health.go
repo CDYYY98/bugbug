@@ -861,15 +861,19 @@ func parseManualSub2Credential(raw json.RawMessage, expectedEmail, expectedWorks
 }
 
 func manualSupplyCredentialUpdateDecision(healthState, currentFingerprint, nextFingerprint string, credentialsUpdatedAt *time.Time) (bool, error) {
-	if healthState != "unauthorized" && currentFingerprint == nextFingerprint && credentialsUpdatedAt != nil {
-		return true, nil
-	}
-	if healthState != "unauthorized" {
-		return false, ErrSupplyAccountNotRepairable
-	}
-	if currentFingerprint == nextFingerprint {
+	currentFingerprint = strings.TrimSpace(currentFingerprint)
+	nextFingerprint = strings.TrimSpace(nextFingerprint)
+	// Same fingerprint: treat as successful no-op when a prior PUT already stamped
+	// credentials_updated_at (retry after unknown), otherwise reject unchanged repair.
+	if currentFingerprint != "" && currentFingerprint == nextFingerprint {
+		if credentialsUpdatedAt != nil {
+			return true, nil
+		}
 		return false, fmt.Errorf("%w: replacement credential fingerprint is unchanged", ErrSupplyAccountNotRepairable)
 	}
+	// Fingerprint changed: allow PUT from any health state. teampro already proved
+	// local 401→reauth; extract often still shows healthy and must not soft-block.
+	_ = healthState
 	return false, nil
 }
 
@@ -1021,13 +1025,13 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		    last_error='credentials updated; awaiting manual health check',
 		    lease_until=NULL,
 		    updated_at=$3, version=version+1
-		WHERE identity_id=$1 AND state='unauthorized'`,
+		WHERE identity_id=$1`,
 		account.IdentityID, fingerprint, now.UTC(), strings.ToLower(strings.TrimSpace(actor.Username)))
 	if err != nil {
 		return receipt, err
 	}
 	if command.RowsAffected() != 1 {
-		return receipt, ErrSupplyAccountNotRepairable
+		return receipt, ErrSupplyAccountNotFound
 	}
 	// Keep identity.current_fingerprint in lockstep with the new revision so
 	// customer_hub_credential_repush claim (identity.current_fingerprint = job.fingerprint)

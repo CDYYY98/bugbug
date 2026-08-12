@@ -163,6 +163,11 @@ func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
 	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "completed", DeliveredQuantity: 100}); !finish || state != "succeeded" {
 		t.Fatalf("completed after push = finish=%v state=%q, want succeeded", finish, state)
 	}
+	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{
+		State: "completed", DeliveredQuantity: 300, OutstandingQuantity: 0,
+	}); !finish || state != "succeeded" {
+		t.Fatalf("fully completed order must finish despite later push artifact errors, got finish=%v state=%q", finish, state)
+	}
 	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "cancelled", DeliveredQuantity: 10}); !finish || state != "succeeded" {
 		t.Fatalf("cancelled after push = finish=%v state=%q, want succeeded", finish, state)
 	}

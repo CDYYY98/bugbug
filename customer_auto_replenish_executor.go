@@ -359,11 +359,22 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		lead = time.Duration(policy.ForecastLeadMinutes) * time.Minute
 	}
 	snapshot, err := adapter.SnapshotCapacity(ctx, now, lead)
+	available := 0
+	capacityUnavailable := err != nil
 	if err != nil {
-		repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "blocked_hub", "hub_capacity_unavailable", redactedAutoReplenishError(err, "Hub 水位读取失败"), nil, now)
-		return false, nil
+		// Timed schedule does not need Hub watermark math. A flaky CPA list/total
+		// probe must not hard-block buying from a full local shelf.
+		if !policy.ReplenishOnSchedule || policy.ReplenishOnETA {
+			repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "blocked_hub", "hub_capacity_unavailable", redactedAutoReplenishError(err, "Hub 水位读取失败"), nil, now)
+			return false, nil
+		}
+		snapshot = CustomerHubCapacitySnapshot{
+			Available: 0, ObservedAt: now.UTC(), Status: "unavailable",
+			Note: redactedAutoReplenishError(err, "Hub 水位读取失败"), Approximate: true,
+		}
+	} else {
+		available = snapshot.Available
 	}
-	available := snapshot.Available
 	if policy.LastExecutionAt != nil && now.Before(policy.LastExecutionAt.Add(time.Duration(policy.CooldownMinutes)*time.Minute)) {
 		repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "cooldown", "cooldown_active", "", &available, now)
 		return false, nil
@@ -375,6 +386,9 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		ScheduleQuantity: policy.ScheduleQuantity, LastExecutionAt: policy.LastExecutionAt,
 	}
 	quantity, reason := calculateAutoReplenishQuantity(settings, available, now)
+	if capacityUnavailable && quantity >= 1 {
+		reason = reason + "_capacity_soft"
+	}
 	if quantity < 1 {
 		if snapshot.Approximate {
 			reason += "_approximate"
@@ -617,6 +631,18 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		if err != nil {
 			if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
 				return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
+			}
+			// Order already fully delivered/cancelled: do not loop forever on stale
+			// push artifacts (e.g. "delivery item is expired"). That active retryable
+			// run blocks the next scheduled replenish claim.
+			if order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID); orderErr == nil {
+				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+					message := redactedAutoReplenishError(err, "Hub 推送失败")
+					if finishState == "succeeded" {
+						message = ""
+					}
+					return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
+				}
 			}
 			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
 		}

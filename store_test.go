@@ -101,6 +101,10 @@ func TestAuthorizedSub2AccountsBySecretRefs(t *testing.T) {
 	if len(loaded) != 1 || loaded[0].WorkspaceID != workspaceID || loaded[0].Email != "delivery@example.test" || string(loaded[0].Account) != string(raw) {
 		t.Fatalf("loaded secret = %#v", loaded)
 	}
+	wantFP := supplyCredentialFingerprint("opaque", "", "")
+	if got := loaded[0].Fingerprint; got != wantFP {
+		t.Fatalf("person-key fingerprint = %q, want %q (must track cipher on upsert)", got, wantFP)
+	}
 	// Dual-read: legacy workspace-only key still readable when person key missing.
 	if err := store.client.Del(ctx, store.key("sub2:workspace:"+workspaceID+sub2PersonEmailMarker+"delivery@example.test")).Err(); err != nil {
 		t.Fatal(err)

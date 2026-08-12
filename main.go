@@ -115,6 +115,7 @@ func main() {
 	}
 	defer server.Close()
 	address := fmt.Sprintf("%s:%d", *host, *port)
+	log.Printf("build_markers team_1h_ttl_clamp sub2_fp_lockstep_upsert")
 	log.Printf("Codex Flow Go 已启动: http://%s", address)
 	if err := http.ListenAndServe(address, server.Handler()); err != nil {
 		log.Fatal(err)

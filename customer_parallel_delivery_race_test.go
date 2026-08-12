@@ -1065,7 +1065,7 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		delivery, err := fixture.repository.loadPickupSub2Delivery(
-			fixture.ctx, fixture.principal, order.PublicID, true,
+			fixture.ctx, fixture.principal, order.PublicID, true, true,
 		)
 		if err != nil || len(delivery.Items) != 1 {
 			t.Fatalf("load generation delivery=%#v err=%v", delivery, err)

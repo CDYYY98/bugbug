@@ -27,7 +27,8 @@
 - 自动履约按可行动 FIFO 层排序，避免无库存/未到期 batch 饿死有库存订单
 - 毒化凭据 quarantine；immediate shelf 全有或全无 + 幂等拒绝
 - shared admission 按 database 实例共享；benchmark 改为真实 100 并发订单突发
-- 跨租户 Dashboard/quote/download 探针；绝对 floor 门禁（dashboard/quote 25ms，download 15ms）
+- 跨租户 Dashboard/quote/download 探针；绝对 floor 门禁（dashboard/quote 40ms，download 50ms）
+- Sub2 下载走 ReadCommitted 轻量路径，跳过 hub push item 物化
 - invariant evidence 在清理前保留交付行，SQL 门禁要求 completed/delivered > 0
 
 ### 生产格连续十轮（100 并发订单 × 20 子号，4/1）

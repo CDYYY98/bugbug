@@ -116,7 +116,7 @@ R2 只改变下载存储方式，不改变 PostgreSQL 结算幂等性。上传�
 - teampro 首供 + 售后使用 `scope=admin + role=operator` 的 Admin API Key，并固定绑定首次供货的 `operator_username`；普通外部供货默认使用 `scope=supplier`。
 - Key 不写入本服务 `.env`；应保存在 teampro 的受控 secret store。轮换顺序为“同绑定新 Key → Probe → 滚动切流 → 撤销旧 Key”，详见 `knowledge/supply-identity-ttl/11-teampro-supply-contract.md`。
 - `CODEXFLOW_HUB_LIVE_PUSH` 默认关闭。只有已授权联调才设为 `1`；关闭时 propagate 返回明确阻断，不得把它当随机重试错误。
-- 应用接受最大 64 MiB upload 文件，并为 multipart framing 预留额外 request 空间。反向代理建议 `client_max_body_size 66m`、upload/scan 读写超时至少 120 秒。
+- 应用接受最大 **256 MiB** `application/x-ndjson` upload body（旧 multipart 同步上传已移除）。反向代理建议 `client_max_body_size 258m`、`proxy_request_buffering off`、upload/scan 读写超时至少 120 秒。
 - 若有 CDN/WAF/LB，必须逐层同步 body 和 timeout；生产开启 teampro Live 前先完成 3000 账号 HTTP 验收。
 
 ---

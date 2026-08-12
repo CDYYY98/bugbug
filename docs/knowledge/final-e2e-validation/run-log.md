@@ -215,3 +215,31 @@
   PostgreSQL 复核残留数为 0。
 - 删除提链服务器受限测试目录及其中原始 JSON、生成的 NDJSON、Cookie、mock 状态和临时密钥。
 - 脱敏结论、问题和验收矩阵已保存在本知识库；生产进程和生产数据未改动。
+
+### 14:37 详细开发 / 修复计划落地（Agent 模式，未切 Plan Mode）
+
+- 新增 `development-fix-plan.md`：阶段 A–F、缺陷矩阵、合入冲突面、生产 canary 门禁、
+  全量相关知识库审计索引。
+- 同步更新 `README.md` 文档索引与分支状态、`findings.md` 提交 SHA / 后续动作、
+  `acceptance-matrix.md` 尚未完成项。
+- 明确：仓库无 `dev`；`feat/parallel-delivery` 与本分支在交付/store 文件上高冲突，合入前须用户确认 Phase D 方案。
+
+### 14:41—14:55 Phase B/C 开发验收与压测审计
+
+- Phase B：订正 `04-api-contract`、`01-decisions-locked`、`07-acceptance`、parallel-ingest README、
+  `environment-and-configuration`、teampro T-02 容量；删除 `customer_server.go` 重复 err 分支；
+  新增 `examples/supplier_bulk_upload_smoke_test.py`。
+- 重建隔离环境：`/root/codexflow-e2e-validation-*` → symlink；DB
+  `codexflow_e2e_audit_20260812` / `codexflow_e2e_tests_audit`；Redis 前缀
+  `codexflow:e2e:audit:20260812`；端口 `18080`。
+- 单元测试：带生产 Admin env 会 401 污染 → 必须干净环境跑；干净 `go test ./...` 通过。
+- RaceMatrix `-race`：发现 **F-007**（`ImportSupplyUpload` 并发写 `repository.store`）。
+- 修复 F-007：`bindStore` + mutex；复跑 `-race` RaceMatrix 通过。
+- 吞吐/并发压测（合成数据，非过期 551/553）：
+  - 500 inserted：~397 rows/s，e2e 1.26s
+  - 2000 inserted：~441 rows/s，e2e 4.54s
+  - 32×200 duplicate 突发：6400/6400 duplicate，0 rejected；attempts_max=8；
+    RSS 30–38 MiB；PG active≤5；~357 rows/s
+  - 8 路旧凭据回放：全部 `completed_with_rejections` / rejected=1
+  - 批次计数与 active revision 不变量：0 违规
+- 证据：`runtime/load-audit-summary.json`、`runtime/go-test-race-matrix.log`（远端，含敏感路径，不入库）。

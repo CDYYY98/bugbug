@@ -63,5 +63,16 @@ Hard gates:
 
 ## Race matrix
 
-`TestParallelSupplyIngestRaceMatrix` covers R-INGEST-01/02/03/06/12/17 plus protocol/admission codes.
-Full matrix R-INGEST-01..18 should be re-run on clone with `go test -race -run TestParallelSupplyIngestRaceMatrix`.
+`TestParallelSupplyIngestRaceMatrix` covers R-INGEST-01/02/03/06/12 plus:
+
+| ID | 场景 |
+|---|---|
+| R-INGEST-17 | 拒绝更旧 credential `expires_at` 的回放（stale credential replay） |
+| R-INGEST-18 | 文件内部分条目 rejected，其余仍可 ready |
+
+Also covers protocol upgrade (`415`) and admission (`429` + `Retry-After`) codes.
+Full matrix should be re-run on clone with:
+
+```bash
+CODEXFLOW_TEST_DATABASE_URL=... go test -race -run '^TestParallelSupplyIngestRaceMatrix$' -count=1 .
+```

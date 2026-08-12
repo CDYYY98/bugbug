@@ -35,14 +35,14 @@ const (
 )
 
 var (
-	ErrSupplyUploadInvalidInput      = errors.New("supply upload input is invalid")
-	ErrSupplyUploadPayloadTooLarge   = errors.New("team-sub2 upload exceeds 256 MiB")
-	ErrSupplyUploadTooManyAccounts   = errors.New("team-sub2 upload contains more than 10000 accounts")
-	ErrSupplyUploadOperatorMismatch  = errors.New("supply upload operator does not own account")
-	ErrSupplyUploadProtocolUpgrade   = errors.New("supply upload requires application/x-ndjson streaming protocol")
-	ErrSupplyUploadAdmissionRejected = errors.New("supply upload admission rejected")
+	ErrSupplyUploadInvalidInput        = errors.New("supply upload input is invalid")
+	ErrSupplyUploadPayloadTooLarge     = errors.New("team-sub2 upload exceeds 256 MiB")
+	ErrSupplyUploadTooManyAccounts     = errors.New("team-sub2 upload contains more than 10000 accounts")
+	ErrSupplyUploadOperatorMismatch    = errors.New("supply upload operator does not own account")
+	ErrSupplyUploadProtocolUpgrade     = errors.New("supply upload requires application/x-ndjson streaming protocol")
+	ErrSupplyUploadAdmissionRejected   = errors.New("supply upload admission rejected")
 	ErrSupplyUploadIdempotencyConflict = errors.New("supply upload idempotency key conflicts with a different payload")
-	ErrSupplyUploadDisabled          = errors.New("parallel supply ingest is disabled")
+	ErrSupplyUploadDisabled            = errors.New("parallel supply ingest is disabled")
 )
 
 type supplyUploadInputError struct {
@@ -429,7 +429,7 @@ func (repository *CustomerRepository) ImportSupplyUpload(ctx context.Context, st
 	// Repository imports intentionally create a new batch each call; HTTP clients
 	// must supply their own stable Idempotency-Key for retry safety.
 	idempotencyKey := "import:" + operator + ":" + uniqueKey
-	repository.store = store
+	repository.bindStore(store)
 	batch, err := repository.BeginParallelSupplyUpload(ctx, store, actor, ParallelSupplyStreamInput{
 		ProductCode:      productCode,
 		SourceFilename:   filename,

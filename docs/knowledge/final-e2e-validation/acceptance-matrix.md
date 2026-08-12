@@ -62,7 +62,23 @@
 - [通过] 新增 legacy/versioned secret ref、货架 predicate、当前凭据合并单测。
 - [通过] 提链服务器编译并执行 Supplier Python 客户端转换烟测。
 
+## 本轮复验（2026-08-12 14:41 后）
+
+- [通过] Phase B 文档订正与下载 handler 卫生清理。
+- [通过] Supplier 客户端 smoke（2 用例）。
+- [通过] 干净环境 `go test ./...`。
+- [通过] `go test -race -run '^TestParallelSupplyIngestRaceMatrix$'`（修复 F-007 后）。
+- [通过] 吞吐：500 / 2000 首插均 completed，duplicates=0。
+- [通过] 并发：32×200 duplicate 突发 32/32 completed，6400 duplicate，0 rejected。
+- [通过] 并发旧凭据回放 8/8 rejected-only。
+- [通过] 批次计数 / active revision 不变量。
+
 ## 尚未完成
 
-- [待办] 代码评审、提交和合并到 `dev`；未经用户明确要求不创建 commit 或 merge。
-- [待办] 生产 canary 和生产部署；本轮没有向真实客户或生产库存写入过期样本。
+> 详细阶段、门禁与知识库索引见 [development-fix-plan.md](development-fix-plan.md)。
+
+- [完成] 本分支已提交功能修复 `690d8f7` 与清理记录 `c6c8987`；本轮另有 F-007 / Phase B 待提交。
+- [完成] Phase A/B/C 复验与压测门禁（隔离环境）。
+- [待办] Phase D：合入权威分支。仓库无 `dev`；需用户确认新建 `dev`、PR 到 `main`，或等待 `feat/parallel-delivery` 让路（重叠文件冲突）。
+- [待办] Phase E：生产 canary（禁止把过期 551/553 写入真实可售库存）。
+- [待办] Phase F：F-006 观测性与管理台/teampro 长尾增强（不阻断合入）。

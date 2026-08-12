@@ -323,10 +323,6 @@ func (s *Server) customerDownloadPickupOrder(w http.ResponseWriter, r *http.Requ
 		writeError(w, errors.New("下载文件暂不可用"), http.StatusServiceUnavailable)
 		return
 	}
-	if err != nil {
-		writeError(w, errors.New("下载文件暂不可用"), http.StatusServiceUnavailable)
-		return
-	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
 	w.Header().Set("Cache-Control", "no-store, private")

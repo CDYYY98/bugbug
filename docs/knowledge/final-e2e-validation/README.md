@@ -47,7 +47,27 @@
 
 ## 文档索引
 
+- `development-fix-plan.md`：**详细开发 / 修复 / 合入 / canary 执行计划**（Agent 模式主计划；含全量知识库审计索引）。
 - `run-log.md`：逐步时间线、命令目的、结果与证据。
-- `findings.md`：问题、严重度、复现、根因、修复和回归状态。
+- `findings.md`：问题、严重度、复现、根因、修复和回归状态（F-001…F-006）。
 - `acceptance-matrix.md`：551/553、UI、TTL、分桶、压测、售后和自动补池逐项结论。
 - 本地忽略文件 `cases/final-e2e-validation/assessment.state.json`：当前权威状态，不包含秘密。
+
+## 关联知识库（审计快捷入口）
+
+完整路径表见 [development-fix-plan.md §0](development-fix-plan.md)。摘要：
+
+| 主题 | 入口 |
+|---|---|
+| 身份 / TTL / teampro | `docs/knowledge/supply-identity-ttl/` |
+| 并行 NDJSON 入库 | `docs/knowledge/supply-parallel-ingest/` |
+| Admin / Supplier / 履约契约 | `docs/admin-operations-api.md`、`docs/supplier-api.md`、`docs/supply-upload-and-delivery.md` |
+| Hub 推送 | `docs/customer-hub-push-scheme.md` |
+| 客户状态机 | `docs/customer-api-and-state-machine.md` |
+
+## 当前分支状态
+
+- 功能修复提交：`690d8f7`
+- 清理记录提交：`c6c8987`
+- 仓库无 `dev` 分支；合入目标需按计划 Phase D 由用户确认（新建 `dev` / PR 到 `main` / 等待并行交付）。
+- 并行冲突面：`feat/parallel-delivery` 正在改 `customer_pickup_delivery.go`、`store.go` 等重叠文件。

@@ -144,7 +144,7 @@ Idempotency-Key。
 | ID | 验收动作 | 通过标准 |
 |---|---|---|
 | T-01 | scan、propagate、resolve 各跑 3000 账号 | 不因旧批上限 400；上限为 5000 |
-| T-02 | 上传 3000 账号文件 | 64 MiB 内成功解析；detail items 条数 = 输入账号数 |
+| T-02 | 上传 3000 账号文件 | 256 MiB NDJSON 内成功解析；detail items 条数 = 输入账号数 |
 | T-03 | 发送 `workspace_ids + email` | 只处理指定邮箱；多 WS 时逐 WS 展开 |
 | T-04 | 同 WS 再传新邮箱 | 新 identity / unit；expires 继承 WS 锚点 |
 | T-05 | 原 100 条重传并仅改 1 条凭据 | 99 duplicate + 1 updated；所有 TTL 不变 |

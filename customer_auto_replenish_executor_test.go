@@ -209,15 +209,29 @@ func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
 }
 
 func TestUncertainAndBlockedHubRunsBlockNewCycle(t *testing.T) {
-	for _, state := range []string{"queued", "ordering", "waiting_inventory", "pushing", "retryable", "uncertain", "blocked_hub"} {
+	for _, state := range []string{"queued", "ordering", "waiting_inventory", "pushing", "retryable", "blocked_hub"} {
 		if !autoReplenishRunStateActive(state) {
-			t.Fatalf("state %q must block a new organization run", state)
+			t.Fatalf("state %q must block a new organization run while incomplete", state)
 		}
 	}
-	for _, state := range []string{"succeeded", "cancelled", "blocked_balance", "blocked_budget", "failed"} {
+	for _, state := range []string{"succeeded", "cancelled", "blocked_balance", "blocked_budget", "failed", "uncertain"} {
 		if autoReplenishRunStateActive(state) {
 			t.Fatalf("terminal state %q unexpectedly blocks all future cycles", state)
 		}
+	}
+}
+
+func TestAutoReplenishActiveClaimUsesCompletedAt(t *testing.T) {
+	payload, err := supplyMigrationFiles.ReadFile("migrations/035_ar_active_completed_at.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := string(payload)
+	if !strings.Contains(sql, "WHERE completed_at IS NULL") {
+		t.Fatal("active org unique index must key off completed_at IS NULL")
+	}
+	if !strings.Contains(sql, "state = 'uncertain'") {
+		t.Fatal("migration must close historically latched uncertain runs")
 	}
 }
 
@@ -233,8 +247,9 @@ func TestAutoReplenishMigrationBackfillsHistoricalWatermarksBeforeRuntimeUse(t *
 	if lowBackfill < 0 || targetBackfill <= lowBackfill || runsTable <= targetBackfill {
 		t.Fatalf("migration does not backfill historical low/target watermarks before live run schema")
 	}
-	if !strings.Contains(sql, "'uncertain', 'blocked_hub'") {
-		t.Fatal("active organization index does not keep uncertain/blocked_hub runs from opening a new cycle")
+	// Historical 018 index listed uncertain; runtime + 035 move active to completed_at IS NULL.
+	if !strings.Contains(sql, "customer_auto_replenish_runs_one_active_org_uq") {
+		t.Fatal("migration must create the one-active-org unique index")
 	}
 }
 

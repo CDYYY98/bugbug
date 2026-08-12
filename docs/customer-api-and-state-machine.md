@@ -294,7 +294,7 @@ poll_interval_seconds: 5–3600
 - 定时模式按 `schedule_interval_minutes` + `schedule_quantity` 补货，不强制水位差；水位模式按 `low_watermark` / `target_watermark` 补齐。
 - Hub 水位优先按 Sub2 `schedulable=true` 且有效期晚于 `forecast_lead_minutes` 的账号统计；字段缺失时退化为显式 `total` 并标记 approximate。
 - 触发后以组织级唯一 active run 防重，使用固定订单幂等键创建锁款订单；库存到位后自动履约并推送 Hub。
-- `uncertain` 不自动重试且阻止下一轮；`retryable` 只重试失败 item；成功或终态后从完成时间开始计算冷却。
+- `uncertain` 为 item 级真模糊终态（不自动重试该 item），run 会写 `completed_at` 并可进入 `manual_review`；组织级 active run 仅看 `completed_at IS NULL`，已完成的 uncertain 不再永久挡下一轮。`running` 是推送进行中，不是终态 uncertain。`retryable` 只重试失败 item；成功或终态后从完成时间开始计算冷却。`manual_review` 超过 15 分钟且无 active run 时自愈回 `monitoring`。
 - 全局 `CODEXFLOW_HUB_LIVE_PUSH=1`、Hub 客户开关和策略开关三者必须同时开启，外部写入才会执行。
 
 运行记录：`GET /api/customer/auto-replenish/runs?limit=20`。

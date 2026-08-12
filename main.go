@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func envTruthy(value string) bool {
@@ -22,7 +23,11 @@ func main() {
 	migrateOnly := flag.Bool("migrate-only", false, "apply configured PostgreSQL migrations and exit")
 	verifyR2 := flag.Bool("verify-r2", false, "verify configured R2 bucket access and exit")
 	smokeTestR2 := flag.Bool("smoke-test-r2", false, "upload, download, and remove an encrypted R2 artifact probe")
+	opsCPAProbeHub := flag.String("ops-cpa-probe-hub", "", "ops: probe CPA auth-files for hub public id and exit")
+	opsRepushOrder := flag.String("ops-repush-order", "", "ops: push pickup order public id to hub and exit")
+	opsRepushHub := flag.String("ops-repush-hub", "", "ops: hub public id for -ops-repush-order")
 	flag.Parse()
+	opsMode := strings.TrimSpace(*opsCPAProbeHub) != "" || strings.TrimSpace(*opsRepushOrder) != ""
 
 	projectDir, err := os.Getwd()
 	if err != nil {
@@ -71,12 +76,31 @@ func main() {
 		if *migrateOnly {
 			return
 		}
-	} else if !*verifyR2 && !*smokeTestR2 && !allowNoDatabase {
+	} else if !*verifyR2 && !*smokeTestR2 && !opsMode && !allowNoDatabase {
 		// Customer/agent APIs require PostgreSQL; starting without it yields opaque 503s.
 		log.Fatal("CODEXFLOW_DATABASE_URL is required (set CODEXFLOW_ALLOW_NO_DATABASE=1 only for non-portal local tooling)")
 	}
 	if *migrateOnly {
 		log.Fatal("-migrate-only requires CODEXFLOW_DATABASE_URL")
+	}
+	if opsMode {
+		if supplyDatabase == nil {
+			log.Fatal("ops mode requires CODEXFLOW_DATABASE_URL")
+		}
+		customers := NewCustomerRepository(supplyDatabase).WithStore(store)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		if hub := strings.TrimSpace(*opsCPAProbeHub); hub != "" {
+			if err := runOpsCPAProbe(ctx, customers, hub); err != nil {
+				log.Fatal(err)
+			}
+		}
+		if order := strings.TrimSpace(*opsRepushOrder); order != "" {
+			if err := runOpsRepushPickup(ctx, customers, order, strings.TrimSpace(*opsRepushHub)); err != nil {
+				log.Fatal(err)
+			}
+		}
+		return
 	}
 	if *verifyR2 {
 		artifactStore, err := NewR2ArtifactStoreFromEnvironment(context.Background())
@@ -115,7 +139,7 @@ func main() {
 	}
 	defer server.Close()
 	address := fmt.Sprintf("%s:%d", *host, *port)
-	log.Printf("build_markers team_1h_ttl_clamp sub2_fp_lockstep_upsert ar_finish_on_completed_push_fail ar_schedule_soft_capacity ar_idempotency_last_exec hub_push_ignore_shelf_ttl")
+	log.Printf("build_markers team_1h_ttl_clamp sub2_fp_lockstep_upsert ar_finish_on_completed_push_fail ar_schedule_soft_capacity ar_idempotency_last_exec hub_push_ignore_shelf_ttl ar_running_settle")
 	log.Printf("Codex Flow Go 已启动: http://%s", address)
 	if err := http.ListenAndServe(address, server.Handler()); err != nil {
 		log.Fatal(err)

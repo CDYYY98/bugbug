@@ -20,7 +20,7 @@ func customerPortalPage(t *testing.T) string {
 func TestCustomerPortalStructuredErrorsAndVisibleFailures(t *testing.T) {
 	page := customerPortalPage(t)
 	for _, fragment := range []string{
-		`error.code=payload?.code||'error'`,
+		`error.code=payload?.code||(res.status>=502&&res.status<=504?'gateway_error':'error')`,
 		`error.status=Number(payload?.status||res.status)`,
 		`error.field=payload?.field||''`,
 		`error.fields=Array.isArray(payload?.fields)`,
@@ -32,6 +32,9 @@ func TestCustomerPortalStructuredErrorsAndVisibleFailures(t *testing.T) {
 		`Token 已撤销`,
 		`订单已取消，冻结金额已释放`,
 		`货架加载失败`,
+		`sanitizeGatewayError`,
+		`服务暂时不可用`,
+		`gateway_error`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("customer error UI missing %q", fragment)

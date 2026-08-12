@@ -1,0 +1,17 @@
+[Unit]
+Description=Codex Flow customer portal (bugteam.team)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/www/wwwroot/codexflow
+ExecStart=/www/wwwroot/codexflow/run-codexflow.sh
+Restart=always
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=20
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

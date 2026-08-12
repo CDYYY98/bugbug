@@ -248,6 +248,9 @@ func TestManualReviewBlocksNewAutoReplenishClaim(t *testing.T) {
 	if !strings.Contains(text, "interval '15 minutes'") {
 		t.Fatal("uncertain/failed finish must schedule 15m cooloff")
 	}
+	if !strings.Contains(text, "$3::int * interval '1 second'") {
+		t.Fatal("sweeper must use typed interval arithmetic, not bare make_interval param")
+	}
 }
 
 func TestAutoReplenishMigrationBackfillsHistoricalWatermarksBeforeRuntimeUse(t *testing.T) {

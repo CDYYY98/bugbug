@@ -644,9 +644,8 @@ func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, 
 		return CustomerPickupPushResult{}, err
 	}
 	// Reclaim stranded running before this order's claim, even when AR worker is idle.
-	if _, sweepErr := repository.sweepStaleHubImportOperations(ctx, now.UTC()); sweepErr != nil {
-		return CustomerPickupPushResult{}, sweepErr
-	}
+	// Sweep errors must not block a live push.
+	_, _ = repository.sweepStaleHubImportOperations(ctx, now.UTC())
 	var result CustomerPickupPushResult
 	err = repository.withPickupPushOrderLock(ctx, publicID, func(lockCtx context.Context) error {
 		var pushErr error

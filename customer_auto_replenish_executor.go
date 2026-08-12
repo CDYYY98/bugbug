@@ -231,18 +231,19 @@ func (repository *CustomerRepository) ProcessAutoReplenishRound(ctx context.Cont
 	if err := repository.database.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return 0, err
 	}
+	var processErrors []error
 	if _, err := repository.sweepStaleHubImportOperations(ctx, now); err != nil {
-		return 0, err
+		// Sweeper must not stop claiming/advancing runs (fail-open).
+		processErrors = append(processErrors, fmt.Errorf("sweep stale hub import operations: %w", err))
 	}
 	if err := repository.healStaleAutoReplenishManualReview(ctx, now); err != nil {
-		return 0, err
+		processErrors = append(processErrors, err)
 	}
 	policies, err := repository.claimDueAutoReplenishPolicies(ctx, now, limit)
 	if err != nil {
-		return 0, err
+		return 0, errors.Join(append(processErrors, err)...)
 	}
 	progressed := 0
-	var processErrors []error
 	for _, policy := range policies {
 		created, evalErr := repository.evaluateLiveAutoReplenishPolicy(ctx, policy, now, client)
 		if evalErr != nil {
@@ -899,15 +900,19 @@ func (repository *CustomerRepository) sweepStaleHubImportOperations(ctx context.
 	}
 	timeout := hubRunningLeaseTimeout()
 	redacted, _ := json.Marshal(map[string]string{"reason": "running_lease_sweeper"})
+	secs := int(timeout.Seconds())
+	if secs < 1 {
+		secs = 1
+	}
 	command, err := repository.database.pool.Exec(ctx, `
 		UPDATE supply_adapter_operations
 		SET state='retryable',
 		    result_redacted=$1::jsonb,
-		    updated_at=$2
+		    updated_at=$2::timestamptz
 		WHERE state='running'
 		  AND operation='import'
-		  AND updated_at < $2 - make_interval(secs => $3)`,
-		redacted, now.UTC(), int(timeout.Seconds()))
+		  AND updated_at < $2::timestamptz - ($3::int * interval '1 second')`,
+		redacted, now.UTC(), secs)
 	if err != nil {
 		return 0, fmt.Errorf("sweep stale hub import operations: %w", err)
 	}

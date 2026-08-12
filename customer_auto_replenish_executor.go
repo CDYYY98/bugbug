@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -31,8 +32,10 @@ func requireAutoReplenishRunLease(command pgconn.CommandTag, err error) error {
 }
 
 func autoReplenishRunStateActive(state string) bool {
+	// In-flight states that normally keep completed_at NULL. Terminal outcomes
+	// (including uncertain) always write completed_at and must not latch forever.
 	switch state {
-	case "queued", "ordering", "waiting_inventory", "pushing", "retryable", "uncertain", "blocked_hub":
+	case "queued", "ordering", "waiting_inventory", "pushing", "retryable", "blocked_hub":
 		return true
 	default:
 		return false
@@ -228,6 +231,12 @@ func (repository *CustomerRepository) ProcessAutoReplenishRound(ctx context.Cont
 	if err := repository.database.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return 0, err
 	}
+	if _, err := repository.sweepStaleHubImportOperations(ctx, now); err != nil {
+		return 0, err
+	}
+	if err := repository.healStaleAutoReplenishManualReview(ctx, now); err != nil {
+		return 0, err
+	}
 	policies, err := repository.claimDueAutoReplenishPolicies(ctx, now, limit)
 	if err != nil {
 		return 0, err
@@ -291,7 +300,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishPolicies(ctx context.
 		  AND NOT EXISTS (
 			SELECT 1 FROM customer_auto_replenish_runs active_run
 			WHERE active_run.organization_id = settings.organization_id
-			  AND active_run.state IN ('queued','ordering','waiting_inventory','pushing','retryable','uncertain','blocked_hub')
+			  AND active_run.completed_at IS NULL
 		  )
 		ORDER BY settings.next_evaluation_at NULLS FIRST, settings.organization_id
 		FOR UPDATE OF settings SKIP LOCKED
@@ -696,6 +705,7 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		case "retryable":
 			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分项目可重试", now)
 		default:
+			// in_progress / not_started / unexpected: short retry, never latch manual_review
 			return repository.retryAutoReplenishRun(ctx, run, "Hub 推送尚未完成", now)
 		}
 	}
@@ -835,7 +845,7 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 	command, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_runs
 		SET state=$2, next_attempt_at=NULL, last_error=$3,
-		    completed_at=CASE WHEN $2 IN ('uncertain','blocked_hub') THEN NULL ELSE clock_timestamp() END,
+		    completed_at=CASE WHEN $2 = 'blocked_hub' THEN NULL ELSE clock_timestamp() END,
 		    updated_at=clock_timestamp()
 		WHERE id=$1 AND run_version=$4`,
 		run.InternalID, state, message, run.RunVersion)
@@ -868,6 +878,60 @@ func (repository *CustomerRepository) setAutoReplenishPolicyStatus(ctx context.C
 		    last_hub_available=COALESCE($5,last_hub_available), updated_at=$6,
 		    version=version+1
 		WHERE organization_id=$1`, organizationID, state, reason, message, available, now)
+}
+
+func hubRunningLeaseTimeout() time.Duration {
+	return clampDuration(
+		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 2*time.Minute),
+		30*time.Second,
+		30*time.Minute,
+	)
+}
+
+func (repository *CustomerRepository) sweepStaleHubImportOperations(ctx context.Context, now time.Time) (int64, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return 0, nil
+	}
+	timeout := hubRunningLeaseTimeout()
+	redacted, _ := json.Marshal(map[string]string{"reason": "running_lease_sweeper"})
+	command, err := repository.database.pool.Exec(ctx, `
+		UPDATE supply_adapter_operations
+		SET state='retryable',
+		    result_redacted=$1::jsonb,
+		    updated_at=$2
+		WHERE state='running'
+		  AND operation='import'
+		  AND updated_at < $2 - make_interval(secs => $3)`,
+		redacted, now.UTC(), int(timeout.Seconds()))
+	if err != nil {
+		return 0, fmt.Errorf("sweep stale hub import operations: %w", err)
+	}
+	return command.RowsAffected(), nil
+}
+
+func (repository *CustomerRepository) healStaleAutoReplenishManualReview(ctx context.Context, now time.Time) error {
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return nil
+	}
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings settings
+		SET policy_state='monitoring',
+		    last_trigger_reason='manual_review_timeout_heal',
+		    last_error='',
+		    next_evaluation_at=$1,
+		    updated_at=$1,
+		    version=version+1
+		WHERE settings.policy_state='manual_review'
+		  AND settings.updated_at < $1 - interval '15 minutes'
+		  AND NOT EXISTS (
+			SELECT 1 FROM customer_auto_replenish_runs active_run
+			WHERE active_run.organization_id = settings.organization_id
+			  AND active_run.completed_at IS NULL
+		  )`, now.UTC())
+	if err != nil {
+		return fmt.Errorf("heal stale auto-replenish manual_review: %w", err)
+	}
+	return nil
 }
 
 func redactedAutoReplenishError(err error, fallback string) string {

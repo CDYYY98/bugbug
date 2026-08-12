@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -642,7 +643,35 @@ func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, 
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}
-	return repository.pushPickupOrderWithAdapter(ctx, principal, publicID, config, adapter, now)
+	var result CustomerPickupPushResult
+	err = repository.withPickupPushOrderLock(ctx, publicID, func(lockCtx context.Context) error {
+		var pushErr error
+		result, pushErr = repository.pushPickupOrderWithAdapter(lockCtx, principal, publicID, config, adapter, now)
+		return pushErr
+	})
+	return result, err
+}
+
+func (repository *CustomerRepository) withPickupPushOrderLock(ctx context.Context, orderPublicID string, fn func(context.Context) error) error {
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return errors.New("customer repository is not initialized")
+	}
+	if fn == nil {
+		return errors.New("pickup push lock callback is required")
+	}
+	conn, err := repository.database.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire pickup push lock connection: %w", err)
+	}
+	defer conn.Release()
+	lockKey := "pickup_push:" + strings.TrimSpace(orderPublicID)
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext($1))`, lockKey); err != nil {
+		return fmt.Errorf("pickup push advisory lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext($1))`, lockKey)
+	}()
+	return fn(ctx)
 }
 
 type pickupPushClaim struct {
@@ -693,6 +722,20 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}
+	claimedIDs := make([]string, 0, len(claims))
+	operationIDs := make(map[string]string, len(claims))
+	for _, claim := range claims {
+		claimedIDs = append(claimedIDs, claim.OperationID)
+		operationIDs[claim.Item.ID] = claim.OperationID
+	}
+	settled := make(map[string]bool, len(claimedIDs))
+	var settleOnce sync.Once
+	settleClaimed := func(reason string) {
+		settleOnce.Do(func() {
+			repository.settleUnfinishedPickupPushClaims(claimedIDs, settled, reason)
+		})
+	}
+	defer settleClaimed("push_path_aborted")
 	if len(claims) > 0 {
 		items := make([]SupplyDeliveryItem, 0, len(claims))
 		for _, claim := range claims {
@@ -706,19 +749,64 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 			return pickupPushIdempotencyKey(config, orderID, itemID)
 		})
 		if err != nil {
+			settleClaimed("push_path_aborted")
 			return CustomerPickupPushResult{}, err
 		}
-		operationIDs := make(map[string]string, len(claims))
-		for _, claim := range claims {
-			operationIDs[claim.Item.ID] = claim.OperationID
+		finishReason := "finish_partial_failure"
+		if ctx.Err() != nil {
+			finishReason = "ctx_done"
 		}
 		for _, result := range results {
-			if err := repository.finishPickupPushOperation(ctx, operationIDs[result.DeliveryItemID], result, now); err != nil {
-				return CustomerPickupPushResult{}, err
+			operationID := operationIDs[result.DeliveryItemID]
+			if operationID == "" {
+				continue
 			}
+			if hook := finishPickupPushOperationTestHook; hook != nil {
+				if hookErr := hook(operationID); hookErr != nil {
+					continue
+				}
+			}
+			if err := repository.finishPickupPushOperation(ctx, operationID, result, now); err != nil {
+				continue
+			}
+			settled[operationID] = true
 		}
+		settleClaimed(finishReason)
+	} else {
+		settleClaimed("push_path_aborted")
 	}
 	return repository.pickupPushResult(ctx, delivery, config, skipped, now)
+}
+
+// finishPickupPushOperationTestHook lets tests force a finish failure while keeping
+// production paths free of injected errors. Nil in normal operation.
+var finishPickupPushOperationTestHook func(operationID string) error
+
+func (repository *CustomerRepository) settleUnfinishedPickupPushClaims(claimedIDs []string, settled map[string]bool, reason string) {
+	if repository == nil || len(claimedIDs) == 0 {
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "push_path_aborted"
+	}
+	bg, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	for _, operationID := range claimedIDs {
+		if operationID == "" || settled[operationID] {
+			continue
+		}
+		_ = repository.finishPickupPushOperation(bg, operationID, retryablePickupPushAbortResult(reason), now)
+		settled[operationID] = true
+	}
+}
+
+func retryablePickupPushAbortResult(reason string) SupplyAdapterOperationResult {
+	return SupplyAdapterOperationResult{
+		State: supplyOperationRetryable,
+		Err:   fmt.Errorf("%s", strings.TrimSpace(reason)),
+	}
 }
 
 func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliveryItem) string {
@@ -903,6 +991,7 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			skipped++
 			continue
 		}
+		reclaim := false
 		switch state {
 		case "running":
 			runningTimeout := clampDuration(
@@ -910,22 +999,28 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 				30*time.Second,
 				30*time.Minute,
 			)
-			if !operationUpdatedAt.Add(runningTimeout).After(now.UTC()) {
-				redacted, _ := json.Marshal(map[string]string{"reason": "running_lease_expired"})
-				if _, err := tx.Exec(ctx, `
-					UPDATE supply_adapter_operations
-					SET state='uncertain',result_redacted=$2,updated_at=$3
-					WHERE id=$1 AND state='running'`,
-					operationID, redacted, now.UTC()); err != nil {
-					return nil, 0, err
-				}
+			if operationUpdatedAt.Add(runningTimeout).After(now.UTC()) {
+				skipped++
+				continue
 			}
-			skipped++
-			continue
+			redacted, _ := json.Marshal(map[string]string{"reason": "running_lease_expired"})
+			if _, err := tx.Exec(ctx, `
+				UPDATE supply_adapter_operations
+				SET state='retryable',result_redacted=$2,updated_at=$3
+				WHERE id=$1 AND state='running'`,
+				operationID, redacted, now.UTC()); err != nil {
+				return nil, 0, err
+			}
+			reclaim = true
 		case string(supplyOperationSucceeded), string(supplyOperationUncertain):
 			skipped++
 			continue
 		case string(supplyOperationRetryable), "queued", "cancelled":
+			reclaim = true
+		default:
+			skipped++
+		}
+		if reclaim {
 			if _, err := tx.Exec(ctx, `
 				UPDATE supply_adapter_operations
 				SET state='running',attempt=$2,request_digest=$3,
@@ -934,8 +1029,6 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 				return nil, 0, err
 			}
 			claims = append(claims, pickupPushClaim{OperationID: operationID, Item: item})
-		default:
-			skipped++
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -999,20 +1092,23 @@ func (repository *CustomerRepository) pickupPushResult(ctx context.Context, deli
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}
-	switch {
-	case result.Succeeded == result.Total && result.Total > 0:
-		result.State = "succeeded"
-		result.Message = "账号已全部推送入池"
-	case result.Uncertain > 0 || result.Running > 0:
-		result.State = "uncertain"
-		result.Message = "部分账号结果未知，已停止自动重试以避免重复导入"
-	case result.Retryable > 0:
-		result.State = "retryable"
-		result.Message = "部分账号推送失败，可再次点击重试"
-	default:
-		result.State = "not_started"
-		result.Message = "尚未推送"
-	}
+	result.State, result.Message = classifyPickupPushState(result)
 	_ = now
 	return result, nil
+}
+
+func classifyPickupPushState(result CustomerPickupPushResult) (state, message string) {
+	switch {
+	case result.Succeeded == result.Total && result.Total > 0:
+		return "succeeded", "账号已全部推送入池"
+	case result.Uncertain > 0:
+		return "uncertain", "部分账号结果未知，已停止自动重试以避免重复导入"
+	case result.Running > 0:
+		// Running is in-flight, not a terminal unknown outcome.
+		return "retryable", "部分账号仍在推送或可重试，请稍后重试"
+	case result.Retryable > 0:
+		return "retryable", "部分账号推送失败，可再次点击重试"
+	default:
+		return "not_started", "尚未推送"
+	}
 }

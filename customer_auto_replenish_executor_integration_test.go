@@ -279,6 +279,50 @@ func TestUncertainAutoReplenishRunBlocksNewOrganizationCycle(t *testing.T) {
 	}
 }
 
+func TestCompletedUncertainAutoReplenishRunDoesNotBlockNewCycle(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "uncertain-done", 5000)
+	ctx := context.Background()
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, liveAutoReplenishTestSettings("auto-replenish-uncertain-done", hub.PublicID, 500), now); err != nil {
+		t.Fatal(err)
+	}
+	runID, err := newSupplyID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicSeed, err := newCustomerPublicID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		INSERT INTO customer_auto_replenish_runs(
+			id, public_id, organization_id, settings_version, hub_connection_id,
+			product_code, trigger_reason, idempotency_key_sha256, hub_available_before,
+			requested_quantity, quoted_total_fen, max_budget_fen, auto_push_enabled,
+			state, next_attempt_at, created_at, updated_at, completed_at
+		)
+		SELECT $1,$2,$3,settings.version,hub.id,$4,'test_uncertain_done',$5,0,1,500,500,TRUE,
+		       'uncertain',NULL,$6,$6,$6
+		FROM customer_auto_replenish_settings settings
+		JOIN customer_hub_connections hub ON hub.id=settings.hub_connection_id
+		WHERE settings.organization_id=$3`, runID, "ar_"+publicSeed[4:], principal.OrganizationID,
+		"auto-replenish-uncertain-done", sha256Hex([]byte("uncertain-done-cycle")), now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET next_evaluation_at=$2, policy_state='monitoring', updated_at=$2
+		WHERE organization_id=$1`, principal.OrganizationID, now); err != nil {
+		t.Fatal(err)
+	}
+	progressed, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progressed < 1 {
+		t.Fatalf("completed uncertain must not latch; progressed=%d", progressed)
+	}
+}
+
 type autoReplenishTestHub struct {
 	*httptest.Server
 	PublicID string

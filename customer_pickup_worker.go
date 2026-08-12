@@ -41,11 +41,49 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 			SELECT pickup.public_id, pickup.product_id, pickup.outstanding_quantity,
 			       pickup.organization_id, pickup.requested_by_user_id,
 			       pickup.priority_class, pickup.created_at,
+			       pickup.reservation_expires_at <= clock_timestamp() AS expired,
+			       EXISTS (
+			           SELECT 1 FROM supply_delivery_batches batch
+			           WHERE batch.commerce_order_id=pickup.id
+			             AND (
+			                 batch.state='reserved'
+			                 OR (batch.state='preparing' AND batch.lease_until < clock_timestamp())
+			                 OR (batch.state='retryable' AND batch.next_attempt_at <= clock_timestamp())
+			             )
+			       ) AS has_due_batch,
+			       EXISTS (
+			           SELECT 1
+			           FROM supply_units unit
+			           JOIN supply_identities identity ON identity.id=unit.identity_id
+			           WHERE unit.capability_code=product.code
+			             AND unit.status='ready'
+			             AND unit.expires_at >= clock_timestamp()+interval '10 minutes'
+			             AND identity.status='ready'
+			             AND COALESCE(identity.workspace_external_id,'') <> ''
+			             AND (
+			                 pickup.expiry_bucket_start IS NULL
+			                 OR (
+			                     unit.expires_at >= pickup.expiry_bucket_start
+			                     AND unit.expires_at < pickup.expiry_bucket_start+interval '10 minutes'
+			                 )
+			             )
+			             AND EXISTS (
+			                 SELECT 1 FROM supply_credential_revisions credential
+			                 WHERE credential.identity_id=unit.identity_id
+			                   AND credential.kind='session'
+			                   AND credential.revoked_at IS NULL
+			                   AND (
+			                       credential.secret_ref LIKE 'redis:sub2:workspace:%'
+			                       OR credential.secret_ref LIKE 'redis:sub2:v1:%'
+			                   )
+			             )
+			       ) AS has_sellable_inventory,
 			       row_number() OVER (
 			           PARTITION BY pickup.product_id
 			           ORDER BY pickup.priority_class, pickup.created_at, pickup.public_id
 			       ) AS product_ordinal
 			FROM customer_pickup_orders AS pickup
+			JOIN customer_products AS product ON product.id=pickup.product_id
 			WHERE pickup.state IN ('waiting_inventory', 'partial', 'ready')
 			  AND pickup.outstanding_quantity > 0
 		)
@@ -59,7 +97,8 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 		  ON user_account.id = fifo.requested_by_user_id
 		 AND user_account.organization_id = fifo.organization_id
 		WHERE fifo.product_ordinal <= $2
-		ORDER BY fifo.priority_class, fifo.created_at, fifo.public_id
+		ORDER BY fifo.product_ordinal, fifo.expired DESC, fifo.has_due_batch DESC,
+		         fifo.has_sellable_inventory DESC, fifo.priority_class, fifo.created_at, fifo.public_id
 		LIMIT $1`, limit, repository.parallelDeliveryRuntime().cfg.WorkerCount)
 	if err != nil {
 		return 0, fmt.Errorf("load automatic pickup product FIFO heads: %w", err)
@@ -121,7 +160,7 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 		}
 		weight := cappedParallelDeliveryWeight(candidate.Outstanding, runtime.cfg.AdmissionMaxWeight)
 		if reservedWeight+weight > runtime.cfg.AdmissionMaxWeight {
-			break
+			continue
 		}
 		release, acquireErr := runtime.acquire(ctx, candidate.Outstanding)
 		if acquireErr != nil {

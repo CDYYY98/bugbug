@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,7 +19,9 @@ import (
 var supplyMigrationFiles embed.FS
 
 type SupplyPostgres struct {
-	pool *pgxpool.Pool
+	pool         *pgxpool.Pool
+	deliveryOnce sync.Once
+	delivery     *customerParallelDeliveryRuntime
 }
 
 var requiredSupplyMigrations = []string{
@@ -27,6 +30,7 @@ var requiredSupplyMigrations = []string{
 	"030_agent_rate_revaluation.sql",
 	"031_parallel_supply_ingest.sql",
 	"032_parallel_delivery.sql",
+	"033_auto_replenish_run_fencing.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -169,6 +173,14 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				SELECT 1 FROM information_schema.columns
 				WHERE table_schema=current_schema()
 				  AND table_name='customer_redeem_batches' AND column_name='issuer_rate_snapshot'
+			)`,
+		},
+		{
+			label: "customer_auto_replenish_runs.run_version",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_auto_replenish_runs' AND column_name='run_version'
 			)`,
 		},
 		{

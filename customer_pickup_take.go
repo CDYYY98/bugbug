@@ -105,6 +105,25 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 	if state == "cancelled" {
 		return CustomerPickupTakeResult{}, false, errors.New("pickup order is cancelled")
 	}
+	if !repository.legacyParallelBypass {
+		var activeParallelBatchID string
+		err = tx.QueryRow(ctx, `
+			SELECT id
+			FROM supply_delivery_batches
+			WHERE commerce_order_id=$1 AND state IN ('reserved','preparing','retryable')
+			ORDER BY created_at
+			LIMIT 1
+			FOR UPDATE`, orderID).Scan(&activeParallelBatchID)
+		if err == nil {
+			return CustomerPickupTakeResult{
+				Order: order, Status: state, RetryAfterSeconds: 2,
+				Message: "订单正在并行交付，请稍后重试",
+			}, false, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return CustomerPickupTakeResult{}, false, fmt.Errorf("lock active parallel delivery batch: %w", err)
+		}
+	}
 
 	var walletID string
 	var original, captured, releasedHold int64

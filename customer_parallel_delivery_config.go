@@ -41,7 +41,10 @@ type customerParallelDeliveryConfig struct {
 
 func loadCustomerParallelDeliveryConfig() customerParallelDeliveryConfig {
 	cfg := customerParallelDeliveryConfig{
-		Enabled:            supplyEnvBoolDefault("CODEXFLOW_PARALLEL_DELIVERY", true),
+		// Parallel delivery is a migration-gated capability. Missing deployment
+		// configuration must fail closed so an older schema cannot accidentally
+		// receive new batch states during a rollback or fresh installation.
+		Enabled:            supplyEnvBoolDefault("CODEXFLOW_PARALLEL_DELIVERY", false),
 		AdmissionMaxWeight: int64(supplyEnvIntDefault("CODEXFLOW_PARALLEL_DELIVERY_MAX_WEIGHT", int(defaultCustomerParallelDeliveryMaxWeight))),
 		AcquireTimeout:     supplyEnvDurationDefault("CODEXFLOW_PARALLEL_DELIVERY_ACQUIRE_TIMEOUT", defaultCustomerParallelDeliveryAcquireTimeout),
 		WorkerCount:        supplyEnvIntDefault("CODEXFLOW_PARALLEL_DELIVERY_WORKER_COUNT", defaultCustomerParallelDeliveryWorkerCount),
@@ -107,7 +110,14 @@ func (repository *CustomerRepository) parallelDeliveryRuntime() *customerParalle
 		return nil
 	}
 	repository.deliveryOnce.Do(func() {
-		repository.delivery = newCustomerParallelDeliveryRuntime(loadCustomerParallelDeliveryConfig())
+		if repository.database == nil {
+			repository.delivery = newCustomerParallelDeliveryRuntime(loadCustomerParallelDeliveryConfig())
+			return
+		}
+		repository.database.deliveryOnce.Do(func() {
+			repository.database.delivery = newCustomerParallelDeliveryRuntime(loadCustomerParallelDeliveryConfig())
+		})
+		repository.delivery = repository.database.delivery
 	})
 	return repository.delivery
 }

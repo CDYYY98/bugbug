@@ -27,17 +27,19 @@ var (
 )
 
 type CustomerRepository struct {
-	database        *SupplyPostgres
-	store           *Store
-	storeMu         sync.Mutex
-	artifacts       *R2ArtifactStore
-	artifactKey     ArtifactEncryptionKey
-	lastDevOTP      string
-	lastDevOTPEmail string
-	ingestOnce      sync.Once
-	ingest          *supplyIngestRuntime
-	deliveryOnce    sync.Once
-	delivery        *customerParallelDeliveryRuntime
+	database             *SupplyPostgres
+	store                *Store
+	storeMu              sync.Mutex
+	artifacts            *R2ArtifactStore
+	artifactKey          ArtifactEncryptionKey
+	lastDevOTP           string
+	lastDevOTPEmail      string
+	ingestOnce           sync.Once
+	ingest               *supplyIngestRuntime
+	deliveryOnce         sync.Once
+	delivery             *customerParallelDeliveryRuntime
+	immediateBeforeTake  func()
+	legacyParallelBypass bool
 }
 
 type CustomerPrincipal struct {

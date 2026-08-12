@@ -1,0 +1,176 @@
+package main
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestPickupPushGenerationRejectsRotatedSub2Destination(t *testing.T) {
+	item := SupplyDeliveryItem{
+		ID:          "item-1",
+		Email:       "account@example.test",
+		Sub2Account: json.RawMessage(`{"name":"Account","credentials":{"email":"account@example.test"}}`),
+	}
+	original := CustomerHubAdapterConfig{
+		HubType:            "sub2api",
+		BaseURL:            "https://hub.example.test/root/",
+		APIKey:             "key-one",
+		GroupIDs:           []int{8, 2},
+		AccountConcurrency: 30,
+		UpdateExisting:     true,
+	}
+	originalDigest := pickupPushRequestDigest(original, item)
+	equivalent := original
+	equivalent.BaseURL = " https://hub.example.test/root?ignored=1#ignored "
+	if got := pickupPushRequestDigest(equivalent, item); got != originalDigest {
+		t.Fatal("equivalent normalized endpoint changed the request digest")
+	}
+
+	rotations := map[string]CustomerHubAdapterConfig{
+		"endpoint": func() CustomerHubAdapterConfig {
+			rotated := original
+			rotated.BaseURL = "https://replacement.example.test/root"
+			return rotated
+		}(),
+		"api_key": func() CustomerHubAdapterConfig {
+			rotated := original
+			rotated.APIKey = "key-two"
+			return rotated
+		}(),
+	}
+	states := map[string]pickupPushGenerationAction{
+		"running":   pickupPushGenerationFailClosed,
+		"retryable": pickupPushGenerationFailClosed,
+		"succeeded": pickupPushGenerationPreserveSucceeded,
+	}
+	for rotationName, rotated := range rotations {
+		rotatedDigest := pickupPushRequestDigest(rotated, item)
+		if rotatedDigest == originalDigest {
+			t.Fatalf("%s rotation did not change the request digest", rotationName)
+		}
+		for state, want := range states {
+			t.Run(rotationName+"/"+state, func(t *testing.T) {
+				if got := pickupPushGenerationCompatibility(
+					state, originalDigest, rotatedDigest, pickupPushLegacyRequestDigest(rotated, item),
+				); got != want {
+					t.Fatalf("generation action = %d, want %d", got, want)
+				}
+			})
+		}
+		if pickupPushIdempotencyKey(original, "order-1", item.ID) != pickupPushIdempotencyKey(rotated, "order-1", item.ID) {
+			t.Fatalf("%s rotation changed the external idempotency key", rotationName)
+		}
+	}
+}
+
+func TestPickupPushGenerationBindsCPADestination(t *testing.T) {
+	item := SupplyDeliveryItem{
+		ID:          "item-cpa",
+		CPAAuthFile: json.RawMessage(`{"type":"codex","email":"account@example.test","access_token":"secret"}`),
+	}
+	original := CustomerHubAdapterConfig{
+		HubType: "cpa",
+		BaseURL: "https://cpa.example.test/management/",
+		APIKey:  "management-key-one",
+	}
+	originalDigest := pickupPushRequestDigest(original, item)
+	for name, mutate := range map[string]func(*CustomerHubAdapterConfig){
+		"endpoint": func(config *CustomerHubAdapterConfig) {
+			config.BaseURL = "https://replacement-cpa.example.test/management"
+		},
+		"api_key": func(config *CustomerHubAdapterConfig) {
+			config.APIKey = "management-key-two"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rotated := original
+			mutate(&rotated)
+			rotatedDigest := pickupPushRequestDigest(rotated, item)
+			if rotatedDigest == originalDigest {
+				t.Fatal("CPA destination rotation did not change the request digest")
+			}
+			for _, state := range []string{"running", "retryable"} {
+				if got := pickupPushGenerationCompatibility(
+					state, originalDigest, rotatedDigest, pickupPushLegacyRequestDigest(rotated, item),
+				); got != pickupPushGenerationFailClosed {
+					t.Fatalf("CPA %s generation action = %d, want fail closed", state, got)
+				}
+			}
+			if got := pickupPushGenerationCompatibility(
+				"succeeded", originalDigest, rotatedDigest, pickupPushLegacyRequestDigest(rotated, item),
+			); got != pickupPushGenerationPreserveSucceeded {
+				t.Fatalf("CPA succeeded generation action = %d, want preserve succeeded", got)
+			}
+			if pickupPushIdempotencyKey(original, "order-1", item.ID) != pickupPushIdempotencyKey(rotated, "order-1", item.ID) {
+				t.Fatal("CPA credential rotation changed the external idempotency key")
+			}
+		})
+	}
+}
+
+func TestPickupPushGenerationAcceptsLegacyDigestForMigration(t *testing.T) {
+	item := SupplyDeliveryItem{
+		ID:          "legacy-item",
+		Email:       "legacy@example.test",
+		Sub2Account: json.RawMessage(`{"credentials":{"email":"legacy@example.test"}}`),
+	}
+	config := CustomerHubAdapterConfig{
+		HubType: "sub2api", BaseURL: "https://hub.example.test",
+		APIKey: "rotated-secret", GroupIDs: []int{2}, AccountConcurrency: 20,
+		UpdateExisting: true,
+	}
+	current := pickupPushRequestDigest(config, item)
+	legacy := pickupPushLegacyRequestDigest(config, item)
+	if current == legacy {
+		t.Fatal("legacy and destination-bound digests unexpectedly match")
+	}
+	if got := pickupPushGenerationCompatibility(
+		"retryable", legacy, current, legacy,
+	); got != pickupPushGenerationCompatible {
+		t.Fatalf("legacy retry compatibility=%d, want compatible", got)
+	}
+}
+
+func TestPickupPushGenerationBindsPayloadOptions(t *testing.T) {
+	item := SupplyDeliveryItem{
+		ID:          "item-1",
+		Email:       "account@example.test",
+		Sub2Account: json.RawMessage(`{"credentials":{"email":"account@example.test"}}`),
+	}
+	original := CustomerHubAdapterConfig{
+		HubType:            "sub2api",
+		BaseURL:            "https://hub.example.test",
+		APIKey:             "key",
+		GroupIDs:           []int{2, 8},
+		AccountConcurrency: 30,
+		UpdateExisting:     true,
+	}
+	originalDigest := pickupPushRequestDigest(original, item)
+	defaultedConcurrency := original
+	defaultedConcurrency.AccountConcurrency = 0
+	explicitDefaultConcurrency := original
+	explicitDefaultConcurrency.AccountConcurrency = 20
+	if pickupPushRequestDigest(defaultedConcurrency, item) != pickupPushRequestDigest(explicitDefaultConcurrency, item) {
+		t.Fatal("defaulted and explicit adapter concurrency produced different digests")
+	}
+	for name, mutate := range map[string]func(*CustomerHubAdapterConfig){
+		"hub_type": func(config *CustomerHubAdapterConfig) { config.HubType = "cpa" },
+		"groups": func(config *CustomerHubAdapterConfig) {
+			config.GroupIDs = []int{2, 9}
+		},
+		"account_concurrency": func(config *CustomerHubAdapterConfig) {
+			config.AccountConcurrency = 31
+		},
+		"update_existing": func(config *CustomerHubAdapterConfig) {
+			config.UpdateExisting = false
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := original
+			mutate(&changed)
+			if pickupPushRequestDigest(changed, item) == originalDigest {
+				t.Fatal("payload-affecting option did not change the request digest")
+			}
+		})
+	}
+}

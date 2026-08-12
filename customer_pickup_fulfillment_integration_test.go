@@ -236,6 +236,18 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 	if err != nil || riskInventory.Available < 1 {
 		t.Fatalf("failed settlement must roll back inventory reservation: %#v, %v", riskInventory, err)
 	}
+	if _, err := database.pool.Exec(ctx, `
+		WITH expired_order AS (
+			UPDATE customer_pickup_orders
+			SET reservation_expires_at=clock_timestamp()-interval '1 second'
+			WHERE public_id=$1
+			RETURNING hold_id
+		)
+		UPDATE customer_wallet_holds
+		SET expires_at=clock_timestamp()-interval '1 second'
+		WHERE id=(SELECT hold_id FROM expired_order)`, riskOrder.PublicID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := repository.TakePickupOrder(ctx, principal, riskOrder.PublicID, riskNow.Add(2*time.Hour)); !errors.Is(err, ErrPickupReservationExpired) {
 		t.Fatalf("take after reservation expiry = %v, want ErrPickupReservationExpired", err)
 	}

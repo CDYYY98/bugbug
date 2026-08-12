@@ -15,6 +15,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"030_agent_rate_revaluation.sql",
 		"031_parallel_supply_ingest.sql",
 		"032_parallel_delivery.sql",
+		"033_auto_replenish_run_fencing.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

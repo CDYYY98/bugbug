@@ -592,33 +592,25 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		if err != nil {
 			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "读取自动订单失败"), now)
 		}
-		switch order.State {
-		case "completed":
-			if !run.AutoPush {
-				return repository.finishAutoReplenishRun(ctx, run, "failed", "自动推送未启用", now)
-			}
+		if order.State == "cancelled" && (!run.AutoPush || order.DeliveredQuantity < 1) {
+			return repository.finishAutoReplenishRun(ctx, run, "cancelled", "订单保留期已结束，锁款已释放", now)
+		}
+		if autoReplenishShouldEnterPush(order, run.AutoPush) {
 			command, err := repository.database.pool.Exec(ctx, `
 				UPDATE customer_auto_replenish_runs
 				SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2
 				WHERE id=$1 AND run_version=$3`, run.InternalID, now, run.RunVersion)
 			return requireAutoReplenishRunLease(command, err)
-		case "cancelled":
-			return repository.finishAutoReplenishRun(ctx, run, "cancelled", "订单保留期已结束，锁款已释放", now)
-		case "partial", "waiting_inventory", "ready":
-			command, err := repository.database.pool.Exec(ctx, `
-				UPDATE customer_auto_replenish_runs
-				SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
-				WHERE id=$1 AND run_version=$4`,
-				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
-			return requireAutoReplenishRunLease(command, err)
-		default:
-			command, err := repository.database.pool.Exec(ctx, `
-				UPDATE customer_auto_replenish_runs
-				SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
-				WHERE id=$1 AND run_version=$4`,
-				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
-			return requireAutoReplenishRunLease(command, err)
 		}
+		if order.State == "completed" && !run.AutoPush {
+			return repository.finishAutoReplenishRun(ctx, run, "failed", "自动推送未启用", now)
+		}
+		command, err := repository.database.pool.Exec(ctx, `
+			UPDATE customer_auto_replenish_runs
+			SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
+			WHERE id=$1 AND run_version=$4`,
+			run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+		return requireAutoReplenishRunLease(command, err)
 
 	case "pushing":
 		result, err := repository.PushPickupOrderToHub(ctx, run.Principal, run.PickupOrderID, run.HubID, now, client)
@@ -630,7 +622,32 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		}
 		switch result.State {
 		case "succeeded":
-			return repository.finishAutoReplenishRun(ctx, run, "succeeded", "", now)
+			order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID)
+			if orderErr != nil {
+				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(orderErr, "推送后读取订单失败"), now)
+			}
+			if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+				message := ""
+				if finishState == "cancelled" {
+					message = "订单保留期已结束，已推送已交付部分"
+				}
+				return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
+			}
+			// Partial wave pushed: keep waiting for more inventory (有多少推多少).
+			command, err := repository.database.pool.Exec(ctx, `
+				UPDATE customer_auto_replenish_runs
+				SET state='waiting_inventory', next_attempt_at=$2, last_error='', updated_at=$3
+				WHERE id=$1 AND run_version=$4`,
+				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+			if err := requireAutoReplenishRunLease(command, err); err != nil {
+				return err
+			}
+			_, _ = repository.database.pool.Exec(ctx, `
+				UPDATE customer_auto_replenish_settings
+				SET policy_state='delivering', last_trigger_reason='partial_hub_push',
+				    last_error='', updated_at=$2, version=version+1
+				WHERE organization_id=$1`, run.Principal.OrganizationID, now)
+			return nil
 		case "uncertain":
 			return repository.finishAutoReplenishRun(ctx, run, "uncertain", "Hub 返回未知结果，已停止自动重试", now)
 		case "retryable":
@@ -640,6 +657,34 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		}
 	}
 	return nil
+}
+
+// autoReplenishShouldEnterPush reports whether delivered seats should be pushed
+// now (including partial waves) instead of waiting for full order completion.
+func autoReplenishShouldEnterPush(order CustomerPickupOrder, autoPush bool) bool {
+	if !autoPush || order.DeliveredQuantity < 1 {
+		return false
+	}
+	switch order.State {
+	case "completed", "partial", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+// autoReplenishAfterPushOutcome decides whether a successful hub push ends the
+// run. Partial orders keep the run open so later waves can push asynchronously.
+func autoReplenishAfterPushOutcome(order CustomerPickupOrder) (finish bool, finishState string) {
+	switch order.State {
+	case "completed":
+		return true, "succeeded"
+	case "cancelled":
+		// Remainder released; delivered seats were already pushed.
+		return true, "succeeded"
+	default:
+		return false, ""
+	}
 }
 
 func (repository *CustomerRepository) ensureAutoReplenishRunLease(ctx context.Context, run CustomerAutoReplenishRun) error {

@@ -138,6 +138,36 @@ func TestNormalizeAutoReplenishWatermarkModeRequiresTargetAboveLow(t *testing.T)
 	}
 }
 
+func TestAutoReplenishShouldEnterPushOnPartialWaves(t *testing.T) {
+	if !autoReplenishShouldEnterPush(CustomerPickupOrder{State: "partial", DeliveredQuantity: 12}, true) {
+		t.Fatal("partial delivered seats must enter pushing")
+	}
+	if autoReplenishShouldEnterPush(CustomerPickupOrder{State: "partial", DeliveredQuantity: 0}, true) {
+		t.Fatal("empty partial must keep waiting")
+	}
+	if autoReplenishShouldEnterPush(CustomerPickupOrder{State: "waiting_inventory", DeliveredQuantity: 0}, true) {
+		t.Fatal("waiting without delivery must keep waiting")
+	}
+	if !autoReplenishShouldEnterPush(CustomerPickupOrder{State: "cancelled", DeliveredQuantity: 3}, true) {
+		t.Fatal("cancelled with delivered seats must still push")
+	}
+	if autoReplenishShouldEnterPush(CustomerPickupOrder{State: "completed", DeliveredQuantity: 5}, false) {
+		t.Fatal("auto-push disabled must not enter pushing")
+	}
+}
+
+func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
+	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "partial", DeliveredQuantity: 10, OutstandingQuantity: 90}); finish || state != "" {
+		t.Fatalf("partial after push = finish=%v state=%q, want keep open", finish, state)
+	}
+	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "completed", DeliveredQuantity: 100}); !finish || state != "succeeded" {
+		t.Fatalf("completed after push = finish=%v state=%q, want succeeded", finish, state)
+	}
+	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "cancelled", DeliveredQuantity: 10}); !finish || state != "succeeded" {
+		t.Fatalf("cancelled after push = finish=%v state=%q, want succeeded", finish, state)
+	}
+}
+
 func TestUncertainAndBlockedHubRunsBlockNewCycle(t *testing.T) {
 	for _, state := range []string{"queued", "ordering", "waiting_inventory", "pushing", "retryable", "uncertain", "blocked_hub"} {
 		if !autoReplenishRunStateActive(state) {

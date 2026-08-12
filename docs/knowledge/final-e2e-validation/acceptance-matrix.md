@@ -79,6 +79,6 @@
 
 - [完成] 本分支已提交功能修复 `690d8f7`、清理 `c6c8987`、race/审计 `ab16ed6`。
 - [完成] Phase A/B/C 复验与压测门禁（隔离环境）。
-- [进行中] Phase D：PR [#14](https://github.com/35844493/teambug/pull/14) → `main`（已开；合并后勾完成）。
-- [待办] Phase E：生产 canary（禁止把过期 551/553 写入真实可售库存）——**合入后另开维护窗，不在本 PR 范围**。
-- [待办] Phase F：F-006 观测性与管理台/teampro 长尾增强——**不阻断合入，属后续增强**。
+- [完成] Phase D：PR [#14](https://github.com/35844493/teambug/pull/14) 已合入 `main`（merge `a7cc2d7`）。
+- [待办] Phase E：生产 canary（禁止把过期 551/553 写入真实可售库存）——另开维护窗。
+- [待办] Phase F：F-006 观测性与管理台/teampro 长尾增强——不阻断，属后续。

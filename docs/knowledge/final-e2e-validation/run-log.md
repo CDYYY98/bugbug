@@ -250,5 +250,5 @@
 - `git merge origin/main`：仅 `customer_pickup_delivery.go` 冲突；保留 parallel-delivery 的
   snapshot/`wave_ordinal`/先 commit TX，并保留本分支 `useLatestCredentials` 刷新路径。
 - 合并提交：`a08ff4d`；调用点补参提交：`6e7bcad`。
-- PR：https://github.com/35844493/teambug/pull/14 → `main`。
-- 计划完工判断：**否**——A/B/C + 阻断修复完成；E（生产 canary）与 F（观测性长尾）仍待办。
+- PR：https://github.com/35844493/teambug/pull/14 → `main`，已合并（merge commit `a7cc2d7`）。
+- 计划完工判断：**否**——A/B/C/D 完成；E（生产 canary）与 F（观测性长尾）仍待办。

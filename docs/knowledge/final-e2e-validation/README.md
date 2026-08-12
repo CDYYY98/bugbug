@@ -68,5 +68,5 @@
 ## 当前分支状态
 
 - 功能修复：`690d8f7`；清理：`c6c8987`；race/审计：`ab16ed6`；已 merge `origin/main`（含 parallel-delivery）。
-- Phase D：用户指定 PR → `main`（隔离验收 + 阻断修复合入）。
-- Phase E/F（生产 canary、F-006 观测性、teampro 长尾）**未完工**，不在本 PR 范围。
+- Phase D：已合入 `main`（PR #14 / `a7cc2d7`）。
+- Phase E/F（生产 canary、F-006 观测性、teampro 长尾）**未完工**。

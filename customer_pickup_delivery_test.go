@@ -227,8 +227,11 @@ func TestConvertSub2AccountToCPAAuthFile(t *testing.T) {
 	if file.AccessToken != token || file.RefreshToken != "refresh-secret" || file.IDToken != "id-secret" || file.SessionToken != "session-secret" {
 		t.Fatalf("unexpected CPA credential mapping: %#v", file)
 	}
-	if file.LastRefresh != now.Format(time.RFC3339) || !file.Disabled || file.Expired != "" {
+	if file.LastRefresh != now.Format(time.RFC3339) || file.Disabled || file.Expired != "" {
 		t.Fatalf("unexpected CPA state fields: %#v", file)
+	}
+	if !strings.Contains(string(encoded), `"disabled":false`) {
+		t.Fatalf("CPA auth-file must serialize disabled=false explicitly: %s", encoded)
 	}
 }
 

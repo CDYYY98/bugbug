@@ -55,7 +55,8 @@ type CPAAuthFile struct {
 	SessionToken     string `json:"session_token,omitempty"`
 	LastRefresh      string `json:"last_refresh"`
 	Expired          string `json:"expired,omitempty"`
-	Disabled         bool   `json:"disabled,omitempty"`
+	// Disabled is always serialized (no omitempty) so Hub updates clear sticky CPA disables.
+	Disabled bool `json:"disabled"`
 }
 
 func ConvertSub2AccountToCPAAuthFile(raw json.RawMessage, fallbackEmail string, now time.Time) (json.RawMessage, error) {
@@ -64,7 +65,6 @@ func ConvertSub2AccountToCPAAuthFile(raw json.RawMessage, fallbackEmail string, 
 	}
 	var account struct {
 		Name        string `json:"name"`
-		Disabled    bool   `json:"disabled"`
 		Credentials struct {
 			AccessToken  string          `json:"access_token"`
 			RefreshToken string          `json:"refresh_token"`
@@ -121,7 +121,8 @@ func ConvertSub2AccountToCPAAuthFile(raw json.RawMessage, fallbackEmail string, 
 		RefreshToken:     strings.TrimSpace(account.Credentials.RefreshToken),
 		SessionToken:     strings.TrimSpace(account.Credentials.SessionToken),
 		LastRefresh:      now.UTC().Format(time.RFC3339),
-		Disabled:         account.Disabled,
+		// Hub push always delivers a usable seat; never copy Sub2 disabled into CPA.
+		Disabled: false,
 	}
 	if file.Name == "" {
 		file.Name = email

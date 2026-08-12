@@ -22,7 +22,8 @@ const (
 	sub2ImportContractVersion = "sub2-codex-session-v3"
 	sub2GroupsPath            = "/api/v1/admin/groups"
 	sub2HealthPath            = "/api/v1/admin/accounts"
-	cpaAuthFilesPath          = "/v0/management/auth-files"
+	cpaAuthFilesPath       = "/v0/management/auth-files"
+	cpaAuthFilesStatusPath = "/v0/management/auth-files/status"
 )
 
 type CustomerHubAdapterConfig struct {
@@ -659,9 +660,14 @@ func (adapter *CustomerHubHTTPAdapter) importCPA(ctx context.Context, operation 
 	if err != nil {
 		return SupplyImportReceipt{}, err
 	}
+	raw, err = forceCPAAuthFileEnabled(raw)
+	if err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	filename := cpaFilename(raw, operation.Item)
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	part, err := writer.CreateFormFile("file", cpaFilename(raw, operation.Item))
+	part, err := writer.CreateFormFile("file", filename)
 	if err != nil {
 		return SupplyImportReceipt{}, err
 	}
@@ -686,7 +692,45 @@ func (adapter *CustomerHubHTTPAdapter) importCPA(ctx context.Context, operation 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return SupplyImportReceipt{}, fmt.Errorf("cpa import http_%d", response.StatusCode)
 	}
-	return SupplyImportReceipt{ExternalReference: cpaFilename(raw, operation.Item)}, nil
+	if err := adapter.enableCPAAuthFile(ctx, filename); err != nil {
+		return SupplyImportReceipt{}, err
+	}
+	return SupplyImportReceipt{ExternalReference: filename}, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) enableCPAAuthFile(ctx context.Context, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("cpa enable missing auth-file name")
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodPatch, cpaAuthFilesStatusPath, map[string]any{
+		"name":     name,
+		"disabled": false,
+	})
+	if err != nil {
+		return err
+	}
+	response, responseBody, err := adapter.do(request)
+	if err != nil {
+		return ErrSupplyOperationUncertain
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("%w: cpa enable http_%d:%s", ErrSupplyOperationUncertain, response.StatusCode, trimHubBody(responseBody, response.Status))
+	}
+	return nil
+}
+
+func forceCPAAuthFileEnabled(raw []byte) ([]byte, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode CPA auth-file for enable: %w", err)
+	}
+	obj["disabled"] = false
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode CPA auth-file for enable: %w", err)
+	}
+	return encoded, nil
 }
 
 func (adapter *CustomerHubHTTPAdapter) newJSONRequest(ctx context.Context, method, pathname string, payload any) (*http.Request, error) {

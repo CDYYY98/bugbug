@@ -31,7 +31,8 @@ func supplyFixtureItem(orderID, itemID, identityID, email string, ordinal int, n
 			"type":"codex",
 			"email":"` + email + `",
 			"account_id":"account-` + itemID + `",
-			"access_token":"fixture-access"
+			"access_token":"fixture-access",
+			"disabled":false
 		}`),
 	}
 }

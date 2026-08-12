@@ -14,6 +14,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"029_product_price_governance.sql",
 		"030_agent_rate_revaluation.sql",
 		"031_parallel_supply_ingest.sql",
+		"032_parallel_delivery.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -21,6 +22,32 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	for index := range want {
 		if requiredSupplyMigrations[index] != want[index] {
 			t.Fatalf("required migration[%d]=%q want %q", index, requiredSupplyMigrations[index], want[index])
+		}
+	}
+}
+
+func TestParallelDeliveryMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/032_parallel_delivery.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"ADD COLUMN IF NOT EXISTS lease_until",
+		"ADD COLUMN IF NOT EXISTS next_attempt_at",
+		"ADD COLUMN IF NOT EXISTS operator_version",
+		"ADD COLUMN IF NOT EXISTS wave_ordinal",
+		"ADD COLUMN IF NOT EXISTS identity_id_snapshot",
+		"ADD COLUMN IF NOT EXISTS account_sha256",
+		"supply_delivery_batches_one_active_order_uq",
+		"state IN ('reserved', 'preparing', 'retryable')",
+		"supply_delivery_batches_due_idx",
+		"ON supply_delivery_batches (next_attempt_at, created_at)",
+		"'planned', 'allocating', 'rendering', 'delivering'",
+		"'planned', 'allocated', 'rendered'",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 032 missing %q", required)
 		}
 	}
 }

@@ -86,6 +86,26 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 			return CustomerPickupOrder{}, ErrPickupIdempotencyConflict
 		}
 		existing.ExpiryBucketStart = existingBucket
+		if immediate && existing.State != "completed" && existing.State != "cancelled" {
+			_ = tx.Rollback(ctx)
+			takeResult, takeErr := repository.TakePickupOrder(ctx, principal, existing.PublicID, now)
+			if takeErr != nil {
+				if cancelErr := repository.cancelImmediatePickup(principal, existing.PublicID, now); cancelErr != nil {
+					return CustomerPickupOrder{}, errors.Join(takeErr, cancelErr)
+				}
+				if errors.Is(takeErr, ErrPickupNotReady) || errors.Is(takeErr, ErrPickupShelfStock) {
+					return CustomerPickupOrder{}, ErrPickupShelfStock
+				}
+				return CustomerPickupOrder{}, takeErr
+			}
+			if takeResult.Status != "completed" {
+				if cancelErr := repository.cancelImmediatePickup(principal, existing.PublicID, now); cancelErr != nil {
+					return CustomerPickupOrder{}, errors.Join(ErrPickupShelfStock, cancelErr)
+				}
+				return CustomerPickupOrder{}, ErrPickupShelfStock
+			}
+			return takeResult.Order, nil
+		}
 		return existing, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -106,27 +126,6 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		orgRate = 1.0
 	}
 	unitPrice := agentDealUnitPriceFen(catalogPrice, orgRate)
-
-	if immediate {
-		var autoNeed int
-		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(SUM(pickup.outstanding_quantity), 0)
-			FROM customer_pickup_orders pickup
-			WHERE pickup.product_id = $1
-			  AND pickup.source = $2
-			  AND pickup.state IN ('waiting_inventory', 'partial')
-			  AND pickup.outstanding_quantity > 0`, productID, pickupSourceAutoReplenish).Scan(&autoNeed); err != nil {
-			return CustomerPickupOrder{}, fmt.Errorf("load auto outstanding: %w", err)
-		}
-		need := input.Quantity + autoNeed
-		units, lockErr := lockSellableUnits(ctx, tx, productCode, need, now, bucket, nil, true)
-		if lockErr != nil {
-			return CustomerPickupOrder{}, fmt.Errorf("lock shelf units: %w", lockErr)
-		}
-		if len(units) < need {
-			return CustomerPickupOrder{}, ErrPickupShelfStock
-		}
-	}
 
 	total := unitPrice * int64(input.Quantity)
 	var walletID string
@@ -188,29 +187,24 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		ExpiryBucketStart: bucket,
 	}
 	if immediate {
-		takeResult, commit, takeErr := repository.takePickupOrderTx(ctx, tx, principal, publicID, now)
+		if err := tx.Commit(ctx); err != nil {
+			return CustomerPickupOrder{}, fmt.Errorf("commit slot order: %w", err)
+		}
+		takeResult, takeErr := repository.TakePickupOrder(ctx, principal, publicID, now)
 		if takeErr != nil {
-			if commit {
-				if cerr := tx.Commit(ctx); cerr != nil {
-					return CustomerPickupOrder{}, fmt.Errorf("commit failed pickup cleanup: %w", cerr)
-				}
+			if cancelErr := repository.cancelImmediatePickup(principal, publicID, now); cancelErr != nil {
+				return CustomerPickupOrder{}, errors.Join(takeErr, cancelErr)
 			}
-			if errors.Is(takeErr, ErrPickupNotReady) || errors.Is(takeErr, ErrPickupShelfStock) || errors.Is(takeErr, ErrPickupReservationExpired) {
+			if errors.Is(takeErr, ErrPickupNotReady) || errors.Is(takeErr, ErrPickupShelfStock) {
 				return CustomerPickupOrder{}, ErrPickupShelfStock
 			}
 			return CustomerPickupOrder{}, takeErr
 		}
-		if !commit || takeResult.Status != "completed" {
+		if takeResult.Status != "completed" {
+			if cancelErr := repository.cancelImmediatePickup(principal, publicID, now); cancelErr != nil {
+				return CustomerPickupOrder{}, errors.Join(ErrPickupShelfStock, cancelErr)
+			}
 			return CustomerPickupOrder{}, ErrPickupShelfStock
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return CustomerPickupOrder{}, fmt.Errorf("commit slot pickup: %w", err)
-		}
-		if takeResult.StorageState == "pending" {
-			_, _ = repository.ProcessCommerceOutboxOnce(ctx, now)
-		}
-		if takeResult.internalOrderID != "" {
-			_ = repository.attachPickupDownload(ctx, &takeResult, takeResult.internalOrderID, now)
 		}
 		order = takeResult.Order
 		order.Source = source
@@ -222,6 +216,13 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		return CustomerPickupOrder{}, fmt.Errorf("commit pickup order: %w", err)
 	}
 	return order, nil
+}
+
+func (repository *CustomerRepository) cancelImmediatePickup(principal CustomerPrincipal, publicID string, now time.Time) error {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := repository.CancelPickupOrder(cleanupCtx, principal, publicID, now)
+	return err
 }
 
 func (repository *CustomerRepository) CreatePickupOrder(ctx context.Context, principal CustomerPrincipal, productCode string, quantity int, idempotencyKey string, now time.Time) (CustomerPickupOrder, error) {

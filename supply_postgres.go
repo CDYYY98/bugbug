@@ -26,6 +26,7 @@ var requiredSupplyMigrations = []string{
 	"029_product_price_governance.sql",
 	"030_agent_rate_revaluation.sql",
 	"031_parallel_supply_ingest.sql",
+	"032_parallel_delivery.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -136,7 +137,7 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		return &RequiredSupplySchemaError{Missing: []string{"migration ledger"}}
 	}
 
-	missing := make([]string, 0, len(requiredSupplyMigrations)+7)
+	missing := make([]string, 0, len(requiredSupplyMigrations)+14)
 	for _, migration := range requiredSupplyMigrations {
 		var applied bool
 		if err := queryer.QueryRow(ctx, `
@@ -228,6 +229,68 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				SELECT 1 FROM information_schema.columns
 				WHERE table_schema=current_schema()
 				  AND table_name='supply_identities' AND column_name='owner_operator'
+			)`,
+		},
+		{
+			label: "supply_delivery_batches.lease_until",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='supply_delivery_batches' AND column_name='lease_until'
+			)`,
+		},
+		{
+			label: "supply_delivery_batches.operator_version",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='supply_delivery_batches' AND column_name='operator_version'
+			)`,
+		},
+		{
+			label: "supply_delivery_batches.wave_ordinal",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='supply_delivery_batches' AND column_name='wave_ordinal'
+			)`,
+		},
+		{
+			label: "supply_delivery_items.identity_id_snapshot",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='supply_delivery_items' AND column_name='identity_id_snapshot'
+			)`,
+		},
+		{
+			label: "supply_delivery_items.account_sha256",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='supply_delivery_items' AND column_name='account_sha256'
+			)`,
+		},
+		{
+			label: "supply_delivery_batches active-order index",
+			query: `SELECT to_regclass('supply_delivery_batches_one_active_order_uq') IS NOT NULL`,
+		},
+		{
+			label: "supply_delivery_batches due index",
+			query: `SELECT to_regclass('supply_delivery_batches_due_idx') IS NOT NULL`,
+		},
+		{
+			label: "supply_delivery_batches parallel state constraint",
+			query: `SELECT EXISTS(
+				SELECT 1
+				FROM pg_constraint constraint_record
+				JOIN pg_class table_record ON table_record.oid=constraint_record.conrelid
+				JOIN pg_namespace namespace_record ON namespace_record.oid=table_record.relnamespace
+				WHERE namespace_record.nspname=current_schema()
+				  AND table_record.relname='supply_delivery_batches'
+				  AND constraint_record.conname='supply_delivery_batches_state_check'
+				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%retryable%'
+				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%dead%'
 			)`,
 		},
 	}

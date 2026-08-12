@@ -35,6 +35,8 @@ type CustomerRepository struct {
 	lastDevOTPEmail string
 	ingestOnce      sync.Once
 	ingest          *supplyIngestRuntime
+	deliveryOnce    sync.Once
+	delivery        *customerParallelDeliveryRuntime
 }
 
 type CustomerPrincipal struct {

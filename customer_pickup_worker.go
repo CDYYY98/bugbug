@@ -14,13 +14,20 @@ const (
 )
 
 type automaticPickupCandidate struct {
-	PublicID  string
-	Principal CustomerPrincipal
+	PublicID    string
+	ProductID   string
+	Outstanding int
+	Principal   CustomerPrincipal
 }
 
-// ProcessAutomaticPickupRound processes the FIFO head of every product queue.
-// Inventory shortage blocks only newer orders for the same product; unrelated
-// products continue through their own FIFO queues.
+type automaticPickupResult struct {
+	progressed bool
+	err        error
+}
+
+// ProcessAutomaticPickupRound processes a bounded FIFO window using a fixed
+// worker pool. Candidate ordering is stable; SKIP LOCKED reservation protects
+// inventory while unrelated and adjacent FIFO candidates make progress.
 func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Context, now time.Time, limit int) (int, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return 0, errors.New("customer repository is not initialized")
@@ -31,15 +38,18 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 
 	rows, err := repository.database.pool.Query(ctx, `
 		WITH fifo AS (
-			SELECT DISTINCT ON (pickup.product_id)
-			       pickup.public_id, pickup.organization_id, pickup.requested_by_user_id,
-			       pickup.priority_class, pickup.created_at
+			SELECT pickup.public_id, pickup.product_id, pickup.outstanding_quantity,
+			       pickup.organization_id, pickup.requested_by_user_id,
+			       pickup.priority_class, pickup.created_at,
+			       row_number() OVER (
+			           PARTITION BY pickup.product_id
+			           ORDER BY pickup.priority_class, pickup.created_at, pickup.public_id
+			       ) AS product_ordinal
 			FROM customer_pickup_orders AS pickup
 			WHERE pickup.state IN ('waiting_inventory', 'partial', 'ready')
 			  AND pickup.outstanding_quantity > 0
-			ORDER BY pickup.product_id, pickup.priority_class, pickup.created_at, pickup.public_id
 		)
-		SELECT fifo.public_id,
+		SELECT fifo.public_id, fifo.product_id, fifo.outstanding_quantity,
 		       organization.id, organization.public_id, organization.display_name,
 		       user_account.id, user_account.login_normalized, user_account.email_normalized,
 		       user_account.display_name, user_account.role_code
@@ -48,8 +58,9 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 		JOIN customer_users AS user_account
 		  ON user_account.id = fifo.requested_by_user_id
 		 AND user_account.organization_id = fifo.organization_id
+		WHERE fifo.product_ordinal <= $2
 		ORDER BY fifo.priority_class, fifo.created_at, fifo.public_id
-		LIMIT $1`, limit)
+		LIMIT $1`, limit, repository.parallelDeliveryRuntime().cfg.WorkerCount)
 	if err != nil {
 		return 0, fmt.Errorf("load automatic pickup product FIFO heads: %w", err)
 	}
@@ -58,7 +69,7 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 		var candidate automaticPickupCandidate
 		principal := &candidate.Principal
 		if err := rows.Scan(
-			&candidate.PublicID,
+			&candidate.PublicID, &candidate.ProductID, &candidate.Outstanding,
 			&principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,
 			&principal.UserID, &principal.Account, &principal.Email, &principal.DisplayName, &principal.Role,
 		); err != nil {
@@ -75,18 +86,105 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 
 	progressed := 0
 	var processErrors []error
+	if len(candidates) == 0 {
+		return progressed, nil
+	}
+	if !repository.parallelDeliveryEnabled() {
+		seenProducts := make(map[string]struct{}, len(candidates))
+		for _, candidate := range candidates {
+			if _, exists := seenProducts[candidate.ProductID]; exists {
+				continue
+			}
+			seenProducts[candidate.ProductID] = struct{}{}
+			result, takeErr := repository.TakePickupOrder(ctx, candidate.Principal, candidate.PublicID, now.UTC())
+			if errors.Is(takeErr, ErrPickupNotFound) || errors.Is(takeErr, ErrPickupReservationExpired) ||
+				(takeErr == nil && (result.Status == "completed" || result.Status == "partial")) {
+				progressed++
+			} else if takeErr != nil {
+				processErrors = append(processErrors, fmt.Errorf("auto-fulfill pickup %s: %w", candidate.PublicID, takeErr))
+			}
+		}
+		return progressed, errors.Join(processErrors...)
+	}
+
+	type reservedJob struct {
+		batch   parallelDeliveryBatch
+		release func()
+	}
+	runtime := repository.parallelDeliveryRuntime()
+	blockedProducts := make(map[string]struct{}, len(candidates))
+	reserved := make([]reservedJob, 0, len(candidates))
+	var reservedWeight int64
 	for _, candidate := range candidates {
-		result, err := repository.TakePickupOrder(ctx, candidate.Principal, candidate.PublicID, now.UTC())
-		if errors.Is(err, ErrPickupNotFound) || errors.Is(err, ErrPickupReservationExpired) {
+		if _, blocked := blockedProducts[candidate.ProductID]; blocked {
+			continue
+		}
+		weight := cappedParallelDeliveryWeight(candidate.Outstanding, runtime.cfg.AdmissionMaxWeight)
+		if reservedWeight+weight > runtime.cfg.AdmissionMaxWeight {
+			break
+		}
+		release, acquireErr := runtime.acquire(ctx, candidate.Outstanding)
+		if acquireErr != nil {
+			processErrors = append(processErrors, acquireErr)
+			break
+		}
+		batch, completed, reserveErr := repository.reserveParallelDelivery(ctx, candidate.Principal, candidate.PublicID, now.UTC())
+		if reserveErr != nil {
+			release()
+			switch {
+			case errors.Is(reserveErr, ErrPickupNotFound):
+				progressed++
+			case errors.Is(reserveErr, ErrPickupReservationExpired):
+				_, _ = repository.CancelPickupOrder(ctx, candidate.Principal, candidate.PublicID, now.UTC())
+				progressed++
+			case errors.Is(reserveErr, ErrPickupNotReady):
+				blockedProducts[candidate.ProductID] = struct{}{}
+			default:
+				processErrors = append(processErrors, fmt.Errorf("reserve automatic pickup %s: %w", candidate.PublicID, reserveErr))
+			}
+			continue
+		}
+		if completed {
+			release()
 			progressed++
 			continue
 		}
-		if err != nil {
-			processErrors = append(processErrors, fmt.Errorf("auto-fulfill pickup %s: %w", candidate.PublicID, err))
-			continue
+		if batch.Requested < batch.Outstanding {
+			blockedProducts[candidate.ProductID] = struct{}{}
 		}
-		if result.Status == "completed" || result.Status == "partial" {
+		reservedWeight += weight
+		reserved = append(reserved, reservedJob{batch: batch, release: release})
+	}
+	if len(reserved) == 0 {
+		return progressed, errors.Join(processErrors...)
+	}
+	workerCount := min(len(reserved), runtime.cfg.WorkerCount)
+	jobs := make(chan reservedJob)
+	results := make(chan automaticPickupResult, len(reserved))
+	for range workerCount {
+		go func() {
+			for job := range jobs {
+				result, takeErr := repository.finishReservedParallelDelivery(ctx, job.batch, now.UTC())
+				job.release()
+				progress := takeErr == nil && (result.Status == "completed" || result.Status == "partial")
+				if takeErr != nil {
+					takeErr = fmt.Errorf("auto-fulfill pickup %s: %w", job.batch.PublicOrderID, takeErr)
+				}
+				results <- automaticPickupResult{progressed: progress, err: takeErr}
+			}
+		}()
+	}
+	for _, job := range reserved {
+		jobs <- job
+	}
+	close(jobs)
+	for range reserved {
+		result := <-results
+		if result.progressed {
 			progressed++
+		}
+		if result.err != nil {
+			processErrors = append(processErrors, result.err)
 		}
 	}
 	return progressed, errors.Join(processErrors...)
@@ -101,6 +199,14 @@ func (s *Server) runPickupFulfillmentWorker() {
 		defer cancel()
 		processed := 0
 		for processed < pickupFulfillmentBatchLimit {
+			recovered, recoveryErr := s.customers.RecoverParallelDeliveries(ctx, time.Now(), pickupFulfillmentBatchLimit-processed)
+			if recoveryErr != nil {
+				log.Printf("parallel pickup recovery: %v", recoveryErr)
+			}
+			processed += recovered
+			if processed >= pickupFulfillmentBatchLimit {
+				return
+			}
 			progressed, err := s.customers.ProcessAutomaticPickupRound(ctx, time.Now(), pickupFulfillmentBatchLimit-processed)
 			if err != nil {
 				log.Printf("automatic pickup fulfillment: %v", err)

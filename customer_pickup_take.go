@@ -15,6 +15,9 @@ func (repository *CustomerRepository) TakePickupOrder(ctx context.Context, princ
 	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || publicID == "" {
 		return CustomerPickupTakeResult{}, ErrPickupNotFound
 	}
+	if repository.parallelDeliveryEnabled() {
+		return repository.takePickupOrderParallel(ctx, principal, publicID, now)
+	}
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return CustomerPickupTakeResult{}, fmt.Errorf("begin take pickup: %w", err)
@@ -440,7 +443,10 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 		orderID, orderState, batchID, waveCharged, finalRelease, newDelivered, newOutstanding, completedAtValue, now.UTC()); err != nil {
 		return CustomerPickupTakeResult{}, false, fmt.Errorf("update pickup progress: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE supply_delivery_batches SET state = 'completed', updated_at = $2, version = version + 1 WHERE id = $1`, batchID, now.UTC()); err != nil {
+	if _, err := tx.Exec(ctx, `
+		UPDATE supply_delivery_batches
+		SET state='completed',wave_ordinal=$3,updated_at=$2,version=version+1
+		WHERE id=$1`, batchID, now.UTC(), waveOrdinal); err != nil {
 		return CustomerPickupTakeResult{}, false, fmt.Errorf("complete delivery batch: %w", err)
 	}
 	order.State = orderState

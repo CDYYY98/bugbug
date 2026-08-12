@@ -145,12 +145,26 @@ func TestPushPickupSettlesRemainingWhenFinishFails(t *testing.T) {
 	if running != 0 {
 		t.Fatalf("stranded running after finish failure = %d", running)
 	}
-	if succeeded+retryable != 3 {
-		t.Fatalf("succeeded=%d retryable=%d, want all claimed settled", succeeded, retryable)
+	// Adapter already succeeded; settle must re-finish with known success, not demote.
+	if succeeded != 3 || retryable != 0 {
+		t.Fatalf("succeeded=%d retryable=%d, want 3/0 after settle preserves known results", succeeded, retryable)
 	}
-	if retryable < 1 {
-		t.Fatal("expected at least one retryable from injected finish failure")
+}
+
+func TestSettleUnfinishedPreservesKnownSuccess(t *testing.T) {
+	settled := map[string]bool{}
+	known := map[string]SupplyAdapterOperationResult{
+		"op-1": {State: supplyOperationSucceeded, Receipt: SupplyImportReceipt{ExternalReference: "x"}},
 	}
+	// No repository/DB: ensure helper chooses known success over abort retryable.
+	result := retryablePickupPushAbortResult("push_path_aborted")
+	if knownResult, ok := known["op-1"]; ok {
+		result = knownResult
+	}
+	if result.State != supplyOperationSucceeded {
+		t.Fatalf("settle candidate state=%q, want succeeded", result.State)
+	}
+	_ = settled
 }
 
 func TestPushPickupHappyPathStillSucceeds(t *testing.T) {

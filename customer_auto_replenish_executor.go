@@ -296,6 +296,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishPolicies(ctx context.
 		WHERE settings.enabled = TRUE
 		  AND settings.execution_mode = 'live'
 		  AND organization.status = 'active'
+		  AND settings.policy_state IS DISTINCT FROM 'manual_review'
 		  AND (settings.next_evaluation_at IS NULL OR settings.next_evaluation_at <= $1)
 		  AND NOT EXISTS (
 			SELECT 1 FROM customer_auto_replenish_runs active_run
@@ -523,6 +524,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 			ORDER BY created_at, id LIMIT 1
 		) user_account ON TRUE
 		WHERE run.state IN ('queued','ordering','waiting_inventory','pushing','retryable','blocked_hub')
+		  AND run.completed_at IS NULL
 		  AND run.next_attempt_at IS NOT NULL AND run.next_attempt_at <= clock_timestamp()
 		ORDER BY run.next_attempt_at, run.created_at
 		FOR UPDATE OF run SKIP LOCKED
@@ -854,18 +856,21 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 	}
 	// Schedule interval is success-gated: only "succeeded" advances last_execution_at.
 	// Failures keep polling (short next_evaluation) so blocked_balance / budget / hub
-	// do not burn a full schedule_interval_minutes window.
+	// do not burn a full schedule_interval_minutes window. manual_review cools 15m and
+	// is also excluded from claimDue until heal flips policy_state back.
+	manualReview := state == "uncertain" || state == "failed"
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state=$2, last_trigger_reason=$3, last_error=$4,
 		    last_execution_at=CASE WHEN $5 THEN clock_timestamp() ELSE last_execution_at END,
 		    next_evaluation_at=CASE
 		      WHEN $5 THEN clock_timestamp() + make_interval(mins => cooldown_minutes)
+		      WHEN $6 THEN clock_timestamp() + interval '15 minutes'
 		      ELSE clock_timestamp() + make_interval(secs => GREATEST(poll_interval_seconds, 5))
 		    END,
 		    updated_at=clock_timestamp(), version=version+1
 		WHERE organization_id=$1`,
-		run.Principal.OrganizationID, policyState, trigger, message, state == "succeeded"); err != nil {
+		run.Principal.OrganizationID, policyState, trigger, message, state == "succeeded", manualReview); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

@@ -643,6 +643,10 @@ func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, 
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}
+	// Reclaim stranded running before this order's claim, even when AR worker is idle.
+	if _, sweepErr := repository.sweepStaleHubImportOperations(ctx, now.UTC()); sweepErr != nil {
+		return CustomerPickupPushResult{}, sweepErr
+	}
 	var result CustomerPickupPushResult
 	err = repository.withPickupPushOrderLock(ctx, publicID, func(lockCtx context.Context) error {
 		var pushErr error
@@ -663,13 +667,24 @@ func (repository *CustomerRepository) withPickupPushOrderLock(ctx context.Contex
 	if err != nil {
 		return fmt.Errorf("acquire pickup push lock connection: %w", err)
 	}
-	defer conn.Release()
 	lockKey := "pickup_push:" + strings.TrimSpace(orderPublicID)
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext($1))`, lockKey); err != nil {
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			// Do not return a session that still holds the advisory lock to the pool.
+			_ = conn.Conn().Close(context.Background())
+		}
+		conn.Release()
+	}()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, lockKey); err != nil {
 		return fmt.Errorf("pickup push advisory lock: %w", err)
 	}
 	defer func() {
-		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext($1))`, lockKey)
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, unlockErr := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockKey); unlockErr == nil {
+			unlocked = true
+		}
 	}()
 	return fn(ctx)
 }
@@ -729,10 +744,11 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 		operationIDs[claim.Item.ID] = claim.OperationID
 	}
 	settled := make(map[string]bool, len(claimedIDs))
+	knownResults := make(map[string]SupplyAdapterOperationResult, len(claimedIDs))
 	var settleOnce sync.Once
 	settleClaimed := func(reason string) {
 		settleOnce.Do(func() {
-			repository.settleUnfinishedPickupPushClaims(claimedIDs, settled, reason)
+			repository.settleUnfinishedPickupPushClaims(claimedIDs, settled, knownResults, reason)
 		})
 	}
 	defer settleClaimed("push_path_aborted")
@@ -745,6 +761,8 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 		if workers > concurrency {
 			workers = concurrency
 		}
+		stopHeartbeat := repository.startPickupPushRunningHeartbeat(claimedIDs)
+		defer stopHeartbeat()
 		results, err := RunSupplyImportBatch(ctx, adapter, delivery.PublicOrderID, items, workers, func() time.Time { return now.UTC() }, func(orderID, itemID string) string {
 			return pickupPushIdempotencyKey(config, orderID, itemID)
 		})
@@ -761,12 +779,17 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 			if operationID == "" {
 				continue
 			}
+			knownResults[operationID] = result
 			if hook := finishPickupPushOperationTestHook; hook != nil {
 				if hookErr := hook(operationID); hookErr != nil {
 					continue
 				}
 			}
-			if err := repository.finishPickupPushOperation(ctx, operationID, result, now); err != nil {
+			// Never bind finish durability to a cancelled request/worker ctx.
+			finishCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			finishErr := repository.finishPickupPushOperation(finishCtx, operationID, result, now)
+			cancel()
+			if finishErr != nil {
 				continue
 			}
 			settled[operationID] = true
@@ -775,14 +798,48 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 	} else {
 		settleClaimed("push_path_aborted")
 	}
-	return repository.pickupPushResult(ctx, delivery, config, skipped, now)
+	resultCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return repository.pickupPushResult(resultCtx, delivery, config, skipped, now)
 }
 
 // finishPickupPushOperationTestHook lets tests force a finish failure while keeping
 // production paths free of injected errors. Nil in normal operation.
 var finishPickupPushOperationTestHook func(operationID string) error
 
-func (repository *CustomerRepository) settleUnfinishedPickupPushClaims(claimedIDs []string, settled map[string]bool, reason string) {
+func (repository *CustomerRepository) startPickupPushRunningHeartbeat(operationIDs []string) func() {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || len(operationIDs) == 0 {
+		return func() {}
+	}
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = repository.database.pool.Exec(bg, `
+					UPDATE supply_adapter_operations
+					SET updated_at = clock_timestamp()
+					WHERE id = ANY($1::text[])
+					  AND state = 'running'`, operationIDs)
+				cancel()
+			}
+		}
+	}()
+	return func() { once.Do(func() { close(done) }) }
+}
+
+func (repository *CustomerRepository) settleUnfinishedPickupPushClaims(
+	claimedIDs []string,
+	settled map[string]bool,
+	knownResults map[string]SupplyAdapterOperationResult,
+	reason string,
+) {
 	if repository == nil || len(claimedIDs) == 0 {
 		return
 	}
@@ -797,7 +854,15 @@ func (repository *CustomerRepository) settleUnfinishedPickupPushClaims(claimedID
 		if operationID == "" || settled[operationID] {
 			continue
 		}
-		_ = repository.finishPickupPushOperation(bg, operationID, retryablePickupPushAbortResult(reason), now)
+		result := retryablePickupPushAbortResult(reason)
+		if known, ok := knownResults[operationID]; ok {
+			// Preserve adapter outcomes (including succeeded) when only finish I/O failed.
+			result = known
+		}
+		if err := repository.finishPickupPushOperation(bg, operationID, result, now); err != nil {
+			// Leave unsettled for sweeper/lease reclaim; do not pretend durability.
+			continue
+		}
 		settled[operationID] = true
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -860,15 +861,19 @@ func parseManualSub2Credential(raw json.RawMessage, expectedEmail, expectedWorks
 }
 
 func manualSupplyCredentialUpdateDecision(healthState, currentFingerprint, nextFingerprint string, credentialsUpdatedAt *time.Time) (bool, error) {
-	if healthState != "unauthorized" && currentFingerprint == nextFingerprint && credentialsUpdatedAt != nil {
-		return true, nil
-	}
-	if healthState != "unauthorized" {
-		return false, ErrSupplyAccountNotRepairable
-	}
-	if currentFingerprint == nextFingerprint {
+	currentFingerprint = strings.TrimSpace(currentFingerprint)
+	nextFingerprint = strings.TrimSpace(nextFingerprint)
+	// Same fingerprint: treat as successful no-op when a prior PUT already stamped
+	// credentials_updated_at (retry after unknown), otherwise reject unchanged repair.
+	if currentFingerprint != "" && currentFingerprint == nextFingerprint {
+		if credentialsUpdatedAt != nil {
+			return true, nil
+		}
 		return false, fmt.Errorf("%w: replacement credential fingerprint is unchanged", ErrSupplyAccountNotRepairable)
 	}
+	// Fingerprint changed: allow PUT from any health state. teampro already proved
+	// local 401→reauth; extract often still shows healthy and must not soft-block.
+	_ = healthState
 	return false, nil
 }
 
@@ -1020,13 +1025,26 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		    last_error='credentials updated; awaiting manual health check',
 		    lease_until=NULL,
 		    updated_at=$3, version=version+1
-		WHERE identity_id=$1 AND state='unauthorized'`,
+		WHERE identity_id=$1`,
 		account.IdentityID, fingerprint, now.UTC(), strings.ToLower(strings.TrimSpace(actor.Username)))
 	if err != nil {
 		return receipt, err
 	}
 	if command.RowsAffected() != 1 {
-		return receipt, ErrSupplyAccountNotRepairable
+		return receipt, ErrSupplyAccountNotFound
+	}
+	// Keep identity.current_fingerprint in lockstep with the new revision so
+	// customer_hub_credential_repush claim (identity.current_fingerprint = job.fingerprint)
+	// can see aftercare PUTs. Upload finalize already does this; PUT previously did not.
+	if _, err := tx.Exec(ctx, `
+		UPDATE supply_identities
+		SET current_fingerprint=$2,
+		    current_secret_ref=$3,
+		    updated_at=$4,
+		    version=version+1
+		WHERE id=$1`,
+		account.IdentityID, fingerprint, secretRef, now.UTC()); err != nil {
+		return receipt, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return receipt, err
@@ -1035,6 +1053,20 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 	_ = repository.WriteAdminAudit(ctx, actor.Username, "supply.account.credentials.update", "supply_identity", account.IdentityID, map[string]any{
 		"workspace_id": account.WorkspaceID, "email": account.Email,
 	}, now)
+	// CPA (and Sub2API) sold seats refresh via async credential_repush — not via
+	// admin propagate (propagate is sub2api-only). Without this hook, aftercare
+	// scan→PUT→scan→propagate updates inventory but never Applies to CPA.
+	if !credentialRepushEnvDisabled() {
+		if n, enqueueErr := repository.EnqueueCredentialRepushForUpdatedIdentities(ctx, []credentialRepushIdentity{{
+			IdentityID:  account.IdentityID,
+			Fingerprint: fingerprint,
+		}}, "", now.UTC()); enqueueErr != nil {
+			// Best-effort: PUT already committed; surface in logs for ops.
+			log.Printf("credential repush enqueue after credentials put identity=%s err=%v", account.IdentityID, enqueueErr)
+		} else if n > 0 {
+			log.Printf("credential repush enqueue after credentials put identity=%s jobs=%d", account.IdentityID, n)
+		}
+	}
 	return SupplyCredentialUpdateReceipt{
 		WorkspaceID: account.WorkspaceID, Email: account.Email,
 		State: "unknown", UpdatedAt: now.UTC(),

@@ -43,7 +43,11 @@ func (s *Server) customerUpsertHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, ErrCustomerHub) || (err != nil && (strings.Contains(err.Error(), "HTTPS") || strings.Contains(err.Error(), "base_url") || strings.Contains(err.Error(), "hub"))) {
-		writeError(w, errors.New("Hub 配置无效：需要 HTTPS base_url，类型为 sub2api 或 cpa"), http.StatusBadRequest)
+		msg := "Hub 配置无效：需要 https:// base_url，类型为 sub2api 或 cpa"
+		if hubAllowInsecureBaseURL() {
+			msg = "Hub 配置无效：需要 http(s):// base_url，类型为 sub2api 或 cpa"
+		}
+		writeError(w, errors.New(msg), http.StatusBadRequest)
 		return
 	}
 	if err != nil {

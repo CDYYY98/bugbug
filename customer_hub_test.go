@@ -15,7 +15,15 @@ func TestNormalizeHubBaseURL(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 	if _, err := normalizeHubBaseURL("http://insecure.example"); err == nil {
-		t.Fatal("http accepted")
+		t.Fatal("http accepted without insecure flag")
+	}
+	t.Setenv("CODEXFLOW_HUB_ALLOW_INSECURE", "1")
+	gotHTTP, err := normalizeHubBaseURL("http://67.21.84.82:8317/")
+	if err != nil {
+		t.Fatalf("http should work with HUB_ALLOW_INSECURE: %v", err)
+	}
+	if gotHTTP != "http://67.21.84.82:8317" {
+		t.Fatalf("got %q", gotHTTP)
 	}
 }
 

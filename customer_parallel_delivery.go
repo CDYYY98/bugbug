@@ -644,15 +644,19 @@ func (repository *CustomerRepository) prepareParallelDelivery(ctx context.Contex
 		secret := secrets[index]
 		workspace, workspaceErr := workspaceFromSub2Account(secret.Account)
 		email, emailErr := emailFromSub2Account(secret.Account)
+		// Prefer fingerprint derived from the loaded cipher. A non-empty but stale
+		// redis fingerprint field (left behind when UpsertAuthorizedSub2Account only
+		// rewrote account_cipher) must not override the live credential bytes.
 		secretFingerprint := strings.ToLower(strings.TrimSpace(secret.Fingerprint))
-		if secretFingerprint == "" {
-			accessToken, accessErr := sub2AccountCredentialString(secret.Account, "access_token")
-			if accessErr != nil {
-				return preparedParallelDelivery{Batch: batch}, fmt.Errorf("parallel credential fingerprint missing at ordinal %d", item.Ordinal)
-			}
+		accessToken, accessErr := sub2AccountCredentialString(secret.Account, "access_token")
+		if accessErr == nil {
 			refreshToken, _ := sub2AccountCredentialString(secret.Account, "refresh_token")
 			idToken, _ := sub2AccountCredentialString(secret.Account, "id_token")
-			secretFingerprint = supplyCredentialFingerprint(accessToken, refreshToken, idToken)
+			if computed := supplyCredentialFingerprint(accessToken, refreshToken, idToken); computed != "" {
+				secretFingerprint = computed
+			}
+		} else if secretFingerprint == "" {
+			return preparedParallelDelivery{Batch: batch}, fmt.Errorf("parallel credential fingerprint missing at ordinal %d", item.Ordinal)
 		}
 		fingerprintMismatch := secretFingerprint != strings.ToLower(item.Fingerprint)
 		if workspaceErr != nil || emailErr != nil ||

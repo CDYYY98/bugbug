@@ -68,7 +68,7 @@ func (repository *CustomerRepository) syncDeliveryWarranties(ctx context.Context
 		       ), '')
 		FROM supply_delivery_items item
 		JOIN supply_delivery_batches batch ON batch.id = item.batch_id
-		JOIN customer_pickup_orders pickup ON pickup.delivery_batch_id = batch.id
+		JOIN customer_pickup_orders pickup ON pickup.id = batch.commerce_order_id
 		JOIN supply_units unit ON unit.id = item.supply_unit_id
 		JOIN supply_identities identity ON identity.id = unit.identity_id
 		JOIN supply_adapter_operations operation
@@ -169,7 +169,7 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 		JOIN customer_hub_connections hub ON hub.id = warranty.hub_id
 		JOIN supply_delivery_items item ON item.id = warranty.delivery_item_id
 		JOIN supply_delivery_batches batch ON batch.id = item.batch_id
-		JOIN customer_pickup_orders pickup ON pickup.delivery_batch_id = batch.id
+		JOIN customer_pickup_orders pickup ON pickup.id = batch.commerce_order_id
 		JOIN supply_units unit ON unit.id = item.supply_unit_id
 		JOIN supply_identities identity ON identity.id = unit.identity_id
 		WHERE warranty.next_check_at <= $1

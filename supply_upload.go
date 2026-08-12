@@ -789,6 +789,15 @@ func (repository *CustomerRepository) resolveWorkspaceTTLAnchor(ctx context.Cont
 	if !expiresAt.After(now) {
 		return time.Time{}, false, invalidSupplyUploadInput(errors.New("service_expires_at must be in the future"))
 	}
+	// team_1h commercial shelf is first pin + 1h. Uploaders (teampro) historically
+	// passed Team ActiveUntil (~subscription end); clamp so one bad service_expires_at
+	// cannot pin a month-long workspace TTL for a 1-hour SKU.
+	if strings.EqualFold(strings.TrimSpace(batch.ProductCode), "team_1h") {
+		maxExp := now.UTC().Add(time.Hour)
+		if expiresAt.After(maxExp) {
+			expiresAt = maxExp
+		}
+	}
 	var insertedExpires time.Time
 	err = tx.QueryRow(ctx, `
 		INSERT INTO supply_workspace_ttl_anchors(

@@ -189,7 +189,8 @@ func TestManualSupplyCredentialUpdateDecision(t *testing.T) {
 	if err != nil || !idempotent {
 		t.Fatalf("retry decision = idempotent:%v err:%v", idempotent, err)
 	}
-	if idempotent, err = manualSupplyCredentialUpdateDecision("healthy", "old", "new", &updatedAt); idempotent || !errors.Is(err, ErrSupplyAccountNotRepairable) {
+	// Fingerprint change is allowed from healthy (teampro already reauthed locally).
+	if idempotent, err = manualSupplyCredentialUpdateDecision("healthy", "old", "new", &updatedAt); idempotent || err != nil {
 		t.Fatalf("healthy replacement decision = idempotent:%v err:%v", idempotent, err)
 	}
 	if idempotent, err = manualSupplyCredentialUpdateDecision("unauthorized", "old", "new", nil); idempotent || err != nil {
@@ -198,8 +199,8 @@ func TestManualSupplyCredentialUpdateDecision(t *testing.T) {
 	if idempotent, err = manualSupplyCredentialUpdateDecision("unauthorized", "same", "same", nil); idempotent || !errors.Is(err, ErrSupplyAccountNotRepairable) {
 		t.Fatalf("unchanged 401 decision = idempotent:%v err:%v", idempotent, err)
 	}
-	if idempotent, err = manualSupplyCredentialUpdateDecision("unauthorized", "same", "same", &updatedAt); idempotent || !errors.Is(err, ErrSupplyAccountNotRepairable) {
-		t.Fatalf("reconfirmed 401 decision = idempotent:%v err:%v", idempotent, err)
+	if idempotent, err = manualSupplyCredentialUpdateDecision("unauthorized", "same", "same", &updatedAt); err != nil || !idempotent {
+		t.Fatalf("reconfirmed same fp decision = idempotent:%v err:%v", idempotent, err)
 	}
 }
 

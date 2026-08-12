@@ -208,7 +208,7 @@ func calculateAutoReplenishQuantity(settings CustomerAutoReplenishSettings, avai
 			quantity = gap
 		}
 	}
-	quantity = min(quantity, settings.ReplenishLimit, 100)
+	quantity = min(quantity, settings.ReplenishLimit, customerOrderQuantityMax)
 	if quantity < 1 {
 		return 0, "no_replenishment_gap"
 	}
@@ -359,11 +359,22 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		lead = time.Duration(policy.ForecastLeadMinutes) * time.Minute
 	}
 	snapshot, err := adapter.SnapshotCapacity(ctx, now, lead)
+	available := 0
+	capacityUnavailable := err != nil
 	if err != nil {
-		repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "blocked_hub", "hub_capacity_unavailable", redactedAutoReplenishError(err, "Hub 水位读取失败"), nil, now)
-		return false, nil
+		// Timed schedule does not need Hub watermark math. A flaky CPA list/total
+		// probe must not hard-block buying from a full local shelf.
+		if !policy.ReplenishOnSchedule || policy.ReplenishOnETA {
+			repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "blocked_hub", "hub_capacity_unavailable", redactedAutoReplenishError(err, "Hub 水位读取失败"), nil, now)
+			return false, nil
+		}
+		snapshot = CustomerHubCapacitySnapshot{
+			Available: 0, ObservedAt: now.UTC(), Status: "unavailable",
+			Note: redactedAutoReplenishError(err, "Hub 水位读取失败"), Approximate: true,
+		}
+	} else {
+		available = snapshot.Available
 	}
-	available := snapshot.Available
 	if policy.LastExecutionAt != nil && now.Before(policy.LastExecutionAt.Add(time.Duration(policy.CooldownMinutes)*time.Minute)) {
 		repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "cooldown", "cooldown_active", "", &available, now)
 		return false, nil
@@ -375,6 +386,9 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		ScheduleQuantity: policy.ScheduleQuantity, LastExecutionAt: policy.LastExecutionAt,
 	}
 	quantity, reason := calculateAutoReplenishQuantity(settings, available, now)
+	if capacityUnavailable && quantity >= 1 {
+		reason = reason + "_capacity_soft"
+	}
 	if quantity < 1 {
 		if snapshot.Approximate {
 			reason += "_approximate"
@@ -403,7 +417,25 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	if err != nil {
 		return false, err
 	}
+	if !created {
+		// Do not leave policy stuck on live_evaluating with a silent no-op.
+		repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "monitoring", "idempotency_conflict", "本轮补池已有运行记录", &available, now)
+	}
 	return created, nil
+}
+
+// autoReplenishIdempotencyDigest dedupes concurrent evaluators and rate-limits
+// failed cycles on a cooldown-sized wall bucket. Binding last_execution_at lets a
+// succeeded run unlock the next buy (ops/schedule) without waiting for that bucket
+// to roll, while unchanged last_execution_at keeps failure spam inside one bucket.
+func autoReplenishIdempotencyDigest(organizationID, hubInternalID, productCode string, lastExecutionAt *time.Time, now time.Time, pollIntervalSeconds, cooldownMinutes int) string {
+	lastExecUnix := int64(0)
+	if lastExecutionAt != nil {
+		lastExecUnix = lastExecutionAt.UTC().Unix()
+	}
+	bucketSeconds := int64(max(cooldownMinutes*60, pollIntervalSeconds, 1))
+	rateBucket := now.UTC().Unix() / bucketSeconds
+	return sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", organizationID, hubInternalID, productCode, lastExecUnix, rateBucket)))
 }
 
 func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context, policy liveAutoReplenishPolicy, reason string, available, quantity int, quote int64, now time.Time) (bool, error) {
@@ -416,9 +448,10 @@ func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context
 		return false, err
 	}
 	publicID := "ar_" + strings.TrimPrefix(publicSeed, "cus_")
-	bucketSeconds := int64(max(policy.CooldownMinutes*60, policy.PollIntervalSeconds, 1))
-	cycle := now.Unix() / bucketSeconds
-	digest := sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d", policy.Principal.OrganizationID, policy.HubInternalID, policy.ProductCode, cycle)))
+	digest := autoReplenishIdempotencyDigest(
+		policy.Principal.OrganizationID, policy.HubInternalID, policy.ProductCode,
+		policy.LastExecutionAt, now, policy.PollIntervalSeconds, policy.CooldownMinutes,
+	)
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return false, err
@@ -592,33 +625,25 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		if err != nil {
 			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "读取自动订单失败"), now)
 		}
-		switch order.State {
-		case "completed":
-			if !run.AutoPush {
-				return repository.finishAutoReplenishRun(ctx, run, "failed", "自动推送未启用", now)
-			}
+		if order.State == "cancelled" && (!run.AutoPush || order.DeliveredQuantity < 1) {
+			return repository.finishAutoReplenishRun(ctx, run, "cancelled", "订单保留期已结束，锁款已释放", now)
+		}
+		if autoReplenishShouldEnterPush(order, run.AutoPush) {
 			command, err := repository.database.pool.Exec(ctx, `
 				UPDATE customer_auto_replenish_runs
 				SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2
 				WHERE id=$1 AND run_version=$3`, run.InternalID, now, run.RunVersion)
 			return requireAutoReplenishRunLease(command, err)
-		case "cancelled":
-			return repository.finishAutoReplenishRun(ctx, run, "cancelled", "订单保留期已结束，锁款已释放", now)
-		case "partial", "waiting_inventory", "ready":
-			command, err := repository.database.pool.Exec(ctx, `
-				UPDATE customer_auto_replenish_runs
-				SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
-				WHERE id=$1 AND run_version=$4`,
-				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
-			return requireAutoReplenishRunLease(command, err)
-		default:
-			command, err := repository.database.pool.Exec(ctx, `
-				UPDATE customer_auto_replenish_runs
-				SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
-				WHERE id=$1 AND run_version=$4`,
-				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
-			return requireAutoReplenishRunLease(command, err)
 		}
+		if order.State == "completed" && !run.AutoPush {
+			return repository.finishAutoReplenishRun(ctx, run, "failed", "自动推送未启用", now)
+		}
+		command, err := repository.database.pool.Exec(ctx, `
+			UPDATE customer_auto_replenish_runs
+			SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
+			WHERE id=$1 AND run_version=$4`,
+			run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+		return requireAutoReplenishRunLease(command, err)
 
 	case "pushing":
 		result, err := repository.PushPickupOrderToHub(ctx, run.Principal, run.PickupOrderID, run.HubID, now, client)
@@ -626,11 +651,46 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
 				return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
 			}
+			// Stale push artifacts on an already-complete order (e.g. "delivery item
+			// is expired") must not retry forever and block the next schedule claim.
+			// Real hub/auth/network errors still retry even when the shelf order is done.
+			if isStaleAutoReplenishPushArtifactError(err) {
+				if order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID); orderErr == nil {
+					if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+						return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
+					}
+				}
+			}
 			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
 		}
 		switch result.State {
 		case "succeeded":
-			return repository.finishAutoReplenishRun(ctx, run, "succeeded", "", now)
+			order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID)
+			if orderErr != nil {
+				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(orderErr, "推送后读取订单失败"), now)
+			}
+			if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+				message := ""
+				if finishState == "cancelled" {
+					message = "订单保留期已结束，已推送已交付部分"
+				}
+				return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
+			}
+			// Partial wave pushed: keep waiting for more inventory (有多少推多少).
+			command, err := repository.database.pool.Exec(ctx, `
+				UPDATE customer_auto_replenish_runs
+				SET state='waiting_inventory', next_attempt_at=$2, last_error='', updated_at=$3
+				WHERE id=$1 AND run_version=$4`,
+				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+			if err := requireAutoReplenishRunLease(command, err); err != nil {
+				return err
+			}
+			_, _ = repository.database.pool.Exec(ctx, `
+				UPDATE customer_auto_replenish_settings
+				SET policy_state='delivering', last_trigger_reason='partial_hub_push',
+				    last_error='', updated_at=$2, version=version+1
+				WHERE organization_id=$1`, run.Principal.OrganizationID, now)
+			return nil
 		case "uncertain":
 			return repository.finishAutoReplenishRun(ctx, run, "uncertain", "Hub 返回未知结果，已停止自动重试", now)
 		case "retryable":
@@ -640,6 +700,51 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		}
 	}
 	return nil
+}
+
+// autoReplenishShouldEnterPush reports whether delivered seats should be pushed
+// now (including partial waves) instead of waiting for full order completion.
+func autoReplenishShouldEnterPush(order CustomerPickupOrder, autoPush bool) bool {
+	if !autoPush || order.DeliveredQuantity < 1 {
+		return false
+	}
+	switch order.State {
+	case "completed", "partial", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+func isStaleAutoReplenishPushArtifactError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	if message == "" {
+		return false
+	}
+	if strings.Contains(message, "delivery item") && strings.Contains(message, "expired") {
+		return true
+	}
+	if strings.Contains(message, "is expired") && strings.Contains(message, "delivery") {
+		return true
+	}
+	return false
+}
+
+// autoReplenishAfterPushOutcome decides whether a successful hub push ends the
+// run. Partial orders keep the run open so later waves can push asynchronously.
+func autoReplenishAfterPushOutcome(order CustomerPickupOrder) (finish bool, finishState string) {
+	switch order.State {
+	case "completed":
+		return true, "succeeded"
+	case "cancelled":
+		// Remainder released; delivered seats were already pushed.
+		return true, "succeeded"
+	default:
+		return false, ""
+	}
 }
 
 func (repository *CustomerRepository) ensureAutoReplenishRunLease(ctx context.Context, run CustomerAutoReplenishRun) error {
@@ -737,13 +842,20 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 	if err := requireAutoReplenishRunLease(command, err); err != nil {
 		return err
 	}
+	// Schedule interval is success-gated: only "succeeded" advances last_execution_at.
+	// Failures keep polling (short next_evaluation) so blocked_balance / budget / hub
+	// do not burn a full schedule_interval_minutes window.
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state=$2, last_trigger_reason=$3, last_error=$4,
-		    last_execution_at=clock_timestamp(),
-		    next_evaluation_at=clock_timestamp() + make_interval(mins => cooldown_minutes),
+		    last_execution_at=CASE WHEN $5 THEN clock_timestamp() ELSE last_execution_at END,
+		    next_evaluation_at=CASE
+		      WHEN $5 THEN clock_timestamp() + make_interval(mins => cooldown_minutes)
+		      ELSE clock_timestamp() + make_interval(secs => GREATEST(poll_interval_seconds, 5))
+		    END,
 		    updated_at=clock_timestamp(), version=version+1
-		WHERE organization_id=$1`, run.Principal.OrganizationID, policyState, trigger, message); err != nil {
+		WHERE organization_id=$1`,
+		run.Principal.OrganizationID, policyState, trigger, message, state == "succeeded"); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

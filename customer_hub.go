@@ -289,13 +289,33 @@ func (repository *CustomerRepository) ValidateHubConnection(ctx context.Context,
 	return *target, nil
 }
 
+func hubAllowInsecureBaseURL() bool {
+	// Lab/canary: allow http:// and private Hub hosts (CPA often has no TLS yet).
+	return strings.TrimSpace(os.Getenv("CODEXFLOW_HUB_ALLOW_INSECURE")) == "1" ||
+		strings.TrimSpace(os.Getenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST")) == "1"
+}
+
 func normalizeHubBaseURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", ErrCustomerHub
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || isUnsafeHubHost(parsed.Host) {
+	if err != nil || parsed.Host == "" {
+		return "", ErrCustomerHub
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	switch scheme {
+	case "https":
+		// ok
+	case "http":
+		if !hubAllowInsecureBaseURL() {
+			return "", ErrCustomerHub
+		}
+	default:
+		return "", ErrCustomerHub
+	}
+	if isUnsafeHubHost(parsed.Host) && !hubAllowInsecureBaseURL() {
 		return "", ErrCustomerHub
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")

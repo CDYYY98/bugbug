@@ -44,12 +44,14 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		&settings.AutoRepushOnCredentialUpdate,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
+		settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
 		settings.ExecutionNote = autoReplenishExecutionNote(settings)
 		return settings, nil
 	}
 	if err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("load auto replenish settings: %w", err)
 	}
+	settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
 	settings.ExecutionNote = autoReplenishExecutionNote(settings)
 	return settings, nil
 }
@@ -171,6 +173,9 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	settings.PreferFreshQueue = input.PreferFreshQueue
 	settings.FreshWindowMinutes = input.FreshWindowMinutes
 	settings.AutoRepushOnCredentialUpdate = input.AutoRepushOnCredentialUpdate
+	settings.TriggerMode = input.TriggerMode
+	triggerMode := resolveAutoReplenishTriggerMode(settings)
+	applyAutoReplenishTriggerMode(&settings, triggerMode)
 	if settings.FreshWindowMinutes == 0 {
 		settings.FreshWindowMinutes = 20
 	}
@@ -180,13 +185,23 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	if settings.CooldownMinutes == 0 {
 		settings.CooldownMinutes = 15
 	}
+	// Schedule mode does not use watermarks; keep a valid stored pair so old
+	// readers and later mode switches do not trip hard validation.
+	if settings.TriggerMode == autoReplenishTriggerSchedule && settings.TargetWatermark <= settings.LowWatermark {
+		settings.TargetWatermark = settings.LowWatermark + 1
+	}
+	if settings.TriggerMode == autoReplenishTriggerSchedule && settings.ScheduleQuantity > settings.ReplenishLimit {
+		settings.ReplenishLimit = settings.ScheduleQuantity
+	}
+	watermarkRequired := settings.TriggerMode == autoReplenishTriggerWatermark || settings.TriggerMode == autoReplenishTriggerBoth
 	if settings.LowWatermark < 0 || settings.LowWatermark > 999 ||
-		settings.ReplenishLimit < 1 || settings.ReplenishLimit > 500 ||
+		settings.ReplenishLimit < 1 || settings.ReplenishLimit > customerOrderQuantityMax ||
 		settings.ForecastLeadMinutes < 1 || settings.ForecastLeadMinutes > 1440 ||
 		settings.ScheduleIntervalMinutes < 5 || settings.ScheduleIntervalMinutes > 10080 ||
-		settings.ScheduleQuantity < 1 || settings.ScheduleQuantity > 500 ||
+		settings.ScheduleQuantity < 1 || settings.ScheduleQuantity > customerOrderQuantityMax ||
 		settings.PollIntervalSeconds < 5 || settings.PollIntervalSeconds > 3600 ||
-		settings.TargetWatermark <= settings.LowWatermark || settings.TargetWatermark > 1000 ||
+		settings.TargetWatermark < 1 || settings.TargetWatermark > customerWatermarkMax ||
+		(watermarkRequired && settings.TargetWatermark <= settings.LowWatermark) ||
 		settings.CooldownMinutes < 1 || settings.CooldownMinutes > 10080 ||
 		settings.MaxBudgetFen < 0 ||
 		settings.FreshWindowMinutes < 1 || settings.FreshWindowMinutes > 60 ||
@@ -197,8 +212,7 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
 	if settings.Enabled && settings.ExecutionMode == "live" {
-		if settings.HubID == "" || !settings.LivePush || settings.MaxBudgetFen <= 0 ||
-			settings.ReplenishLimit > 100 || settings.ScheduleQuantity > 100 {
+		if settings.HubID == "" || !settings.LivePush || settings.MaxBudgetFen <= 0 {
 			return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 		}
 	}
@@ -207,11 +221,18 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 }
 
 func autoReplenishExecutionNote(settings CustomerAutoReplenishSettings) string {
+	modeHint := "定时触发：按间隔分钟补指定数量。"
+	switch settings.TriggerMode {
+	case autoReplenishTriggerWatermark:
+		modeHint = "水位补齐：可用账号跌破触发水位时补到目标水位。"
+	case autoReplenishTriggerBoth:
+		modeHint = "兼容模式：定时与水位条件均可触发。"
+	}
 	if settings.ExecutionMode == "live" {
 		if settings.AutoRepushOnCredentialUpdate {
-			return "实时模式已启用：补池推送后，供货重授权会自动 Apply 最新令牌到已推 Hub 账号（高并发；Test 抽检异步）。"
+			return modeHint + " 实时模式已启用：补池推送后，供货重授权会自动 Apply 最新令牌到已推 Hub 账号（高并发；Test 抽检异步）。"
 		}
-		return "实时模式已启用：系统会监测绑定 Hub，按单次预算锁款下单，库存履约后自动推送；凭据自动重推已关闭。"
+		return modeHint + " 实时模式已启用：系统会监测绑定 Hub，按单次预算锁款下单，库存履约后自动推送；凭据自动重推已关闭。"
 	}
-	return "影子模式只评估并记录触发条件，不创建订单、不锁款、不访问外部 Hub。"
+	return modeHint + " 影子模式只评估并记录触发条件，不创建订单、不锁款、不访问外部 Hub。"
 }

@@ -214,32 +214,41 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
     </form>
 
     <form id="settings-form" style="margin-top:22px">
-      <div class="section-head"><div><h3>自动补池</h3><p class="hint">Hub 库存低于触发水位时，系统自动锁款补到目标水位，并把交付账号推送到目标 Hub。</p></div><span class="pill off" id="policy-pill">未启用</span></div>
+      <div class="section-head"><div><h3>自动补池</h3><p class="hint">选择定时触发或水位补齐；系统锁款下单并把交付账号推送到目标 Hub。</p></div><span class="pill off" id="policy-pill">未启用</span></div>
       <input name="execution_mode" value="live" hidden>
       <input name="live_push" type="checkbox" checked hidden>
+      <input name="replenish_on_eta" type="checkbox" hidden>
+      <input name="replenish_on_schedule" type="checkbox" checked hidden>
+      <input name="forecast_lead_minutes" type="number" value="30" hidden>
       <div class="grid2">
         <label class="switch-line"><span class="switch"><input name="enabled" type="checkbox"><i></i></span><b>启用自动补池</b></label>
         <label class="field">目标 Hub<select name="hub_id" id="settings-hub"><option value="">请选择 Hub</option></select><small>补货完成后自动推送到这个 Hub。</small></label>
       </div>
       <div class="product-choice" id="settings-product-cards" style="margin-top:14px"></div>
       <select name="product_code" id="settings-product" hidden></select>
-      <div class="grid3" style="margin-top:14px">
+      <div class="grid2" id="trigger-mode-cards" style="margin-top:14px">
+        <label class="choice"><input type="radio" name="trigger_mode" value="schedule" checked><span><b>定时触发</b><br><span class="hint">按固定间隔补货一次，默认每 50 分钟。</span></span></label>
+        <label class="choice"><input type="radio" name="trigger_mode" value="watermark"><span><b>水位补齐</b><br><span class="hint">Hub 可用账号跌破触发水位时，自动补到目标水位。</span></span></label>
+      </div>
+      <div id="mode-schedule-fields" class="grid2" style="margin-top:14px">
+        <label class="field">补货间隔（分钟）<input name="schedule_interval_minutes" type="number" min="5" max="10080" value="50"><small>每隔多久补一次货。</small></label>
+        <label class="field">每轮账号数<input name="schedule_quantity" type="number" min="1" max="3000" value="1"><small>每次定时补货数量（最多 3000，约一车 600–800）。</small></label>
+      </div>
+      <div id="mode-watermark-fields" class="grid3" style="margin-top:14px" hidden>
         <label class="field">触发水位<input name="low_watermark" type="number" min="0" max="999" value="1"><small>Hub 可用账号数小于或等于该值时触发。</small></label>
-        <label class="field">目标水位<input name="target_watermark" type="number" min="1" max="1000" value="10"><small>补货后希望恢复到的账号数量，必须大于触发水位。</small></label>
+        <label class="field">目标水位<input name="target_watermark" type="number" min="1" max="3000" value="10"><small>补货后希望恢复到的账号数量，必须大于触发水位。</small></label>
+        <label class="field">单次数量上限<input name="replenish_limit" type="number" min="1" max="3000" value="10"><small>本轮最多创建的账号数（最多 3000）。</small></label>
+      </div>
+      <div class="grid3" style="margin-top:14px">
         <label class="field">单次最高预算（元）<input name="max_budget_yuan" type="number" min="0" max="1000000" step="0.01" value="0"><small>每次自动补货最多锁定的金额。</small></label>
       </div>
       <details class="advanced-settings">
-        <summary>高级设置 <span class="hint">数量、频率和额外触发方式</span></summary>
+        <summary>高级设置 <span class="hint">冷却、评估频率与取货窗口</span></summary>
         <div class="advanced-settings-body">
           <div class="grid3" style="margin-top:14px">
-            <label class="field">单次数量上限<input name="replenish_limit" type="number" min="1" max="100" value="10"><small>本轮最多创建 100 个账号的订单。</small></label>
             <label class="field">冷却时间（分钟）<input name="cooldown_minutes" type="number" min="1" max="10080" value="10"><small>成功或失败后等待该时长，防止重复补池。</small></label>
-            <label class="field">评估间隔（秒）<input name="poll_interval_seconds" type="number" min="5" max="3600" value="60"><small>系统按该间隔检查是否需要补货。</small></label>
-          </div>
-          <div class="grid2" style="margin-top:14px">
-            <div class="toggle-card"><div><label class="switch-line"><span class="switch"><input name="replenish_on_eta" type="checkbox" checked><i></i></span><b>预计断供触发</b></label><p class="hint">预计在设定时间内断供时，提前创建补货订单。</p></div><label class="field" style="min-width:100px"><input name="forecast_lead_minutes" type="number" min="1" max="1440" value="30"><small>提前分钟</small></label></div>
+            <label class="field">评估间隔（秒）<input name="poll_interval_seconds" type="number" min="5" max="3600" value="60"><small>系统按该间隔检查是否到点/是否跌破水位。</small></label>
             <div class="toggle-card"><div><label class="switch-line"><span class="switch"><input name="prefer_fresh_queue" type="checkbox" checked><i></i></span><b>新鲜优先</b></label><p class="hint">补池只取相对最新货窗口内的库存（窗口 A）。</p></div><label class="field"><input name="fresh_window_minutes" type="number" min="1" max="60" value="20"><small>新鲜窗口分钟（1-60）</small></label></div>
-            <div class="toggle-card"><div><label class="switch-line"><span class="switch"><input name="replenish_on_schedule" type="checkbox"><i></i></span><b>定时触发</b></label><p class="hint">按固定周期创建指定数量的补货订单。</p></div><div class="grid2"><label class="field"><input name="schedule_interval_minutes" type="number" min="5" max="10080" value="50"><small>间隔分钟</small></label><label class="field"><input name="schedule_quantity" type="number" min="1" max="100" value="1"><small>账号数（最多 100）</small></label></div></div>
           </div>
         </div>
       </details>
@@ -496,11 +505,22 @@ function updatePickupBillingNote(products){const product=products.find(p=>p.code
 function renderProducts(products){const pickup=$('#pickup-product');fillProducts(pickup,products);fillProducts($('#settings-product'),products,dashboard?.auto_replenish?.product_code||'');renderProductCards(products,dashboard?.auto_replenish?.product_code||products[0]?.code||'');pickup.onchange=()=>updatePickupBillingNote(products);updatePickupBillingNote(products);const body=$('#api-products');body.replaceChildren();if(!products.length){body.innerHTML='<tr><td colspan="3" class="empty">暂无商品</td></tr>';return}for(const p of products){const tr=document.createElement('tr');tr.innerHTML=`<td>${p.name}</td><td>${p.code}</td><td>${billingLabel(p)}</td>`;body.append(tr)}}
 function runtimeTime(value){if(!value)return '—';const date=new Date(value);return Number.isFinite(date.getTime())?date.toLocaleString('zh-CN'):'—'}
 function populateSettingsHubs(selected=''){const select=$('#settings-hub');if(!select)return;select.replaceChildren(new Option('请选择 Hub',''));for(const hub of hubs){const suffix=hub.live_push_enabled?' · 可推送':' · 未开启推送';const option=new Option(`${hub.label||hub.hub_type} (${hub.hub_type})${suffix}`,hub.hub_id);option.selected=hub.hub_id===selected;select.add(option)}}
+function currentTriggerMode(form){const checked=form.querySelector('input[name="trigger_mode"]:checked');return checked&&checked.value==='watermark'?'watermark':'schedule'}
+function syncTriggerModeUI(form){
+  const mode=currentTriggerMode(form),schedule=mode==='schedule';
+  const scheduleBox=$('#mode-schedule-fields'),watermarkBox=$('#mode-watermark-fields');
+  if(scheduleBox)scheduleBox.hidden=!schedule;if(watermarkBox)watermarkBox.hidden=schedule;
+  form.replenish_on_schedule.checked=schedule;form.replenish_on_eta.checked=!schedule;
+}
 function renderSettings(s){
   const form=$('#settings-form'),mode='live',active=!!s.enabled&&s.execution_mode==='live';
-  form.enabled.checked=active;form.execution_mode.value=mode;form.product_code.value=s.product_code||form.product_code.value||'';form.low_watermark.value=s.low_watermark??1;form.target_watermark.value=s.target_watermark??Math.max(2,Number(s.low_watermark||1)+1);form.replenish_limit.value=Math.min(100,s.replenish_limit??10);form.max_budget_yuan.value=(Number(s.max_budget_fen||0)/100).toFixed(2);form.cooldown_minutes.value=s.cooldown_minutes??10;form.forecast_lead_minutes.value=s.forecast_lead_minutes??30;form.schedule_interval_minutes.value=s.schedule_interval_minutes??50;if(form.prefer_fresh_queue)form.prefer_fresh_queue.checked=s.prefer_fresh_queue!==false;if(form.fresh_window_minutes)form.fresh_window_minutes.value=s.fresh_window_minutes??20;form.schedule_quantity.value=Math.min(100,s.schedule_quantity??1);form.poll_interval_seconds.value=Math.max(5,Number(s.poll_interval_seconds||60));form.replenish_on_eta.checked=!!s.replenish_on_eta;form.replenish_on_schedule.checked=!!s.replenish_on_schedule;form.live_push.checked=true;
+  const triggerMode=(s.trigger_mode==='watermark'||(!s.replenish_on_schedule&&!!s.replenish_on_eta))?'watermark':'schedule';
+  form.enabled.checked=active;form.execution_mode.value=mode;form.product_code.value=s.product_code||form.product_code.value||'';form.low_watermark.value=s.low_watermark??1;form.target_watermark.value=s.target_watermark??Math.max(2,Number(s.low_watermark||1)+1);form.replenish_limit.value=Math.min(3000,s.replenish_limit??10);form.max_budget_yuan.value=(Number(s.max_budget_fen||0)/100).toFixed(2);form.cooldown_minutes.value=s.cooldown_minutes??10;form.forecast_lead_minutes.value=s.forecast_lead_minutes??30;form.schedule_interval_minutes.value=s.schedule_interval_minutes??50;if(form.prefer_fresh_queue)form.prefer_fresh_queue.checked=s.prefer_fresh_queue!==false;if(form.fresh_window_minutes)form.fresh_window_minutes.value=s.fresh_window_minutes??20;form.schedule_quantity.value=Math.min(3000,s.schedule_quantity??1);form.poll_interval_seconds.value=Math.max(5,Number(s.poll_interval_seconds||60));form.live_push.checked=true;
+  for(const radio of form.querySelectorAll('input[name="trigger_mode"]'))radio.checked=radio.value===triggerMode;
+  syncTriggerModeUI(form);
   populateSettingsHubs(s.hub_id||'');
-  $('#policy-pill').textContent=active?'已启用':'未启用';$('#policy-pill').className=`pill ${active?'ok':'off'}`;$('#settings-status').textContent=active?'自动补池已启用':'自动补池未启用';$('#settings-reason').textContent=s.last_trigger_reason||'尚无触发记录';$('#settings-note').textContent=active?'规则已生效；系统会按设置自动补货。测试按钮只做预览，不会直接创建订单。':'测试规则只预览当前条件和预计补货数量，不会直接创建订单或扣款。';$('#overview-auto-text').textContent=active?'已开启':'已关闭';$('#planned-product').textContent=s.product_code||'未选择商品';$('#overview-limit').textContent=s.replenish_limit??10;$('#confidence').textContent='runtime';renderProductCards(dashboard?.products||[],s.product_code||'');
+  const overviewQty=triggerMode==='schedule'?(s.schedule_quantity??s.replenish_limit??10):(s.replenish_limit??10);
+  $('#policy-pill').textContent=active?'已启用':'未启用';$('#policy-pill').className=`pill ${active?'ok':'off'}`;$('#settings-status').textContent=active?'自动补池已启用':'自动补池未启用';$('#settings-reason').textContent=s.last_trigger_reason||'尚无触发记录';$('#settings-note').textContent=active?(triggerMode==='schedule'?`定时模式已生效：约每 ${s.schedule_interval_minutes||50} 分钟补 ${overviewQty} 个。`:'水位模式已生效：跌破触发水位时补到目标水位。'):'测试规则只预览当前条件和预计补货数量，不会直接创建订单或扣款。';$('#overview-auto-text').textContent=active?(triggerMode==='schedule'?'定时触发':'水位补齐'):'已关闭';$('#planned-product').textContent=s.product_code||'未选择商品';$('#overview-limit').textContent=overviewQty;$('#confidence').textContent='runtime';renderProductCards(dashboard?.products||[],s.product_code||'');
   const state=s.policy_state||'disabled',uncertain=state==='uncertain'||String(s.last_error||'').toLowerCase().includes('uncertain');$('#runtime-state').textContent=state.toUpperCase();$('#runtime-hub-available').textContent=s.last_hub_available===null||s.last_hub_available===undefined?'—':`${s.last_hub_available} 个`;$('#runtime-order').textContent=s.last_order_public_id||s.last_order_id||'—';$('#runtime-last-execution').textContent=runtimeTime(s.last_execution_at);$('#runtime-next-evaluation').textContent=runtimeTime(s.next_evaluation_at);const errorBox=$('#runtime-error');errorBox.hidden=!s.last_error&&!uncertain;$('#runtime-error-text').textContent=s.last_error||(uncertain?'上次执行结果不确定，已阻止下一轮自动补池。':'');
 }
 function renderModels(){const box=$('#model-tags');if(!box)return;box.replaceChildren();for(const m of modelTags){const tag=document.createElement('span');tag.className='tag';tag.textContent=m;const b=document.createElement('button');b.type='button';b.title='删除 '+m;b.setAttribute('aria-label','删除 '+m);b.append(makeIcon('trash'));b.onclick=()=>{modelTags=modelTags.filter(x=>x!==m);renderModels()};tag.append(b);box.append(tag)}}
@@ -738,7 +758,23 @@ $('#read-groups').onclick=async()=>{try{if(!hubs[0]){toast('请先保存 Hub 配
 $('#validate-hub').onclick=()=>hubs[0]?validateHub(hubs[0].hub_id):toast('请先保存 Hub 配置，再执行本地校验。');
 async function saveHubFromForm(showSaved=true){const f=$('#hub-form');$('#hub-status').textContent='保存中…';const groups=String(f.group_ids.value||'').split(',').map(s=>Number(s.trim())).filter(Number.isFinite);await api('/api/customer/hubs',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({hub_type:f.hub_type.value,label:f.label.value||'default',base_url:f.base_url.value,api_key:f.api_key.value,admin_email:f.admin_email.value,admin_password:f.admin_password.value,group_ids:groups,account_concurrency:Number(f.account_concurrency.value)||30,update_existing:f.update_existing.checked,live_push_enabled:hubLivePushAllowed?f.live_push_enabled.checked:null})});f.api_key.value='';f.admin_password.value='';if(showSaved)$('#hub-status').textContent=f.live_push_enabled.checked?'已保存并允许推送':'已保存，推送关闭';await loadHubs()}
 $('#hub-form').onsubmit=async e=>{e.preventDefault();try{await saveHubFromForm(true);toast('Hub 配置已保存','success')}catch(err){$('#hub-status').textContent=apiErrorText(err);toast(apiErrorText(err),'error')}};
-async function saveAutoReplenishSettings(form,showToast=true){const mode='live',low=Number(form.low_watermark.value),target=Number(form.target_watermark.value),budgetFen=Math.round(Number(form.max_budget_yuan.value||0)*100),hubID=form.hub_id.value;form.execution_mode.value=mode;form.live_push.checked=true;$('#settings-status').textContent='保存中…';if(form.enabled.checked){if(!hubID)throw new Error('启用自动补池前必须选择目标 Hub');if(target<=low)throw new Error('目标水位必须大于触发水位');if(budgetFen<=0)throw new Error('启用自动补池前必须配置单次最高预算');const hub=hubs.find(item=>item.hub_id===hubID);if(!hub?.live_push_enabled||!hub?.live_push_allowed)throw new Error('目标 Hub 的客户推送开关或服务器全局出站开关尚未开启')}const saved=await api('/api/customer/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:form.enabled.checked,execution_mode:mode,hub_id:hubID,live_push:true,product_code:form.product_code.value,low_watermark:low,target_watermark:target,replenish_limit:Number(form.replenish_limit.value),max_budget_fen:budgetFen,cooldown_minutes:Number(form.cooldown_minutes.value),replenish_on_eta:form.replenish_on_eta.checked,forecast_lead_minutes:Number(form.forecast_lead_minutes.value),replenish_on_schedule:form.replenish_on_schedule.checked,schedule_interval_minutes:Number(form.schedule_interval_minutes.value),schedule_quantity:Number(form.schedule_quantity.value),poll_interval_seconds:Number(form.poll_interval_seconds.value),prefer_fresh_queue:!!form.prefer_fresh_queue?.checked,fresh_window_minutes:Number(form.fresh_window_minutes?.value||20)})});if(dashboard)dashboard.auto_replenish=saved;renderSettings(saved);if(showToast)toast(saved.enabled?'自动补池已保存并启用':'自动补池配置已保存，当前未启用');return saved}
+async function saveAutoReplenishSettings(form,showToast=true){
+  syncTriggerModeUI(form);
+  const mode='live',triggerMode=currentTriggerMode(form),low=Number(form.low_watermark.value),target=Number(form.target_watermark.value),budgetFen=Math.round(Number(form.max_budget_yuan.value||0)*100),hubID=form.hub_id.value;
+  const scheduleQty=Math.min(3000,Math.max(1,Number(form.schedule_quantity.value||1)));
+  const replenishLimit=triggerMode==='schedule'?scheduleQty:Math.min(3000,Math.max(1,Number(form.replenish_limit.value||10)));
+  form.execution_mode.value=mode;form.live_push.checked=true;$('#settings-status').textContent='保存中…';
+  if(form.enabled.checked){
+    if(!hubID)throw new Error('启用自动补池前必须选择目标 Hub');
+    if(triggerMode==='watermark'&&target<=low)throw new Error('水位补齐模式下，目标水位必须大于触发水位');
+    if(triggerMode==='schedule'&&(!Number.isFinite(scheduleQty)||scheduleQty<1))throw new Error('定时触发模式下，每轮账号数至少为 1');
+    if(budgetFen<=0)throw new Error('启用自动补池前必须配置单次最高预算');
+    const hub=hubs.find(item=>item.hub_id===hubID);if(!hub?.live_push_enabled||!hub?.live_push_allowed)throw new Error('目标 Hub 的客户推送开关或服务器全局出站开关尚未开启');
+  }
+  const saved=await api('/api/customer/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:form.enabled.checked,execution_mode:mode,hub_id:hubID,live_push:true,product_code:form.product_code.value,trigger_mode:triggerMode,low_watermark:low,target_watermark:target,replenish_limit:replenishLimit,max_budget_fen:budgetFen,cooldown_minutes:Number(form.cooldown_minutes.value),replenish_on_eta:triggerMode==='watermark',forecast_lead_minutes:Number(form.forecast_lead_minutes.value||30),replenish_on_schedule:triggerMode==='schedule',schedule_interval_minutes:Number(form.schedule_interval_minutes.value),schedule_quantity:scheduleQty,poll_interval_seconds:Number(form.poll_interval_seconds.value),prefer_fresh_queue:!!form.prefer_fresh_queue?.checked,fresh_window_minutes:Number(form.fresh_window_minutes?.value||20)})});
+  if(dashboard)dashboard.auto_replenish=saved;renderSettings(saved);if(showToast)toast(saved.enabled?'自动补池已保存并启用':'自动补池配置已保存，当前未启用');return saved
+}
+(function bindTriggerModeUI(){const form=$('#settings-form');if(!form)return;for(const radio of form.querySelectorAll('input[name="trigger_mode"]'))radio.addEventListener('change',()=>syncTriggerModeUI(form));syncTriggerModeUI(form)})();
 $('#settings-form').onsubmit=async e=>{e.preventDefault();try{await saveAutoReplenishSettings(e.currentTarget)}catch(err){$('#settings-status').textContent=apiErrorText(err);toast(apiErrorText(err),'error')}};
 $('#evaluate-settings').onclick=async()=>{const button=$('#evaluate-settings');button.disabled=true;try{await saveAutoReplenishSettings($('#settings-form'),false);$('#settings-status').textContent='规则测试中…';const ev=await api('/api/customer/settings/evaluate',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});$('#settings-reason').textContent=ev.reason||'—';const triggered=!!(ev.would_trigger||ev.triggered),message=triggered?`规则命中，预计补货 ${ev.suggested_quantity||ev.requested_quantity||0} 个`:'当前无需补货';const latest=await api('/api/customer/settings');if(dashboard)dashboard.auto_replenish=latest;renderSettings(latest);$('#settings-status').textContent=`测试结果：${message}（仅预览，未下单）`;toast($('#settings-status').textContent,'success')}catch(e){$('#settings-status').textContent=apiErrorText(e);toast(apiErrorText(e),'error')}finally{button.disabled=false}};
 if($('#restore-models'))$('#restore-models').onclick=()=>{modelTags=['gpt-image-2','gpt-5.3-codex','gpt-5.4','gpt-5.4-mini','gpt-5.5','gpt-5.6','gpt-5.6-sol','gpt-5.6-luna','gpt-5.6-terra','codex-auto-review'];renderModels()};

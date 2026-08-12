@@ -16,6 +16,7 @@
 | [admin-operations-api.md](./admin-operations-api.md) | `/admin` 全路由：商业 + Redis 作业/账号池 |
 | [supply-upload-and-delivery.md](./supply-upload-and-delivery.md) | 操作员上传 team-sub2、JWT workspace 去重、Redis 密存、PG 库存、并发 take 与真实账号 artifact |
 | [supplier-api.md](./supplier-api.md) | 供货员专用 v1 API：绑定 Key、批量上传、本人批次/明细/统计隔离和 Python 客户端 |
+| [operator-auto-push-api.md](./operator-auto-push-api.md) | **操作人/teampro 自动推号对接手册**：Admin 供货+售后全链路、Supplier v1、auto-repush 语义、错误码与门闩 |
 | [operations-deployment-boundaries.md](./operations-deployment-boundaries.md) | production node、宝塔、路由、发布、密钥路径 |
 | [production-deployment-migration-checklist.md](./production-deployment-migration-checklist.md) | 生产构建、SSH 上传、PG 备份、012/013/014 数据预检、显式迁移、冒烟与回滚清单 |
 | [development-vps-access.md](./development-vps-access.md) | 开发人员 24h 临时 SSH、受限上传/部署、权限与失效处理 |
@@ -102,6 +103,7 @@
 
 内部齐射
   admin-operations-api.md
+  → operator-auto-push-api.md（操作人/teampro 自动推号对接）
   → knowledge/supply-identity-ttl/（进行中：成品号身份 + TTL 锚点；权威）
   → knowledge/agent-system/（进行中：多级代理与费率差；权威）
   → supply-upload-and-delivery.md（改造前手册，有漂移）

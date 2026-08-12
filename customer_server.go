@@ -53,9 +53,10 @@ type customerSettingsRequest struct {
 	TargetWatermark         *int    `json:"target_watermark"`
 	CooldownMinutes         *int    `json:"cooldown_minutes"`
 	MaxBudgetFen            *int64  `json:"max_budget_fen"`
-	PreferFreshQueue             *bool `json:"prefer_fresh_queue"`
-	FreshWindowMinutes           *int  `json:"fresh_window_minutes"`
-	AutoRepushOnCredentialUpdate *bool `json:"auto_repush_on_credential_update"`
+	PreferFreshQueue             *bool   `json:"prefer_fresh_queue"`
+	FreshWindowMinutes           *int    `json:"fresh_window_minutes"`
+	AutoRepushOnCredentialUpdate *bool   `json:"auto_repush_on_credential_update"`
+	TriggerMode                  *string `json:"trigger_mode"`
 }
 
 func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
@@ -976,9 +977,12 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	if request.AutoRepushOnCredentialUpdate != nil {
 		current.AutoRepushOnCredentialUpdate = *request.AutoRepushOnCredentialUpdate
 	}
+	if request.TriggerMode != nil {
+		current.TriggerMode = *request.TriggerMode
+	}
 	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
 	if errors.Is(err, ErrCustomerSettings) {
-		writeError(w, errors.New("策略参数无效：启用时需选择商品，并至少开启一个触发条件"), http.StatusBadRequest)
+		writeError(w, errors.New("策略参数无效：启用时需选择商品，并选择定时触发或水位补齐模式"), http.StatusBadRequest)
 		return
 	}
 	if err != nil {

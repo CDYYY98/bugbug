@@ -883,14 +883,28 @@ func (s *Store) UpsertAuthorizedSub2Account(ctx context.Context, workspaceID, em
 	if strings.TrimSpace(updatedAt) == "" {
 		updatedAt = nowISO()
 	}
+	// Keep person-key fingerprint in lockstep with cipher. Aftercare PUT previously
+	// rewrote account_cipher while leaving a stale fingerprint mirrored from an older
+	// versioned secret; parallel delivery then treated that drift as identity poison
+	// and quarantined whole reserved batches.
+	fingerprint := ""
+	if accessToken, accessErr := sub2AccountCredentialString(json.RawMessage(accountJSON), "access_token"); accessErr == nil {
+		refreshToken, _ := sub2AccountCredentialString(json.RawMessage(accountJSON), "refresh_token")
+		idToken, _ := sub2AccountCredentialString(json.RawMessage(accountJSON), "id_token")
+		fingerprint = supplyCredentialFingerprint(accessToken, refreshToken, idToken)
+	}
 	personKey := s.key("sub2:workspace:" + workspaceID + sub2PersonEmailMarker + lowerEmail)
 	pipe := s.client.Pipeline()
-	pipe.HSet(ctx, personKey,
-		"workspace_id", workspaceID,
-		"email", lowerEmail,
-		"account_cipher", ciphertext,
-		"updated_at", updatedAt,
-	)
+	fields := map[string]any{
+		"workspace_id":   workspaceID,
+		"email":          lowerEmail,
+		"account_cipher": ciphertext,
+		"updated_at":     updatedAt,
+	}
+	if fingerprint != "" {
+		fields["fingerprint"] = fingerprint
+	}
+	pipe.HSet(ctx, personKey, fields)
 	// Drop ultra-legacy email-only key; keep workspace-only key for dual-read until ops prune.
 	pipe.Del(ctx, s.key("sub2:"+lowerEmail))
 	_, err = pipe.Exec(ctx)

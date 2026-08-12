@@ -61,7 +61,7 @@ func (repository *CustomerRepository) PickupInventory(ctx context.Context, produ
 }
 
 func (repository *CustomerRepository) PickupInventoryEx(ctx context.Context, productCode string, quantity int, bucketStart *time.Time, orgRate float64, now time.Time) (CustomerPickupInventory, error) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil || quantity < 1 || quantity > 100 {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || quantity < 1 || quantity > customerOrderQuantityMax {
 		return CustomerPickupInventory{}, ErrPickupProduct
 	}
 	if orgRate <= 0 {

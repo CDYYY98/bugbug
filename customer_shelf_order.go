@@ -42,7 +42,7 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 	if source == pickupSourceAutoReplenish {
 		priority = pickupPriorityAuto
 	}
-	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || principal.UserID == "" || productCode == "" || input.Quantity < 1 || input.Quantity > 100 || len(input.IdempotencyKey) < 8 || len(input.IdempotencyKey) > 256 {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || principal.UserID == "" || productCode == "" || input.Quantity < 1 || input.Quantity > customerOrderQuantityMax || len(input.IdempotencyKey) < 8 || len(input.IdempotencyKey) > 256 {
 		return CustomerPickupOrder{}, ErrPickupProduct
 	}
 	var bucket *time.Time

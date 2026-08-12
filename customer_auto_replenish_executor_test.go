@@ -51,6 +51,13 @@ func TestExtractCompleteCPAFileCountOnlyForCompleteList(t *testing.T) {
 	if _, ok := extractCompleteCPAFileCount([]byte(`{"items":[{"id":1}]}`)); ok {
 		t.Fatal("ambiguous paginated items were treated as complete CPA list")
 	}
+	got, ok = extractCompleteCPAFileCount([]byte(`{"data":[{"email":"a@example.test"},{"email":"b@example.test"}]}`))
+	if !ok || got != 2 {
+		t.Fatalf("CPA data[] count = %d/%v, want 2/true", got, ok)
+	}
+	if _, ok := extractCompleteCPAFileCount([]byte(`{"data":[{"id":1}],"page":1,"page_size":1}`)); ok {
+		t.Fatal("paginated CPA data[] without explicit total must not be treated as complete")
+	}
 }
 
 func TestNormalizeAutoReplenishLiveRequiresBoundedBudgetAndPush(t *testing.T) {
@@ -69,7 +76,7 @@ func TestNormalizeAutoReplenishLiveRequiresBoundedBudgetAndPush(t *testing.T) {
 		"missing push":                 func(v *CustomerAutoReplenishSettings) { v.LivePush = false },
 		"missing budget":               func(v *CustomerAutoReplenishSettings) { v.MaxBudgetFen = 0 },
 		"target not above low":         func(v *CustomerAutoReplenishSettings) { v.TargetWatermark = v.LowWatermark },
-		"quantity over database limit": func(v *CustomerAutoReplenishSettings) { v.ReplenishLimit = 101 },
+		"quantity over database limit": func(v *CustomerAutoReplenishSettings) { v.ReplenishLimit = customerOrderQuantityMax + 1 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			candidate := base
@@ -90,12 +97,114 @@ func TestCalculateAutoReplenishQuantityHonorsScheduleAndOrderCeiling(t *testing.
 		LastExecutionAt: func() *time.Time { t := now.Add(-time.Hour); return &t }(),
 	}
 	quantity, reason := calculateAutoReplenishQuantity(settings, 1, now)
-	if quantity != 100 || reason != "low_watermark" {
-		t.Fatalf("low-watermark quantity = %d/%q, want 100/low_watermark", quantity, reason)
+	if quantity != 150 || reason != "low_watermark" {
+		t.Fatalf("low-watermark quantity = %d/%q, want 150/low_watermark", quantity, reason)
 	}
 	quantity, reason = calculateAutoReplenishQuantity(settings, 10, now)
-	if quantity != 100 || reason != "scheduled" {
-		t.Fatalf("scheduled quantity = %d/%q, want 100/scheduled", quantity, reason)
+	if quantity != 150 || reason != "scheduled" {
+		t.Fatalf("scheduled quantity = %d/%q, want 150/scheduled", quantity, reason)
+	}
+}
+
+func TestNormalizeAutoReplenishScheduleModeSkipsWatermarkGap(t *testing.T) {
+	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", TriggerMode: autoReplenishTriggerSchedule,
+		LowWatermark: 5, TargetWatermark: 5, ReplenishLimit: 800,
+		ScheduleIntervalMinutes: 50, ScheduleQuantity: 800, PollIntervalSeconds: 60,
+		ForecastLeadMinutes: 30, ExecutionMode: "live", HubID: "hub_test",
+		LivePush: true, CooldownMinutes: 10, MaxBudgetFen: 500000, PreferFreshQueue: true,
+		FreshWindowMinutes: 20,
+	}, now)
+	if err != nil {
+		t.Fatalf("schedule mode rejected: %v", err)
+	}
+	if !saved.ReplenishOnSchedule || saved.ReplenishOnETA || saved.TriggerMode != autoReplenishTriggerSchedule {
+		t.Fatalf("schedule mode flags = schedule=%v eta=%v mode=%q", saved.ReplenishOnSchedule, saved.ReplenishOnETA, saved.TriggerMode)
+	}
+	if saved.TargetWatermark <= saved.LowWatermark {
+		t.Fatalf("schedule mode should auto-repair watermark pair, got low=%d target=%d", saved.LowWatermark, saved.TargetWatermark)
+	}
+	if saved.ReplenishLimit != 800 || saved.ScheduleQuantity != 800 {
+		t.Fatalf("quantity = limit=%d schedule=%d, want 800/800", saved.ReplenishLimit, saved.ScheduleQuantity)
+	}
+}
+
+func TestNormalizeAutoReplenishWatermarkModeRequiresTargetAboveLow(t *testing.T) {
+	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+	_, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", TriggerMode: autoReplenishTriggerWatermark,
+		LowWatermark: 5, TargetWatermark: 5, ReplenishLimit: 10,
+		ScheduleIntervalMinutes: 50, ScheduleQuantity: 1, PollIntervalSeconds: 60,
+		ForecastLeadMinutes: 30, ExecutionMode: "live", HubID: "hub_test",
+		LivePush: true, CooldownMinutes: 10, MaxBudgetFen: 5000, PreferFreshQueue: true,
+		FreshWindowMinutes: 20,
+	}, now)
+	if err == nil {
+		t.Fatal("watermark mode accepted target == low")
+	}
+}
+
+func TestAutoReplenishShouldEnterPushOnPartialWaves(t *testing.T) {
+	if !autoReplenishShouldEnterPush(CustomerPickupOrder{State: "partial", DeliveredQuantity: 12}, true) {
+		t.Fatal("partial delivered seats must enter pushing")
+	}
+	if autoReplenishShouldEnterPush(CustomerPickupOrder{State: "partial", DeliveredQuantity: 0}, true) {
+		t.Fatal("empty partial must keep waiting")
+	}
+	if autoReplenishShouldEnterPush(CustomerPickupOrder{State: "waiting_inventory", DeliveredQuantity: 0}, true) {
+		t.Fatal("waiting without delivery must keep waiting")
+	}
+	if !autoReplenishShouldEnterPush(CustomerPickupOrder{State: "cancelled", DeliveredQuantity: 3}, true) {
+		t.Fatal("cancelled with delivered seats must still push")
+	}
+	if autoReplenishShouldEnterPush(CustomerPickupOrder{State: "completed", DeliveredQuantity: 5}, false) {
+		t.Fatal("auto-push disabled must not enter pushing")
+	}
+}
+
+func TestAutoReplenishIdempotencyDigestUnlocksAfterLastExecutionAdvances(t *testing.T) {
+	now := time.Date(2026, 8, 12, 17, 45, 0, 0, time.UTC)
+	first := now.Add(-5 * time.Minute)
+	org, hub, product := "org-1", "hub-1", "team_1h"
+	before := autoReplenishIdempotencyDigest(org, hub, product, &first, now, 60, 5)
+	afterSuccess := autoReplenishIdempotencyDigest(org, hub, product, &now, now.Add(time.Minute), 60, 5)
+	if before == afterSuccess {
+		t.Fatal("idempotency digest must change after last_execution_at advances")
+	}
+	sameBucket := autoReplenishIdempotencyDigest(org, hub, product, &first, now.Add(2*time.Minute), 60, 5)
+	if before != sameBucket {
+		t.Fatal("failed cycles inside one cooldown wall bucket must share one digest")
+	}
+	nextBucket := autoReplenishIdempotencyDigest(org, hub, product, &first, now.Add(6*time.Minute), 60, 5)
+	if before == nextBucket {
+		t.Fatal("failed cycles must unlock after the cooldown wall bucket rolls")
+	}
+}
+
+func TestIsStaleAutoReplenishPushArtifactError(t *testing.T) {
+	if !isStaleAutoReplenishPushArtifactError(errors.New(`delivery item "abc" is expired`)) {
+		t.Fatal("expired delivery item must be treated as stale artifact")
+	}
+	if isStaleAutoReplenishPushArtifactError(errors.New("hub capacity http_503")) {
+		t.Fatal("hub transport errors must keep retrying")
+	}
+}
+
+func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
+	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "partial", DeliveredQuantity: 10, OutstandingQuantity: 90}); finish || state != "" {
+		t.Fatalf("partial after push = finish=%v state=%q, want keep open", finish, state)
+	}
+	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "completed", DeliveredQuantity: 100}); !finish || state != "succeeded" {
+		t.Fatalf("completed after push = finish=%v state=%q, want succeeded", finish, state)
+	}
+	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{
+		State: "completed", DeliveredQuantity: 300, OutstandingQuantity: 0,
+	}); !finish || state != "succeeded" {
+		t.Fatalf("fully completed order must finish despite later push artifact errors, got finish=%v state=%q", finish, state)
+	}
+	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "cancelled", DeliveredQuantity: 10}); !finish || state != "succeeded" {
+		t.Fatalf("cancelled after push = finish=%v state=%q, want succeeded", finish, state)
 	}
 }
 

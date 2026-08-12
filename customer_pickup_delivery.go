@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -50,9 +52,51 @@ type pickupSub2Delivery struct {
 	Items           []SupplyDeliveryItem
 }
 
+func strictSub2Envelope(raw json.RawMessage) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return ErrPickupArtifact
+	}
+	seen := make(map[string]struct{}, 3)
+	for decoder.More() {
+		token, err = decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return ErrPickupArtifact
+		}
+		if _, exists := seen[key]; exists {
+			return ErrPickupArtifact
+		}
+		seen[key] = struct{}{}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return ErrPickupArtifact
+		}
+	}
+	if token, err = decoder.Token(); err != nil || token != json.Delim('}') {
+		return ErrPickupArtifact
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return ErrPickupArtifact
+	}
+	if len(seen) != 3 {
+		return ErrPickupArtifact
+	}
+	for _, key := range []string{"accounts", "exported_at", "proxies"} {
+		if _, exists := seen[key]; !exists {
+			return ErrPickupArtifact
+		}
+	}
+	return nil
+}
+
 func normalizePickupSub2Artifact(raw json.RawMessage, fallbackExportedAt time.Time) (Sub2Document, []byte, error) {
 	var document Sub2Document
-	if len(raw) == 0 || !json.Valid(raw) || json.Unmarshal(raw, &document) != nil || len(document.Accounts) == 0 {
+	if len(raw) == 0 || !json.Valid(raw) {
+		return Sub2Document{}, nil, ErrPickupArtifact
+	}
+	if json.Unmarshal(raw, &document) != nil || len(document.Accounts) == 0 {
 		return Sub2Document{}, nil, ErrPickupArtifact
 	}
 	for _, account := range document.Accounts {
@@ -78,18 +122,23 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || strings.TrimSpace(publicID) == "" {
 		return pickupSub2Delivery{}, ErrPickupNotFound
 	}
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("begin stable pickup delivery read: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var delivery pickupSub2Delivery
-	var deliveredQuantity int
-	err := repository.database.pool.QueryRow(ctx, `
+	var deliveredQuantity, orderedQuantity int
+	err = tx.QueryRow(ctx, `
 		SELECT pickup.id, pickup.public_id, COALESCE(pickup.delivery_batch_id::text, ''), pickup.state,
 		       product.fulfillment_kind,
 		       COALESCE(NULLIF(product.name, ''), product.code),
-		       COALESCE(pickup.delivered_quantity, 0)
+		       COALESCE(pickup.delivered_quantity, 0), pickup.quantity
 		FROM customer_pickup_orders pickup
 		JOIN customer_products product ON product.id = pickup.product_id
 		WHERE pickup.public_id = $1 AND pickup.organization_id = $2`, publicID, principal.OrganizationID).Scan(
 		&delivery.InternalOrderID, &delivery.PublicOrderID, &delivery.BatchID, &delivery.State,
-		&delivery.FulfillmentKind, &delivery.ProductName, &deliveredQuantity,
+		&delivery.FulfillmentKind, &delivery.ProductName, &deliveredQuantity, &orderedQuantity,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pickupSub2Delivery{}, ErrPickupNotFound
@@ -106,7 +155,7 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 		return pickupSub2Delivery{}, ErrPickupPushUnsupported
 	}
 
-	rows, err := repository.database.pool.Query(ctx, `
+	rows, err := tx.Query(ctx, `
 		SELECT take.taken_at, take.artifact_json, COALESCE(NULLIF(take.product_name_snapshot, ''), $2)
 		FROM customer_pickup_takes take
 		WHERE take.pickup_order_id = $1
@@ -117,6 +166,7 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 	defer rows.Close()
 	merged := Sub2Document{Proxies: []any{}}
 	var latestTaken time.Time
+	seenPeople := make(map[string]struct{}, deliveredQuantity)
 	for rows.Next() {
 		var raw json.RawMessage
 		var takenAt time.Time
@@ -131,13 +181,26 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 		if strings.TrimSpace(name) != "" {
 			delivery.ProductName = name
 		}
-		merged.Accounts = append(merged.Accounts, doc.Accounts...)
+		for _, account := range doc.Accounts {
+			workspace, workspaceErr := workspaceFromSub2Account(account)
+			email, emailErr := emailFromSub2Account(account)
+			if workspaceErr != nil || emailErr != nil || workspace == "" || email == "" {
+				return pickupSub2Delivery{}, ErrPickupArtifact
+			}
+			person := workspace + "\x00" + email
+			if _, exists := seenPeople[person]; exists {
+				return pickupSub2Delivery{}, ErrPickupArtifact
+			}
+			seenPeople[person] = struct{}{}
+			merged.Accounts = append(merged.Accounts, account)
+		}
 		latestTaken = takenAt
 	}
 	if err := rows.Err(); err != nil {
 		return pickupSub2Delivery{}, err
 	}
-	if len(merged.Accounts) == 0 {
+	if len(merged.Accounts) == 0 || len(merged.Accounts) != deliveredQuantity ||
+		(delivery.State == "completed" && len(merged.Accounts) != orderedQuantity) {
 		return pickupSub2Delivery{}, ErrPickupArtifact
 	}
 	delivery.TakenAt = latestTaken.UTC()
@@ -148,15 +211,21 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 	}
 	delivery.Document = merged
 	delivery.Payload = payload
-
 	if !includeItems {
+		if err := tx.Commit(ctx); err != nil {
+			return pickupSub2Delivery{}, fmt.Errorf("commit stable pickup delivery read: %w", err)
+		}
 		return delivery, nil
 	}
 
-	itemRows, err := repository.database.pool.Query(ctx, `
-		SELECT item.id, row_number() OVER (ORDER BY batch.created_at, item.ordinal, item.id),
-		       identity.id, identity.workspace_external_id,
-		       COALESCE(identity.canonical_email_normalized, ''), unit.expires_at,
+	itemRows, err := tx.Query(ctx, `
+		SELECT item.id, row_number() OVER (
+		           ORDER BY batch.wave_ordinal ASC NULLS LAST, batch.created_at, item.ordinal, item.id
+		       ),
+		       COALESCE(item.identity_id_snapshot, identity.id),
+		       COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id),
+		       COALESCE(NULLIF(item.email_snapshot, ''), identity.canonical_email_normalized, ''),
+		       COALESCE(item.expires_at_snapshot, unit.expires_at),
 		       item.effective_seconds, credential.secret_ref
 		FROM supply_delivery_batches batch
 		JOIN supply_delivery_items item ON item.batch_id = batch.id
@@ -165,19 +234,23 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 		JOIN LATERAL (
 			SELECT revision.secret_ref
 			FROM supply_credential_revisions revision
-			WHERE revision.identity_id = identity.id
+			WHERE revision.identity_id = COALESCE(item.identity_id_snapshot, identity.id)
 			  AND revision.kind = 'session'
 			  AND revision.revoked_at IS NULL
 			ORDER BY revision.observed_at DESC, revision.created_at DESC, revision.id DESC
 			LIMIT 1
 		) credential ON TRUE
 		WHERE batch.commerce_order_id = $1 AND item.state = 'delivered'
-		ORDER BY batch.created_at, item.ordinal, item.id`, delivery.InternalOrderID)
+		ORDER BY batch.wave_ordinal ASC NULLS LAST, batch.created_at, item.ordinal, item.id`, delivery.InternalOrderID)
 	if err != nil {
 		return pickupSub2Delivery{}, fmt.Errorf("load pickup push items: %w", err)
 	}
 	defer itemRows.Close()
 	secretRefs := make([]string, 0, len(delivery.Document.Accounts))
+	seenItems := make(map[string]struct{}, deliveredQuantity)
+	seenIdentities := make(map[string]struct{}, deliveredQuantity)
+	seenItemPeople := make(map[string]struct{}, deliveredQuantity)
+	itemCount := 0
 	for itemRows.Next() {
 		var item SupplyDeliveryItem
 		var secretRef string
@@ -185,6 +258,25 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 			return pickupSub2Delivery{}, fmt.Errorf("scan pickup push item: %w", err)
 		}
 		if item.Ordinal < 1 || item.Ordinal > len(delivery.Document.Accounts) {
+			return pickupSub2Delivery{}, ErrPickupArtifact
+		}
+		person := strings.TrimSpace(item.WorkspaceID) + "\x00" + normalizedEmail(item.Email)
+		if _, exists := seenItems[item.ID]; exists {
+			return pickupSub2Delivery{}, ErrPickupArtifact
+		}
+		if _, exists := seenIdentities[item.IdentityID]; exists {
+			return pickupSub2Delivery{}, ErrPickupArtifact
+		}
+		if _, exists := seenItemPeople[person]; exists || strings.TrimSpace(item.WorkspaceID) == "" || normalizedEmail(item.Email) == "" {
+			return pickupSub2Delivery{}, ErrPickupArtifact
+		}
+		seenItems[item.ID] = struct{}{}
+		seenIdentities[item.IdentityID] = struct{}{}
+		seenItemPeople[person] = struct{}{}
+		itemCount++
+		accountWorkspace, workspaceErr := workspaceFromSub2Account(delivery.Document.Accounts[item.Ordinal-1])
+		accountEmail, emailErr := emailFromSub2Account(delivery.Document.Accounts[item.Ordinal-1])
+		if workspaceErr != nil || emailErr != nil || accountWorkspace != item.WorkspaceID || accountEmail != normalizedEmail(item.Email) {
 			return pickupSub2Delivery{}, ErrPickupArtifact
 		}
 		item.OrderID = delivery.PublicOrderID
@@ -198,8 +290,11 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 	if err := itemRows.Err(); err != nil {
 		return pickupSub2Delivery{}, err
 	}
-	if len(delivery.Items) != len(delivery.Document.Accounts) {
+	if itemCount != len(delivery.Document.Accounts) || len(delivery.Items) != len(delivery.Document.Accounts) {
 		return pickupSub2Delivery{}, ErrPickupArtifact
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return pickupSub2Delivery{}, fmt.Errorf("commit stable pickup delivery read: %w", err)
 	}
 	if useLatestCredentials {
 		if repository.store == nil {
@@ -334,6 +429,11 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 	if _, err := validateSupplyDeliveryItems(delivery.PublicOrderID, delivery.Items, now.UTC()); err != nil {
 		return CustomerPickupPushResult{}, err
 	}
+	releaseAdmission, err := acquireHubDelivery(ctx, len(delivery.Items))
+	if err != nil {
+		return CustomerPickupPushResult{}, fmt.Errorf("hub delivery admission: %w", err)
+	}
+	defer releaseAdmission()
 	claims, skipped, err := repository.claimPickupPushOperations(ctx, delivery, config, now)
 	if err != nil {
 		return CustomerPickupPushResult{}, err
@@ -439,11 +539,12 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 		digest := pickupPushRequestDigest(config, item)
 		var operationID, state, existingDigest string
 		var attempt int
+		var operationUpdatedAt time.Time
 		err := tx.QueryRow(ctx, `
-			SELECT id, state, request_digest, attempt
+			SELECT id, state, request_digest, attempt, updated_at
 			FROM supply_adapter_operations
 			WHERE hub_id = $1 AND operation = 'import' AND idempotency_key = $2
-			FOR UPDATE`, config.InternalID, key).Scan(&operationID, &state, &existingDigest, &attempt)
+			FOR UPDATE`, config.InternalID, key).Scan(&operationID, &state, &existingDigest, &attempt, &operationUpdatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			operationID, err = newSupplyID()
 			if err != nil {
@@ -472,7 +573,25 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			continue
 		}
 		switch state {
-		case string(supplyOperationSucceeded), string(supplyOperationUncertain), "running":
+		case "running":
+			runningTimeout := clampDuration(
+				supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 2*time.Minute),
+				30*time.Second,
+				30*time.Minute,
+			)
+			if !operationUpdatedAt.Add(runningTimeout).After(now.UTC()) {
+				redacted, _ := json.Marshal(map[string]string{"reason": "running_lease_expired"})
+				if _, err := tx.Exec(ctx, `
+					UPDATE supply_adapter_operations
+					SET state='uncertain',result_redacted=$2,updated_at=$3
+					WHERE id=$1 AND state='running'`,
+					operationID, redacted, now.UTC()); err != nil {
+					return nil, 0, err
+				}
+			}
+			skipped++
+			continue
+		case string(supplyOperationSucceeded), string(supplyOperationUncertain):
 			skipped++
 			continue
 		case string(supplyOperationRetryable), "queued", "cancelled":
@@ -522,6 +641,10 @@ func (repository *CustomerRepository) finishPickupPushOperation(ctx context.Cont
 
 func (repository *CustomerRepository) pickupPushResult(ctx context.Context, delivery pickupSub2Delivery, config CustomerHubAdapterConfig, skipped int, now time.Time) (CustomerPickupPushResult, error) {
 	result := CustomerPickupPushResult{OrderID: delivery.PublicOrderID, HubID: config.HubID, Total: len(delivery.Items), Skipped: skipped}
+	currentKeys := make([]string, len(delivery.Items))
+	for index := range delivery.Items {
+		currentKeys[index] = pickupPushIdempotencyKey(config, delivery.PublicOrderID, delivery.Items[index].ID)
+	}
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT
 			count(*) FILTER (WHERE operation.state = 'succeeded'),
@@ -533,7 +656,9 @@ func (repository *CustomerRepository) pickupPushResult(ctx context.Context, deli
 		JOIN supply_delivery_batches batch ON batch.id = item.batch_id
 		WHERE operation.hub_id = $1
 		  AND operation.operation = 'import'
-		  AND batch.commerce_order_id = $2`, config.InternalID, delivery.InternalOrderID).Scan(
+		  AND batch.commerce_order_id = $2
+		  AND operation.idempotency_key = ANY($3::text[])`,
+		config.InternalID, delivery.InternalOrderID, currentKeys).Scan(
 		&result.Succeeded, &result.Retryable, &result.Uncertain, &result.Running,
 	)
 	if err != nil {

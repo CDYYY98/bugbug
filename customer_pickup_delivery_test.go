@@ -36,6 +36,22 @@ func TestNormalizePickupSub2ArtifactStripsOrderMetadata(t *testing.T) {
 	}
 }
 
+func TestStrictSub2EnvelopeRequiresExactlyThreeUniqueKeys(t *testing.T) {
+	valid := json.RawMessage(`{"accounts":[{"credentials":{"email":"a@example.test"}}],"exported_at":"2026-08-12T00:00:00Z","proxies":[]}`)
+	if err := strictSub2Envelope(valid); err != nil {
+		t.Fatalf("strict envelope rejected canonical payload: %v", err)
+	}
+	for name, raw := range map[string]json.RawMessage{
+		"extra":     json.RawMessage(`{"accounts":[],"exported_at":"x","proxies":[],"order_id":"internal"}`),
+		"missing":   json.RawMessage(`{"accounts":[],"exported_at":"x"}`),
+		"duplicate": json.RawMessage(`{"accounts":[],"accounts":[],"exported_at":"x","proxies":[]}`),
+	} {
+		if err := strictSub2Envelope(raw); err == nil {
+			t.Errorf("%s envelope unexpectedly accepted", name)
+		}
+	}
+}
+
 func TestCustomerPickupOrderJSONIncludesDisplayMetadataOnly(t *testing.T) {
 	deadline := time.Date(2026, 7, 31, 11, 0, 0, 0, time.UTC)
 	order := CustomerPickupOrder{

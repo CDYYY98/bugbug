@@ -37,6 +37,7 @@ type AuthorizedSub2Secret struct {
 	SecretRef   string
 	WorkspaceID string
 	Email       string
+	Fingerprint string
 	Account     json.RawMessage
 }
 
@@ -1097,6 +1098,7 @@ func (s *Store) AuthorizedSub2AccountResultsBySecretRefs(ctx context.Context, se
 			SecretRef:   secretRefs[index],
 			WorkspaceID: workspaceID,
 			Email:       email,
+			Fingerprint: strings.ToLower(strings.TrimSpace(fields["fingerprint"])),
 			Account:     json.RawMessage(plain),
 		}
 	}

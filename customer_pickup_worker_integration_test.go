@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -157,15 +158,40 @@ func TestAutomaticPickupWorkerUsesPerProductFIFO(t *testing.T) {
 
 	seedRealSub2Inventory(t, database, store, "automatic-fifo-a", "workspace-auto-a-1", "auto-a-1@example.test", 3600, now.Add(6*time.Second))
 	seedRealSub2Inventory(t, database, store, "automatic-fifo-a", "workspace-auto-a-2", "auto-a-2@example.test", 3600, now.Add(6*time.Second))
-	progressed, err = repository.ProcessAutomaticPickupRound(ctx, now.Add(7*time.Second), 50)
-	if err != nil {
-		t.Fatal(err)
+	// R-DELIV-16: independent worker instances may race, but FIFO and take
+	// uniqueness must still be enforced by PostgreSQL.
+	secondRepository := NewCustomerRepository(database).WithStore(store)
+	start := make(chan struct{})
+	workerErrors := make([]error, 2)
+	var wait sync.WaitGroup
+	for index, workerRepository := range []*CustomerRepository{repository, secondRepository} {
+		wait.Add(1)
+		go func(index int, workerRepository *CustomerRepository) {
+			defer wait.Done()
+			<-start
+			_, workerErrors[index] = workerRepository.ProcessAutomaticPickupRound(ctx, now.Add(7*time.Second), 50)
+		}(index, workerRepository)
 	}
-	if progressed != 1 {
-		t.Fatalf("replenished automatic round progressed = %d, want 1", progressed)
+	close(start)
+	wait.Wait()
+	for index, workerErr := range workerErrors {
+		if workerErr != nil {
+			t.Fatalf("automatic worker %d: %v", index, workerErr)
+		}
 	}
 	assertPickupState(t, repository, principal, oldestA.PublicID, "completed")
 	assertPickupState(t, repository, principal, newerA.PublicID, "waiting_inventory")
+	var oldestTakes int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM customer_pickup_takes
+		WHERE pickup_order_id=(SELECT id FROM customer_pickup_orders WHERE public_id=$1)`,
+		oldestA.PublicID).Scan(&oldestTakes); err != nil {
+		t.Fatal(err)
+	}
+	if oldestTakes != 1 {
+		t.Fatalf("oldest automatic order takes=%d, want 1", oldestTakes)
+	}
 }
 
 func TestAutomaticPickupWorkerReleasesExpiredReservation(t *testing.T) {

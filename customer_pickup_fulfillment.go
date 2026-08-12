@@ -265,6 +265,31 @@ func (repository *CustomerRepository) CancelPickupOrder(ctx context.Context, pri
 		WHERE batch.commerce_order_id = $1 AND item.supply_unit_id = unit.id AND unit.status = 'reserved'`, orderID, now.UTC()); err != nil {
 		return CustomerPickupOrder{}, fmt.Errorf("release reserved supply: %w", err)
 	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE supply_allocations AS allocation
+		SET state='released', released_at=$2, version=allocation.version+1
+		FROM supply_delivery_items AS item
+		JOIN supply_delivery_batches AS batch ON batch.id=item.batch_id
+		WHERE batch.commerce_order_id=$1
+		  AND allocation.delivery_item_id=item.id
+		  AND allocation.state='active'`, orderID, now.UTC()); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("release pickup allocations: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE supply_delivery_items AS item
+		SET state='cancelled', updated_at=$2
+		FROM supply_delivery_batches AS batch
+		WHERE batch.id=item.batch_id AND batch.commerce_order_id=$1
+		  AND item.state IN ('reserved','prepared')`, orderID, now.UTC()); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("cancel pickup delivery items: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE supply_delivery_batches
+		SET state='cancelled', lease_until=NULL, next_attempt_at=NULL,
+		    updated_at=$2, version=version+1
+		WHERE commerce_order_id=$1 AND state IN ('reserved','preparing','retryable')`, orderID, now.UTC()); err != nil {
+		return CustomerPickupOrder{}, fmt.Errorf("cancel pickup delivery batches: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerPickupOrder{}, fmt.Errorf("commit cancel pickup: %w", err)
 	}

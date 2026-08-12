@@ -77,8 +77,8 @@
 
 > 详细阶段、门禁与知识库索引见 [development-fix-plan.md](development-fix-plan.md)。
 
-- [完成] 本分支已提交功能修复 `690d8f7` 与清理记录 `c6c8987`；本轮另有 F-007 / Phase B 待提交。
+- [完成] 本分支已提交功能修复 `690d8f7`、清理 `c6c8987`、race/审计 `ab16ed6`。
 - [完成] Phase A/B/C 复验与压测门禁（隔离环境）。
-- [待办] Phase D：合入权威分支。仓库无 `dev`；需用户确认新建 `dev`、PR 到 `main`，或等待 `feat/parallel-delivery` 让路（重叠文件冲突）。
-- [待办] Phase E：生产 canary（禁止把过期 551/553 写入真实可售库存）。
-- [待办] Phase F：F-006 观测性与管理台/teampro 长尾增强（不阻断合入）。
+- [进行中] Phase D：用户确认 PR 合入 `main`；已与含 parallel-delivery 的 `origin/main` 合并，保留最新凭据刷新。
+- [待办] Phase E：生产 canary（禁止把过期 551/553 写入真实可售库存）——**合入后另开维护窗，不在本 PR 范围**。
+- [待办] Phase F：F-006 观测性与管理台/teampro 长尾增强——**不阻断合入，属后续增强**。

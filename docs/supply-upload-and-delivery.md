@@ -249,7 +249,13 @@ LIMIT 1;
 
 每个被选单元依次 `ready -> reserved -> delivered`，同时创建 active allocation。数据库唯一索引保证一个 unit 和一个 delivery item 各自至多有一个 active allocation。多个客户同时购买时，锁定中的账号会被其他事务跳过，因此同一 workspace 不会交付给两个客户。
 
-订单是全量交付：请求 `quantity=N` 时必须在同一事务中取得 N 个单元。库存不足返回 `202 waiting_inventory`，整个事务回滚，临时 delivery batch、item、allocation 和 `reserved` 状态都不落库，钱包也不扣款。
+并行出库把原来包含 Redis I/O 的大事务拆为三个阶段：
+
+1. 短 reserve 事务集合式锁定 unit、创建 batch/item/allocation 并快照 secret ref；
+2. 事务外 Redis pipeline 解密、校验并生成严格 team-sub2 JSON；
+3. 短 finalise 事务原子完成扣款、`delivered`、take artifact 和订单进度。
+
+货架桶即时购买仍要求全量 `quantity=N`，少一个也会取消并释放 hold。普通预定和自动补货允许 partial wave；后续 wave 完成后，下载层按 wave/item ordinal 合并为一个 JSON。任何 prepare 失败都不会扣款或把 unit 标记为 `delivered`。
 
 ### 4.2 secret_ref 校验
 
@@ -293,23 +299,10 @@ released_fen      = quoted_total_fen - charged_fen
 
 ### 4.4 真实 Sub2 artifact
 
-成功响应的 `artifact` 不再只是计费元数据；`accounts` 包含客户实际购买的原始 Sub2 account object。结构：
+成功交付物严格使用 team-sub2 三字段结构。`accounts` 包含客户实际购买的原始 Sub2 account object；不得附加订单、计费或内部 ID：
 
 ```json
 {
-  "order_id": "ord_...",
-  "product": "team_1h",
-  "quantity": 1,
-  "requested": 1,
-  "fulfillment_kind": "sub2_bundle_v1",
-  "base_unit_price_fen": 500,
-  "billing_base_seconds": 3600,
-  "rounding_mode": "half_up_to_fen",
-  "charged_fen": 417,
-  "released_fen": 83,
-  "generated_at": "...",
-  "exported_at": "...",
-  "proxies": [],
   "accounts": [
     {
       "credentials": {
@@ -320,20 +313,15 @@ released_fen      = quoted_total_fen - charged_fen
       }
     }
   ],
-  "billing_items": [
-    {
-      "ordinal": 1,
-      "base_price_fen": 500,
-      "billing_base_seconds": 3600,
-      "remaining_seconds": 3000,
-      "effective_seconds": 3000,
-      "charged_fen": 417,
-      "expires_at": "...",
-      "fulfillment_kind": "sub2_bundle_v1"
-    }
-  ]
+  "exported_at": "...",
+  "proxies": []
 }
 ```
+
+顶层键集合必须恰好为 `accounts/exported_at/proxies`。完成订单的
+`len(accounts)` 必须等于订单 quantity；账号 identity、workspace/email 和
+delivery item 必须一一对应且不重复。20 个子号必须合并为一个含 20 个
+account object 的 JSON，而不是 20 个文件。
 
 `accounts` 是敏感交付物，只能返回给订单所属客户。响应必须保持 `Cache-Control: no-store`，前端、反向代理、APM、访问日志和错误日志不得记录 `artifact` 正文。
 
@@ -341,8 +329,10 @@ released_fen      = quoted_total_fen - charged_fen
 
 ### 4.5 幂等和回滚
 
-- 首次成功 take 在同一 PostgreSQL 事务内完成凭据校验、钱包 capture/release、ledger、库存、delivery item、take、订单和批次状态。
-- 任意一步失败都会回滚；不会出现已扣款但未交付、或已消耗账号但订单未完成。
+- reserve 事务不执行 Redis/Hub/R2 I/O；凭据校验和 artifact render 在事务外完成。
+- finalise 在同一 PostgreSQL 事务内完成钱包 capture/release、ledger、库存、delivery item、take、订单和批次状态。
+- prepare 失败只进入有界 retry/release；不会出现已扣款但未交付，或 Redis 缺失仍交付。
+- delivery batch lease + version CAS 支持进程崩溃恢复；同订单只有一个 active wave。
 - 已 `completed` 的订单重复 take 直接读取同一 `customer_pickup_takes.artifact_json`，不重新分配、不重复扣费，也不会换成另一个账号。
 - R2 暂时不可用不改变已完成订单的 inline artifact；outbox 可重试上传同一内容。
 

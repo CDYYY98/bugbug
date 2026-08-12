@@ -32,33 +32,34 @@ set +a
 
 # Prefer systemd; fall back to supervised nohup if unit missing.
 if systemctl cat codexflow.service >/dev/null 2>&1; then
-  # Clear any stray nohup process before systemd start.
-  mapfile -t STRAY < <(pgrep -f '/www/wwwroot/codexflow/codex-flow-linux -host 127.0.0.1 -port 8000' || true)
   systemctl stop codexflow.service || true
+  # Historical nohup starts used "./codex-flow-linux ..."; match both forms.
+  mapfile -t STRAY < <(pgrep -f 'codex-flow-linux .* -host 127.0.0.1 -port 8000' || true)
   for PID in "${STRAY[@]:-}"; do
     [[ -z "${PID:-}" ]] && continue
     kill "$PID" 2>/dev/null || true
   done
   for _ in $(seq 1 40); do
-    pgrep -f '/www/wwwroot/codexflow/codex-flow-linux -host 127.0.0.1 -port 8000' >/dev/null || break
+    pgrep -f 'codex-flow-linux .* -host 127.0.0.1 -port 8000' >/dev/null || break
     sleep 0.25
   done
-  mapfile -t LEFT < <(pgrep -f '/www/wwwroot/codexflow/codex-flow-linux -host 127.0.0.1 -port 8000' || true)
+  mapfile -t LEFT < <(pgrep -f 'codex-flow-linux .* -host 127.0.0.1 -port 8000' || true)
   for PID in "${LEFT[@]:-}"; do
     [[ -z "${PID:-}" ]] && continue
     kill -9 "$PID" 2>/dev/null || true
   done
-  # Drop ExecStartPre port check race after stop.
+  command -v fuser >/dev/null 2>&1 && fuser -k 8000/tcp || true
+  sleep 0.5
   systemctl reset-failed codexflow.service || true
   systemctl start codexflow.service
 else
-  mapfile -t PIDS < <(pgrep -f '/www/wwwroot/codexflow/codex-flow-linux -host 127.0.0.1 -port 8000' || true)
+  mapfile -t PIDS < <(pgrep -f 'codex-flow-linux .* -host 127.0.0.1 -port 8000' || true)
   for PID in "${PIDS[@]:-}"; do
     [[ -z "${PID:-}" ]] && continue
     kill "$PID" || true
   done
   for _ in $(seq 1 40); do
-    pgrep -f '/www/wwwroot/codexflow/codex-flow-linux -host 127.0.0.1 -port 8000' >/dev/null || break
+    pgrep -f 'codex-flow-linux .* -host 127.0.0.1 -port 8000' >/dev/null || break
     sleep 0.25
   done
   nohup ./codex-flow-linux -host 127.0.0.1 -port 8000 >>"$LOG" 2>&1 &

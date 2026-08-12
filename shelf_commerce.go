@@ -60,7 +60,10 @@ const sellableUnitPredicate = `
 		WHERE credential.identity_id = unit.identity_id
 			AND credential.kind = 'session'
 			AND credential.revoked_at IS NULL
-			AND credential.secret_ref LIKE 'redis:sub2:workspace:%'
+			AND (
+				credential.secret_ref LIKE 'redis:sub2:workspace:%'
+				OR credential.secret_ref LIKE 'redis:sub2:v1:%'
+			)
 	)`
 
 func withDeadlinePlaceholder(sql string, argIndex int) string {

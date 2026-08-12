@@ -424,17 +424,18 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	return created, nil
 }
 
-// autoReplenishIdempotencyDigest dedupes concurrent evaluators in one poll window.
-// It binds to last_execution_at so a succeeded run unlocks the next scheduled buy
-// instead of being swallowed for the whole cooldown wall-clock bucket.
-func autoReplenishIdempotencyDigest(organizationID, hubInternalID, productCode string, lastExecutionAt *time.Time, now time.Time, pollIntervalSeconds int) string {
+// autoReplenishIdempotencyDigest dedupes concurrent evaluators and rate-limits
+// failed cycles on a cooldown-sized wall bucket. Binding last_execution_at lets a
+// succeeded run unlock the next buy (ops/schedule) without waiting for that bucket
+// to roll, while unchanged last_execution_at keeps failure spam inside one bucket.
+func autoReplenishIdempotencyDigest(organizationID, hubInternalID, productCode string, lastExecutionAt *time.Time, now time.Time, pollIntervalSeconds, cooldownMinutes int) string {
 	lastExecUnix := int64(0)
 	if lastExecutionAt != nil {
 		lastExecUnix = lastExecutionAt.UTC().Unix()
 	}
-	poll := int64(max(pollIntervalSeconds, 1))
-	window := now.UTC().Unix() / poll
-	return sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", organizationID, hubInternalID, productCode, lastExecUnix, window)))
+	bucketSeconds := int64(max(cooldownMinutes*60, pollIntervalSeconds, 1))
+	rateBucket := now.UTC().Unix() / bucketSeconds
+	return sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", organizationID, hubInternalID, productCode, lastExecUnix, rateBucket)))
 }
 
 func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context, policy liveAutoReplenishPolicy, reason string, available, quantity int, quote int64, now time.Time) (bool, error) {
@@ -449,7 +450,7 @@ func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context
 	publicID := "ar_" + strings.TrimPrefix(publicSeed, "cus_")
 	digest := autoReplenishIdempotencyDigest(
 		policy.Principal.OrganizationID, policy.HubInternalID, policy.ProductCode,
-		policy.LastExecutionAt, now, policy.PollIntervalSeconds,
+		policy.LastExecutionAt, now, policy.PollIntervalSeconds, policy.CooldownMinutes,
 	)
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -650,16 +651,14 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
 				return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
 			}
-			// Order already fully delivered/cancelled: do not loop forever on stale
-			// push artifacts (e.g. "delivery item is expired"). That active retryable
-			// run blocks the next scheduled replenish claim.
-			if order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID); orderErr == nil {
-				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-					message := redactedAutoReplenishError(err, "Hub 推送失败")
-					if finishState == "succeeded" {
-						message = ""
+			// Stale push artifacts on an already-complete order (e.g. "delivery item
+			// is expired") must not retry forever and block the next schedule claim.
+			// Real hub/auth/network errors still retry even when the shelf order is done.
+			if isStaleAutoReplenishPushArtifactError(err) {
+				if order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID); orderErr == nil {
+					if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+						return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
 					}
-					return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
 				}
 			}
 			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
@@ -715,6 +714,23 @@ func autoReplenishShouldEnterPush(order CustomerPickupOrder, autoPush bool) bool
 	default:
 		return false
 	}
+}
+
+func isStaleAutoReplenishPushArtifactError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	if message == "" {
+		return false
+	}
+	if strings.Contains(message, "delivery item") && strings.Contains(message, "expired") {
+		return true
+	}
+	if strings.Contains(message, "is expired") && strings.Contains(message, "delivery") {
+		return true
+	}
+	return false
 }
 
 // autoReplenishAfterPushOutcome decides whether a successful hub push ends the

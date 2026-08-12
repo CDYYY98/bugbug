@@ -371,7 +371,13 @@ func extractCompleteCPAFileCount(body []byte) (int, bool) {
 		}
 	}
 	// Some CPA builds return the full list under data without pagination totals.
+	// Reject ambiguous page slices the same way bare "items" is rejected.
 	if items, exists := object["data"].([]any); exists {
+		for _, key := range []string{"page", "page_size", "pageSize", "pages", "pagination", "total", "total_count"} {
+			if _, present := object[key]; present {
+				return 0, false
+			}
+		}
 		return len(items), true
 	}
 	return 0, false

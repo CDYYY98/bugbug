@@ -55,6 +55,9 @@ func TestExtractCompleteCPAFileCountOnlyForCompleteList(t *testing.T) {
 	if !ok || got != 2 {
 		t.Fatalf("CPA data[] count = %d/%v, want 2/true", got, ok)
 	}
+	if _, ok := extractCompleteCPAFileCount([]byte(`{"data":[{"id":1}],"page":1,"page_size":1}`)); ok {
+		t.Fatal("paginated CPA data[] without explicit total must not be treated as complete")
+	}
 }
 
 func TestNormalizeAutoReplenishLiveRequiresBoundedBudgetAndPush(t *testing.T) {
@@ -164,23 +167,28 @@ func TestAutoReplenishIdempotencyDigestUnlocksAfterLastExecutionAdvances(t *test
 	now := time.Date(2026, 8, 12, 17, 45, 0, 0, time.UTC)
 	first := now.Add(-5 * time.Minute)
 	org, hub, product := "org-1", "hub-1", "team_1h"
-	before := autoReplenishIdempotencyDigest(org, hub, product, &first, now, 60)
-	afterSuccess := autoReplenishIdempotencyDigest(org, hub, product, &now, now.Add(time.Minute), 60)
+	before := autoReplenishIdempotencyDigest(org, hub, product, &first, now, 60, 5)
+	afterSuccess := autoReplenishIdempotencyDigest(org, hub, product, &now, now.Add(time.Minute), 60, 5)
 	if before == afterSuccess {
 		t.Fatal("idempotency digest must change after last_execution_at advances")
 	}
-	sameWindow := autoReplenishIdempotencyDigest(org, hub, product, &first, now.Add(30*time.Second), 60)
-	if before != sameWindow {
-		t.Fatal("concurrent evaluators in the same poll window must share one digest")
+	sameBucket := autoReplenishIdempotencyDigest(org, hub, product, &first, now.Add(2*time.Minute), 60, 5)
+	if before != sameBucket {
+		t.Fatal("failed cycles inside one cooldown wall bucket must share one digest")
 	}
-	// Old cooldown-wall bucket key would collide across a successful run + forced
-	// re-eval inside five minutes; last_execution binding must not.
-	forced := autoReplenishIdempotencyDigest(org, hub, product, &first, now.Add(2*time.Minute), 60)
-	if before == forced {
-		// 2 minutes later is a new 60s poll window — digest should differ by window.
-		// Ensure at least last_execution change path is covered above.
+	nextBucket := autoReplenishIdempotencyDigest(org, hub, product, &first, now.Add(6*time.Minute), 60, 5)
+	if before == nextBucket {
+		t.Fatal("failed cycles must unlock after the cooldown wall bucket rolls")
 	}
-	_ = forced
+}
+
+func TestIsStaleAutoReplenishPushArtifactError(t *testing.T) {
+	if !isStaleAutoReplenishPushArtifactError(errors.New(`delivery item "abc" is expired`)) {
+		t.Fatal("expired delivery item must be treated as stale artifact")
+	}
+	if isStaleAutoReplenishPushArtifactError(errors.New("hub capacity http_503")) {
+		t.Fatal("hub transport errors must keep retrying")
+	}
 }
 
 func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {

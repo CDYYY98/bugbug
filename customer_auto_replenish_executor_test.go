@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -232,6 +233,20 @@ func TestAutoReplenishActiveClaimUsesCompletedAt(t *testing.T) {
 	}
 	if !strings.Contains(sql, "state = 'uncertain'") {
 		t.Fatal("migration must close historically latched uncertain runs")
+	}
+}
+
+func TestManualReviewBlocksNewAutoReplenishClaim(t *testing.T) {
+	source, err := os.ReadFile("customer_auto_replenish_executor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	if !strings.Contains(text, "policy_state IS DISTINCT FROM 'manual_review'") {
+		t.Fatal("claim due must exclude manual_review cooloff")
+	}
+	if !strings.Contains(text, "interval '15 minutes'") {
+		t.Fatal("uncertain/failed finish must schedule 15m cooloff")
 	}
 }
 

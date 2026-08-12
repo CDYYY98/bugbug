@@ -118,7 +118,7 @@ func normalizePickupSub2Artifact(raw json.RawMessage, fallbackExportedAt time.Ti
 	return document, payload, nil
 }
 
-func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context, principal CustomerPrincipal, publicID string, includeItems bool) (pickupSub2Delivery, error) {
+func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context, principal CustomerPrincipal, publicID string, includeItems, useLatestCredentials bool) (pickupSub2Delivery, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || strings.TrimSpace(publicID) == "" {
 		return pickupSub2Delivery{}, ErrPickupNotFound
 	}
@@ -226,24 +226,35 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 		       COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id),
 		       COALESCE(NULLIF(item.email_snapshot, ''), identity.canonical_email_normalized, ''),
 		       COALESCE(item.expires_at_snapshot, unit.expires_at),
-		       item.effective_seconds
+		       item.effective_seconds, credential.secret_ref
 		FROM supply_delivery_batches batch
 		JOIN supply_delivery_items item ON item.batch_id = batch.id
 		JOIN supply_units unit ON unit.id = item.supply_unit_id
 		JOIN supply_identities identity ON identity.id = unit.identity_id
+		JOIN LATERAL (
+			SELECT revision.secret_ref
+			FROM supply_credential_revisions revision
+			WHERE revision.identity_id = COALESCE(item.identity_id_snapshot, identity.id)
+			  AND revision.kind = 'session'
+			  AND revision.revoked_at IS NULL
+			ORDER BY revision.observed_at DESC, revision.created_at DESC, revision.id DESC
+			LIMIT 1
+		) credential ON TRUE
 		WHERE batch.commerce_order_id = $1 AND item.state = 'delivered'
 		ORDER BY batch.wave_ordinal ASC NULLS LAST, batch.created_at, item.ordinal, item.id`, delivery.InternalOrderID)
 	if err != nil {
 		return pickupSub2Delivery{}, fmt.Errorf("load pickup push items: %w", err)
 	}
 	defer itemRows.Close()
+	secretRefs := make([]string, 0, len(delivery.Document.Accounts))
 	seenItems := make(map[string]struct{}, deliveredQuantity)
 	seenIdentities := make(map[string]struct{}, deliveredQuantity)
 	seenItemPeople := make(map[string]struct{}, deliveredQuantity)
 	itemCount := 0
 	for itemRows.Next() {
 		var item SupplyDeliveryItem
-		if err := itemRows.Scan(&item.ID, &item.Ordinal, &item.IdentityID, &item.WorkspaceID, &item.Email, &item.ExpiresAt, &item.EffectiveSeconds); err != nil {
+		var secretRef string
+		if err := itemRows.Scan(&item.ID, &item.Ordinal, &item.IdentityID, &item.WorkspaceID, &item.Email, &item.ExpiresAt, &item.EffectiveSeconds, &secretRef); err != nil {
 			return pickupSub2Delivery{}, fmt.Errorf("scan pickup push item: %w", err)
 		}
 		if item.Ordinal < 1 || item.Ordinal > len(delivery.Document.Accounts) {
@@ -274,6 +285,7 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 		item.State = supplyItemAllocated
 		item.Sub2Account = append(json.RawMessage(nil), delivery.Document.Accounts[item.Ordinal-1]...)
 		delivery.Items = append(delivery.Items, item)
+		secretRefs = append(secretRefs, secretRef)
 	}
 	if err := itemRows.Err(); err != nil {
 		return pickupSub2Delivery{}, err
@@ -284,7 +296,50 @@ func (repository *CustomerRepository) loadPickupSub2Delivery(ctx context.Context
 	if err := tx.Commit(ctx); err != nil {
 		return pickupSub2Delivery{}, fmt.Errorf("commit stable pickup delivery read: %w", err)
 	}
+	if useLatestCredentials {
+		if repository.store == nil {
+			return pickupSub2Delivery{}, ErrPickupArtifact
+		}
+		secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, secretRefs)
+		if err != nil {
+			return pickupSub2Delivery{}, fmt.Errorf("load current pickup credentials: %w", err)
+		}
+		if err := applyCurrentPickupCredentials(&delivery, secrets); err != nil {
+			return pickupSub2Delivery{}, err
+		}
+	}
 	return delivery, nil
+}
+
+func applyCurrentPickupCredentials(delivery *pickupSub2Delivery, secrets []AuthorizedSub2Secret) error {
+	if delivery == nil || len(delivery.Items) == 0 || len(delivery.Items) != len(secrets) || len(delivery.Document.Accounts) != len(secrets) {
+		return ErrPickupArtifact
+	}
+	for index, secret := range secrets {
+		item := &delivery.Items[index]
+		accountWorkspace, err := workspaceFromSub2Account(secret.Account)
+		if err != nil {
+			return fmt.Errorf("validate current pickup credential %d: %w", item.Ordinal, err)
+		}
+		accountEmail, err := emailFromSub2Account(secret.Account)
+		if err != nil {
+			return fmt.Errorf("validate current pickup credential %d email: %w", item.Ordinal, err)
+		}
+		if secret.WorkspaceID != item.WorkspaceID || accountWorkspace != item.WorkspaceID ||
+			normalizedEmail(secret.Email) != normalizedEmail(item.Email) ||
+			normalizedEmail(accountEmail) != normalizedEmail(item.Email) {
+			return fmt.Errorf("current pickup credential %d does not match delivered identity", item.Ordinal)
+		}
+		account := append(json.RawMessage(nil), secret.Account...)
+		item.Sub2Account = account
+		delivery.Document.Accounts[index] = account
+	}
+	payload, err := json.Marshal(delivery.Document)
+	if err != nil {
+		return fmt.Errorf("encode current pickup credentials: %w", err)
+	}
+	delivery.Payload = payload
+	return nil
 }
 
 func (repository *CustomerRepository) DownloadPickupSub2(ctx context.Context, principal CustomerPrincipal, publicID string) (string, []byte, error) {
@@ -311,7 +366,7 @@ func (repository *CustomerRepository) DownloadPickupArtifact(ctx context.Context
 	if err != nil {
 		return "", "", nil, err
 	}
-	delivery, err := repository.loadPickupSub2Delivery(ctx, principal, publicID, format == pickupDownloadCPA)
+	delivery, err := repository.loadPickupSub2Delivery(ctx, principal, publicID, true, true)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -359,7 +414,7 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 	if strings.TrimSpace(config.InternalID) == "" || strings.TrimSpace(config.HubID) == "" || adapter == nil {
 		return CustomerPickupPushResult{}, ErrCustomerHub
 	}
-	delivery, err := repository.loadPickupSub2Delivery(ctx, principal, publicID, true)
+	delivery, err := repository.loadPickupSub2Delivery(ctx, principal, publicID, true, true)
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}

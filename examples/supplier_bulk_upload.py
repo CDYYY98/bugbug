@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import sys
@@ -21,7 +22,7 @@ from typing import Any, Iterable
 import requests
 
 
-MAX_UPLOAD_MIB = 64
+MAX_UPLOAD_MIB = 256
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MIB * 1024 * 1024
 MAX_UPLOAD_ACCOUNTS = 10_000
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -55,6 +56,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--connect-timeout", type=float, default=10.0, help="Connect timeout in seconds")
     parser.add_argument("--read-timeout", type=float, default=180.0, help="Response read timeout in seconds")
+    parser.add_argument("--wait-timeout", type=float, default=300.0, help="Batch completion timeout in seconds")
     parser.add_argument("--retries", type=int, default=3, help="Retries after the first attempt")
     parser.add_argument("--backoff", type=float, default=1.0, help="Initial exponential backoff in seconds")
     parser.add_argument(
@@ -70,7 +72,7 @@ def validate_args(args: argparse.Namespace) -> None:
         raise SupplierUploadError(
             f"missing supplier-scope token: set {TOKEN_ENVIRONMENT_VARIABLE} or pass --token"
         )
-    if args.connect_timeout <= 0 or args.read_timeout <= 0:
+    if args.connect_timeout <= 0 or args.read_timeout <= 0 or args.wait_timeout <= 0:
         raise SupplierUploadError("timeouts must be greater than zero")
     if args.retries < 0 or args.retries > 10:
         raise SupplierUploadError("--retries must be between 0 and 10")
@@ -119,7 +121,7 @@ def expand_paths(raw_paths: Iterable[str]) -> list[Path]:
     return unique
 
 
-def validate_upload_file(path: Path) -> int:
+def prepare_upload_file(path: Path) -> tuple[bytes, int, str]:
     if not path.is_file():
         raise SupplierUploadError(f"file not found: {path}")
     size = path.stat().st_size
@@ -134,12 +136,22 @@ def validate_upload_file(path: Path) -> int:
         raise SupplierUploadError(f"invalid UTF-8 JSON: {path.name}") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("accounts"), list):
         raise SupplierUploadError(f"JSON must contain an accounts array: {path.name}")
-    account_count = len(payload["accounts"])
+    accounts = payload["accounts"]
+    account_count = len(accounts)
     if account_count < 1 or account_count > MAX_UPLOAD_ACCOUNTS:
         raise SupplierUploadError(
             f"accounts count must be between 1 and 10000: {path.name} ({account_count})"
         )
-    return account_count
+    try:
+        body = b"".join(
+            json.dumps(account, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+            for account in accounts
+        )
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise SupplierUploadError(f"accounts must contain valid JSON objects: {path.name}") from exc
+    if len(body) > MAX_UPLOAD_BYTES:
+        raise SupplierUploadError(f"NDJSON body exceeds {MAX_UPLOAD_MIB} MiB: {path.name}")
+    return body, account_count, hashlib.sha256(body).hexdigest()
 
 
 def safe_error_message(response: requests.Response, token: str) -> str:
@@ -172,26 +184,40 @@ def upload_file(
     product_code: str,
     service_expires_at: str,
     path: Path,
+    body: bytes,
+    account_count: int,
+    content_sha256: str,
     timeout: tuple[float, float],
     retries: int,
     backoff: float,
 ) -> dict[str, Any]:
+    idempotency_material = "\0".join(
+        (product_code, service_expires_at, content_sha256)
+    ).encode("utf-8")
+    idempotency_key = "supplier-upload-" + hashlib.sha256(idempotency_material).hexdigest()[:40]
     last_error = "request failed"
     for attempt in range(retries + 1):
         response: requests.Response | None = None
         try:
-            with path.open("rb") as source:
-                response = session.post(
-                    upload_url,
-                    headers={"X-Admin-Token": token},
-                    data={
-                        "product_code": product_code,
-                        "service_expires_at": service_expires_at,
-                    },
-                    files={"file": (path.name, source, "application/json")},
-                    timeout=timeout,
-                )
-            if response.status_code == 201:
+            response = session.post(
+                upload_url,
+                headers={
+                    "X-Admin-Token": token,
+                    "Content-Type": "application/x-ndjson",
+                    "Idempotency-Key": idempotency_key,
+                    "X-Declared-Count": str(account_count),
+                    "X-Declared-Bytes": str(len(body)),
+                    "X-Content-SHA256": content_sha256,
+                },
+                params={
+                    "product_code": product_code,
+                    "service_expires_at": service_expires_at,
+                    "source_filename": path.name,
+                },
+                data=body,
+                timeout=timeout,
+            )
+            if response.status_code == 202:
                 payload = response.json()
                 if not isinstance(payload, dict) or not isinstance(payload.get("batch"), dict):
                     raise SupplierUploadError("server returned an invalid success response")
@@ -209,6 +235,44 @@ def upload_file(
             break
         time.sleep(retry_delay(response, backoff, attempt))
     raise SupplierUploadError(last_error)
+
+
+def wait_for_batch(
+    session: requests.Session,
+    upload_url: str,
+    token: str,
+    batch: dict[str, Any],
+    timeout: tuple[float, float],
+    wait_timeout: float,
+) -> dict[str, Any]:
+    batch_id = str(batch.get("batch_id") or "").strip()
+    if not batch_id:
+        raise SupplierUploadError("server success response omitted batch_id")
+    deadline = time.monotonic() + wait_timeout
+    detail_url = upload_url.rstrip("/") + "/" + batch_id
+    while time.monotonic() < deadline:
+        try:
+            response = session.get(
+                detail_url,
+                headers={"X-Admin-Token": token},
+                timeout=timeout,
+            )
+        except (requests.Timeout, requests.ConnectionError):
+            time.sleep(1)
+            continue
+        if response.status_code != 200:
+            raise SupplierUploadError(
+                f"batch poll HTTP {response.status_code}: {safe_error_message(response, token)}"
+            )
+        payload = response.json()
+        current = payload.get("batch") if isinstance(payload, dict) else None
+        if not isinstance(current, dict):
+            raise SupplierUploadError("server returned an invalid batch response")
+        state = str(current.get("state") or "")
+        if state in {"completed", "completed_with_rejections", "failed"}:
+            return current
+        time.sleep(0.5)
+    raise SupplierUploadError(f"batch {batch_id} did not finish before timeout")
 
 
 def print_success(path: Path, account_count: int, batch: dict[str, Any]) -> None:
@@ -248,7 +312,7 @@ def main() -> int:
         )
         for path in paths:
             try:
-                account_count = validate_upload_file(path)
+                body, account_count, content_sha256 = prepare_upload_file(path)
                 batch = upload_file(
                     session=session,
                     upload_url=upload_url,
@@ -256,9 +320,20 @@ def main() -> int:
                     product_code=args.product_code.strip(),
                     service_expires_at=args.service_expires_at.strip(),
                     path=path,
+                    body=body,
+                    account_count=account_count,
+                    content_sha256=content_sha256,
                     timeout=timeout,
                     retries=args.retries,
                     backoff=args.backoff,
+                )
+                batch = wait_for_batch(
+                    session=session,
+                    upload_url=upload_url,
+                    token=args.token.strip(),
+                    batch=batch,
+                    timeout=timeout,
+                    wait_timeout=args.wait_timeout,
                 )
                 print_success(path, account_count, batch)
             except SupplierUploadError as exc:

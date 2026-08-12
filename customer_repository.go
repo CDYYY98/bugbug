@@ -29,6 +29,7 @@ var (
 type CustomerRepository struct {
 	database        *SupplyPostgres
 	store           *Store
+	storeMu         sync.Mutex
 	artifacts       *R2ArtifactStore
 	artifactKey     ArtifactEncryptionKey
 	lastDevOTP      string
@@ -98,8 +99,21 @@ func (repository *CustomerRepository) WithStore(store *Store) *CustomerRepositor
 	if repository == nil {
 		return nil
 	}
-	repository.store = store
+	repository.bindStore(store)
 	return repository
+}
+
+// bindStore publishes the credential store for background ingest/warranty workers.
+// Concurrent callers may race ImportSupplyUpload; only the first non-nil bind wins.
+func (repository *CustomerRepository) bindStore(store *Store) {
+	if repository == nil || store == nil {
+		return
+	}
+	repository.storeMu.Lock()
+	defer repository.storeMu.Unlock()
+	if repository.store == nil {
+		repository.store = store
+	}
 }
 
 func (repository *CustomerRepository) WithArtifactStore(store *R2ArtifactStore, key ArtifactEncryptionKey) *CustomerRepository {

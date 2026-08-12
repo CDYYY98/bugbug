@@ -13,7 +13,7 @@
 | 1 | [01-decisions-locked.md](01-decisions-locked.md) | 已锁定决策 S1–S7 与否决项 |
 | 2 | [02-current-baseline.md](02-current-baseline.md) | 改造前代码事实（纠正手册漂移） |
 | 3 | [03-domain-and-ttl.md](03-domain-and-ttl.md) | 身份键、锚点表、Redis、补号/售后语义 |
-| 4 | [04-api-contract.md](04-api-contract.md) | uploads / exists / dry_run / PUT?email / targets |
+| 4 | [04-api-contract.md](04-api-contract.md) | uploads NDJSON/202 / exists / PUT?email / targets（dry_run 已移除） |
 | 5 | [05-migration-plan.md](05-migration-plan.md) | `026` 双读、迁写、禁止臆造展开 |
 | 6 | [06-phased-roadmap.md](06-phased-roadmap.md) | 分支、分期文件清单、联调门 |
 | 7 | [07-acceptance.md](07-acceptance.md) | 验收矩阵与测试名映射 |

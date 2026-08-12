@@ -359,6 +359,9 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 	if err := repository.finaliseInsertIdentitiesFallback(ctx, tx, operator, now); err != nil {
 		return fmt.Errorf("insert identities: %w", err)
 	}
+	if err := repository.rejectStaleCredentialRows(ctx, tx); err != nil {
+		return fmt.Errorf("reject stale credential rows: %w", err)
+	}
 	if err := repository.applyCredentialRevisions(ctx, tx, now); err != nil {
 		return fmt.Errorf("apply credential revisions: %w", err)
 	}
@@ -542,6 +545,28 @@ func (repository *CustomerRepository) finaliseInsertIdentitiesFallback(ctx conte
 		}
 	}
 	return repository.attachExistingIdentities(ctx, tx)
+}
+
+func (repository *CustomerRepository) rejectStaleCredentialRows(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `
+		WITH active_revisions AS (
+			SELECT DISTINCT ON (revision.identity_id)
+				revision.identity_id, revision.expires_at
+			FROM supply_credential_revisions revision
+			WHERE revision.kind = 'session'
+			  AND revision.revoked_at IS NULL
+			ORDER BY revision.identity_id, revision.observed_at DESC, revision.created_at DESC
+		)
+		UPDATE tmp_supply_shard_rows rows
+		SET decision = 'rejected',
+			reject_reason = '凭据到期时间早于当前版本，拒绝旧版本回放'
+		FROM active_revisions active
+		WHERE rows.decision = 'updated'
+		  AND rows.identity_id = active.identity_id
+		  AND rows.credential_expires_at IS NOT NULL
+		  AND active.expires_at IS NOT NULL
+		  AND rows.credential_expires_at < active.expires_at`)
+	return err
 }
 
 func (repository *CustomerRepository) attachExistingIdentities(ctx context.Context, tx pgx.Tx) error {

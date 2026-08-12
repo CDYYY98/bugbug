@@ -271,7 +271,7 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 		if item.WorkspaceID == "" || item.SecretRef == "" {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d is missing workspace or session credential", item.Ordinal)
 		}
-		secretWorkspace, secretEmail, err := parseSub2SecretRef(item.SecretRef)
+		secretWorkspace, secretEmail, err := parseAnySub2SecretRef(item.SecretRef)
 		if err != nil {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("allocated item %d has invalid secret_ref: %w", item.Ordinal, err)
 		}

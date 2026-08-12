@@ -28,6 +28,14 @@ func TestMinSellableDeadline(t *testing.T) {
 	}
 }
 
+func TestSellableUnitPredicateAcceptsLegacyAndVersionedSub2Refs(t *testing.T) {
+	for _, prefix := range []string{"redis:sub2:workspace:%", "redis:sub2:v1:%"} {
+		if !strings.Contains(sellableUnitPredicate, prefix) {
+			t.Fatalf("sellable predicate does not accept %q", prefix)
+		}
+	}
+}
+
 func TestValidateCustomerPassword(t *testing.T) {
 	for name, password := range map[string]string{
 		"minimum ascii without composition": "abcdefgh",

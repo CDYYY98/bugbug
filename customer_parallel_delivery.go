@@ -959,7 +959,7 @@ func (repository *CustomerRepository) loadCompletedParallelTake(ctx context.Cont
 	result.Order = order
 	result.Status = "completed"
 	result.Message = "idempotent take"
-	delivery, deliveryErr := repository.loadPickupSub2Delivery(ctx, principal, publicID, false)
+	delivery, deliveryErr := repository.loadPickupSub2Delivery(ctx, principal, publicID, false, true)
 	if deliveryErr != nil {
 		return CustomerPickupTakeResult{}, deliveryErr
 	}

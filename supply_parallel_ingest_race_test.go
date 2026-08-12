@@ -355,7 +355,75 @@ func TestParallelSupplyIngestRaceMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("R-INGEST-17_partial_rejects_rest_ready", func(t *testing.T) {
+	t.Run("R-INGEST-17_rejects_stale_credential_replay", func(t *testing.T) {
+		const workspaceID = "ws-stale-credential"
+		const email = "stale@example.com"
+		withExpiry := func(version string, expiresAt time.Time) []byte {
+			t.Helper()
+			var envelope struct {
+				Accounts []map[string]any `json:"accounts"`
+			}
+			if err := json.Unmarshal(supplyUploadIntegrationPayload(t, workspaceID, email, version), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			envelope.Accounts[0]["credentials"].(map[string]any)["expires_at"] = expiresAt.Unix()
+			payload, err := json.Marshal(envelope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return payload
+		}
+		upload := func(version string, expiresAt time.Time) SupplyUploadBatch {
+			t.Helper()
+			ndjson, count, err := teamSub2PayloadToNDJSON(withExpiry(version, expiresAt))
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := repository.BeginParallelSupplyUpload(ctx, store, alice, ParallelSupplyStreamInput{
+				ProductCode: productCode, SourceFilename: "stale-" + version + ".ndjson",
+				ServiceExpiresAt: now.Add(time.Hour),
+				IdempotencyKey:   "stale-" + version + "-" + strconv.FormatInt(time.Now().UnixNano(), 10),
+				DeclaredCount:    count, DeclaredBytes: int64(len(ndjson)), ContentLength: int64(len(ndjson)),
+				ContentSHA256: contentHashHex(ndjson), Body: bytes.NewReader(ndjson),
+			}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch, err := repository.WaitSupplyUploadBatch(ctx, created.PublicID, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return batch
+		}
+
+		olderExpiry := now.Add(12 * time.Hour).Truncate(time.Second)
+		newerExpiry := now.Add(24 * time.Hour).Truncate(time.Second)
+		if batch := upload("v1", olderExpiry); batch.Inserted != 1 {
+			t.Fatalf("initial batch = %#v", batch)
+		}
+		if batch := upload("v2", newerExpiry); batch.Updated != 1 {
+			t.Fatalf("refresh batch = %#v", batch)
+		}
+		if batch := upload("v1", olderExpiry); batch.Rejected != 1 || batch.Updated != 0 {
+			t.Fatalf("stale replay batch = %#v", batch)
+		}
+
+		var activeExpiry time.Time
+		if err := database.pool.QueryRow(ctx, `
+			SELECT revision.expires_at
+			FROM supply_credential_revisions revision
+			JOIN supply_identities identity ON identity.id = revision.identity_id
+			WHERE identity.workspace_external_id = $1
+			  AND identity.canonical_email_normalized = $2
+			  AND revision.revoked_at IS NULL`, workspaceID, email).Scan(&activeExpiry); err != nil {
+			t.Fatal(err)
+		}
+		if !activeExpiry.Equal(newerExpiry) {
+			t.Fatalf("active credential expiry = %s want %s", activeExpiry, newerExpiry)
+		}
+	})
+
+	t.Run("R-INGEST-18_partial_rejects_rest_ready", func(t *testing.T) {
 		good := supplyUploadIntegrationPayload(t, "ws-partial-good", "good@example.com", "v1")
 		var envelope struct {
 			Accounts []json.RawMessage `json:"accounts"`

@@ -42,13 +42,13 @@
 | propagate | 5000 账号 | 同上；单账号失败可返回 `207 partial` |
 | targets / workspace resolve | 5000 账号 | 上限按解析后的账号数，不按 WS 数 |
 | upload accounts | 1–10000 | 单文件至少能处理 3000 账号 |
-| upload 文件 | 64 MiB | multipart request 另留 framing 余量 |
+| upload body | 256 MiB | `application/x-ndjson` 原始 body 上限 |
 | manual JSON body | 8 MiB | 足够 5000 个精确 targets；超限返回 413 |
 
 反向代理不得小于应用限制。Nginx/面板建议至少配置：
 
 ```nginx
-client_max_body_size 66m;
+client_max_body_size 258m;
 proxy_read_timeout 120s;
 proxy_send_timeout 120s;
 ```
@@ -63,14 +63,29 @@ proxy_send_timeout 120s;
 
 ```http
 POST /admin/api/supply/uploads
-Content-Type: multipart/form-data
+Content-Type: application/x-ndjson
+Idempotency-Key: teampro-<stable-request-id>
+X-Declared-Count: 3000
+X-Declared-Bytes: <body-bytes>
+X-Content-SHA256: <body-sha256>
 
-file=@team-sub2.json
-product_code=team_1h
-service_expires_at=2026-08-11T14:00:00+08:00
+?product_code=team_1h
+&service_expires_at=2026-08-11T14:00:00+08:00
+&source_filename=team-sub2.ndjson
+
+{"credentials":{...}}
+{"credentials":{...}}
 ```
 
-`file.accounts` 每条必须有 `credentials.email`，并能从 access token JWT 解析 `chatgpt_account_id`。去重键是 `(workspace_id, normalized_email)`，不是纯 workspace。
+每行必须是一个完整 account object，包含 `credentials.email`，并能从 access token JWT
+解析 `chatgpt_account_id`。调用方可用 `examples/supplier_bulk_upload.py` 将标准
+`{"accounts":[...]}` 导出文件转换并上传。去重键是
+`(workspace_id, normalized_email)`，不是纯 workspace。创建成功为 `202`；必须轮询
+`Location` 至终态。遇到 `429` 按 `Retry-After` 使用原 Idempotency-Key 重试。
+
+当同 identity 的新指纹携带的 credential `expires_at` 早于当前 active revision 时，批次
+将该行记为 `rejected`，拒绝旧令牌回放；相同指纹仍按 `duplicate` 幂等处理。此校验不改变
+unit 的服务 TTL。
 
 上传详情必须为每个输入账号返回一条 item：`workspace_id`、`email`、`status`、`reject_reason`、`credential_fingerprint`、`identity_id`、`supply_unit_id`。teampro 依赖这些 items 写 `pushed:{ws}:{email}` 本地账本。
 
@@ -114,32 +129,29 @@ Content-Type: application/json
 - 目标必须属于当前 operator，且健康状态已确认 401/unauthorized。
 - 同指纹重试幂等成功；不同指纹替换 secret，但 TTL pinned。
 
-### 4.4 exists / dry run
+### 4.4 exists
 
 ```http
 GET /admin/api/supply/accounts/exists?workspace_id=ws_001&email=a%40example.com
 ```
 
-```http
-POST /admin/api/supply/uploads?dry_run=1
-Content-Type: multipart/form-data
-```
-
-`dry_run` 通过 batch 汇总计数返回预期 inserted / duplicate / updated / rejected，不写 PostgreSQL 或 Redis，也不生成可查询的 detail items。
+异步 NDJSON 上传端点不再支持 `dry_run`；传入 `dry_run=1` 返回
+`supply_upload_dry_run_removed`。调用方应在隔离环境执行真实批次验收，并使用唯一
+Idempotency-Key。
 
 ## 5. T-01～T-09 验收表
 
 | ID | 验收动作 | 通过标准 |
 |---|---|---|
 | T-01 | scan、propagate、resolve 各跑 3000 账号 | 不因旧批上限 400；上限为 5000 |
-| T-02 | 上传 3000 账号文件 | 64 MiB 内成功解析；detail items 条数 = 输入账号数 |
+| T-02 | 上传 3000 账号文件 | 256 MiB NDJSON 内成功解析；detail items 条数 = 输入账号数 |
 | T-03 | 发送 `workspace_ids + email` | 只处理指定邮箱；多 WS 时逐 WS 展开 |
 | T-04 | 同 WS 再传新邮箱 | 新 identity / unit；expires 继承 WS 锚点 |
 | T-05 | 原 100 条重传并仅改 1 条凭据 | 99 duplicate + 1 updated；所有 TTL 不变 |
 | T-06 | 制造 401 后执行完整售后链 | identity / unit / expires 不变，新 secret 生效；重复 PUT 幂等 |
 | T-07 | 检查上传详情 | 每个邮箱均有一条稳定 status item |
 | T-08 | 分别测试 query、body fallback、冲突 | 前两者定位成功；冲突稳定 400 |
-| T-09 | exists、dry_run、非 401 PUT、Hub gate | 探测无副作用；错误可分类；门闩不被绕过 |
+| T-09 | exists、旧版本回放、非 401 PUT、Hub gate | 探测无副作用；旧凭据被拒；错误可分类；门闩不被绕过 |
 
 ## 6. 上线前环境门闩
 
@@ -161,7 +173,7 @@ Content-Type: multipart/form-data
 ### 部署后
 
 1. `GET /admin/api/products` Probe。
-2. 小文件 `dry_run`，再做 3000 条无敏感测试 fixture 的 HTTP 验收。
+2. 在隔离数据库用小文件做真实异步批次，再做 3000 条无敏感测试 fixture 的 HTTP 验收。
 3. 检查同 WS 两邮箱产生两个 unit，并共享 TTL 锚点。
 4. 做精确 `workspace_ids + email` scan，确认不会扫同 WS 其他邮箱。
 5. 在受控测试号上完成 `scan → PUT → scan → propagate`；Hub gate 未授权时只验证明确阻断。

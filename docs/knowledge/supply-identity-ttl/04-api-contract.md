@@ -1,15 +1,27 @@
 # 04 — API 契约
 
+> 日期订正：2026-08-12  
+> 状态：并行 NDJSON 异步入库为**当前权威契约**。下文若与历史 multipart/`dry_run` 叙述冲突，以本节与
+> [`11-teampro-supply-contract.md`](11-teampro-supply-contract.md)、
+> [`../supply-parallel-ingest/README.md`](../supply-parallel-ingest/README.md)、
+> `docs/supply-upload-and-delivery.md` 为准。
+
 鉴权不变：Basic 或 `X-Admin-Token`（`scope=admin`）；POST uploads 需 `operator+`。普通外部供货仍走 `/api/supplier/v1/*` 和 `scope=supplier`；需要完整售后链的可信 teampro 必须使用绑定固定操作员的 `scope=admin + role=operator` Key。
 
 ## 1. 首供 / 补号：`POST /admin/api/supply/uploads`
 
-| 字段 | 规则 |
+`Content-Type: application/x-ndjson`（可选 `Content-Encoding: zstd`）。旧 multipart 同步 API 已移除，返回 `415 supply_upload_protocol_upgrade_required`。
+
+| 请求项 | 规则 |
 |------|------|
-| `file` | team-sub2 JSON；accounts 1–10000；文件最大 64 MiB，multipart 总请求约 65 MiB；至少支持 3000 账号 |
-| `product_code` | 已启用且 `fulfillment_kind = sub2_bundle_v1` |
-| `service_expires_at` | 必填、未来时；**首传定锚**；补号不刷新锚点 |
-| `dry_run` | form `dry_run=true` 或 query `dry_run=1`；不写 PG/Redis；batch 汇总计数返回预计 inserted/duplicate/updated/rejected，不返回持久化 detail items |
+| Body | 每行一个 team-sub2 account object；accounts 1–10000；原始 body 最大 **256 MiB**；至少支持 3000 账号 |
+| `Idempotency-Key` | 必填；同 key 同 payload 返回原批次；同 key 不同请求 `409` |
+| `X-Declared-Count` / `X-Declared-Bytes` / `X-Content-SHA256` | 必填，与实际 body 一致 |
+| `product_code` query | 已启用且 `fulfillment_kind = sub2_bundle_v1` |
+| `service_expires_at` query | 必填、未来时；**首传定锚**；补号不刷新锚点 |
+| `source_filename` query | 建议；仅审计元数据 |
+| 成功 | `202` + `{batch, location}`；必须轮询至终态 |
+| `dry_run` | **已移除**；传入返回 `supply_upload_dry_run_removed` |
 
 单账号结果语义（目标）：
 
@@ -17,8 +29,8 @@
 |------|------|
 | `inserted` | 新 `(ws,email)`；新 identity + ready unit；TTL=锚点（可能本条创建锚点） |
 | `duplicate` | 同键且指纹未变 |
-| `updated` | 同键指纹变；换 secret；TTL pinned |
-| `rejected` | 缺 ws/email/JWT 等 |
+| `updated` | 同键指纹变且 credential `expires_at` 不早于当前 active；换 secret；TTL pinned |
+| `rejected` | 缺 ws/email/JWT，或旧凭据回放（credential `expires_at` 早于当前 active）等 |
 
 批次响应继续回显 `service_expires_at`；明细建议增加 `ttl_inherited`（bool）。
 
@@ -78,34 +90,12 @@ Content-Type: application/json
 { "workspace_ids": ["ws-1", "ws-2"] }
 ```
 
-表示各 WS 下 **全部** owned accounts。另兼容 teampro 现有单邮箱请求：
+以及 `workspace_ids + email`（对每个 workspace 展开同一邮箱）。账号数上限 5000。
 
-```json
-{ "workspace_ids": ["ws-1"], "email": "a@x.com" }
-```
+## 5. 废弃说明
 
-其语义等价于 `targets:[{"workspace_id":"ws-1","email":"a@x.com"}]`；多个 workspace 时对每个 workspace 展开同一个 email。解析优先级为 `targets` → `workspace_ids + email` → 仅 `workspace_ids`。scan、propagate 和 resolve 的批限制统一为**账号数 ≤5000**。
-
-门闩（保持）：
-
-```text
-scan → 确认 401
-PUT credentials?email=
-scan → 确认 healthy
-POST propagate
-```
-
-- 更新后禁止立刻 propagate。  
-- propagate 只推 healthy；partial → 207。  
-- 操作台 aftercare **一任务一邮箱**。
-
-## 5. 二期（不挡联调）
-
-| API | 用途 |
-|-----|------|
-| `GET /admin/api/supply/inventory/levels?product_code=team_1h` | ready/reserved 水位 |
-| 批量 PUT credentials | 一次多邮箱，仍逐条校验 401 |
-
-## 6. 探活（不变）
-
-`GET /admin/api/products` — teampro Probe 继续用。
+| 历史契约 | 现状 |
+|---|---|
+| multipart `file` + `201` 同步完成 | 已移除；用 NDJSON + `202` 轮询 |
+| uploads `dry_run` | 已移除；隔离环境用真实小批次 + 唯一 Idempotency-Key |
+| body / 文件 64 MiB | 现行为 **256 MiB** NDJSON body |

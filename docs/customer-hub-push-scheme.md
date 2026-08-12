@@ -147,17 +147,29 @@ Body: multipart file = one auth-file JSON
 
 ### 6.1 重授权后自动重推令牌（credential repush）
 
-补池只管水位买新货；**已推到 Hub 的账号**在供货侧重授权（fingerprint 变化）后由独立队列自动 **Apply** 最新令牌：
+补池只管水位买新货；**已推到 Hub 的账号**在供货侧重授权（fingerprint 变化）后由独立队列 `customer_hub_credential_repush` 刷新：
 
-- 触发：并行入库 `updated` → 入队 `customer_hub_credential_repush`
-- 只 Apply，不 Import（避免 Sub2 启发式双建）
-- Apply 成功后在同一事务内 CAS 更新 `warranty.current_credential_fingerprint`（identity 当前指纹必须仍匹配）
+| Hub | 刷新手段 | 备注 |
+|---|---|---|
+| **Sub2API** | `POST …/apply-oauth-credentials`（精确 Apply） | 不用启发式 Import，避免双建 |
+| **CPA / CLIProxyAPI** | 同名完整 `POST /v0/management/auth-files` | 官方 `writeAuthFile`=`os.WriteFile` 同路径覆盖 + `upsertAuthRecord`；见 [CLIProxyAPI auth_files.go](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/api/handlers/management/auth_files.go) / issue [#1914](https://github.com/router-for-me/CLIProxyAPI/issues/1914) |
+
+共用规则：
+
+- 触发：并行入库 `updated` → 入队（`hub_type IN ('sub2api','cpa')` + warranty）
+- 成功后同事务 CAS 更新 `warranty.current_credential_fingerprint`
 - 过期 `applying` lease（90s）可回收；新指纹入队时旧 open job 标 `skipped`
-- Test 默认 10% 抽检异步（`FOR UPDATE SKIP LOCKED` + lease）；失败则同 fingerprint 再 Apply
-- **再更新**：唯一键含 fingerprint → 新指纹永远 `ready_to_push`
-- 并发默认 32（`CODEXFLOW_HUB_CREDENTIAL_REPUSH_CONCURRENCY`，8–64）；每 Hub 每轮 List 一次；`hub_account_id` 会先 Get 校验邮箱/workspace
-- 开关：`auto_repush_on_credential_update`（客户 settings PUT 可改，默认 true）+ live gates；`CODEXFLOW_HUB_CREDENTIAL_REPUSH=0` 可关 worker
-- 与补池边界：补池买新货/Import；本队列只刷新已有 warranty 的令牌（Apply）
+- **再更新**：唯一键含 fingerprint → 新指纹永远 ready-to-push
+- 并发默认 32（`CODEXFLOW_HUB_CREDENTIAL_REPUSH_CONCURRENCY`，8–64）；按 `hub_id` 分组；无 CPA bulk
+- Hub 准入（导入 push 与 credential repush **共用**）：
+  - 权重 = **in-flight 并发槽**（不是订单件数）；300 单只占 `min(AccountConcurrency, per-hub)` 槽
+  - 按 `hub_id` 分桶：`CODEXFLOW_HUB_ACTIVE_WEIGHT`（默认 32）
+  - 全进程天花板：`CODEXFLOW_HUB_GLOBAL_ACTIVE_WEIGHT`（默认 160）→ 多租户不同 Hub 可并行
+  - 等待：`CODEXFLOW_HUB_ADMISSION_TIMEOUT`（默认 60s）排队，避免旧版 2s 瞬时失败
+- Sub2：Test 默认 10% 异步抽检；CPA：不做 SSE Test（官方无对等接口）
+- 开关：`auto_push_enabled`（LivePush）+ `auto_repush_on_credential_update` + `execution_mode=live` + hub `live_push_enabled`；enqueue 与 claim 均重检；关掉后 open job 标 `deferred`；`CODEXFLOW_HUB_CREDENTIAL_REPUSH=0` 关全部 worker；`CODEXFLOW_HUB_CPA_CREDENTIAL_REPUSH=0` 只关 CPA 分支
+- CPA 文件名稳定：`email.<workspace短ID>.json`（`cpaFilename`）；必须 POST **完整** auth-file，禁止残缺 body
+- 与补池边界：补池走订单 Import；重推走本队列（不改 pickup `PreserveSucceeded`）
 
 ---
 
@@ -178,6 +190,14 @@ Body: multipart file = one auth-file JSON
 ```text
 # 默认不要设置。只有完成授权与契约测试后：
 CODEXFLOW_HUB_LIVE_PUSH=1
+
+# Hub 推送吞吐（导入 + 凭据重推共用）
+# CODEXFLOW_HUB_CREDENTIAL_REPUSH_CONCURRENCY=32   # 8–64；每 Hub worker
+# CODEXFLOW_HUB_ACTIVE_WEIGHT=32                   # 每 Hub in-flight 槽
+# CODEXFLOW_HUB_GLOBAL_ACTIVE_WEIGHT=160           # 全进程 in-flight 天花板
+# CODEXFLOW_HUB_ADMISSION_TIMEOUT=60s              # 准入排队等待
+# CODEXFLOW_HUB_CREDENTIAL_REPUSH=0                # 关 worker
+# CODEXFLOW_HUB_CPA_CREDENTIAL_REPUSH=0            # 只关 CPA 同名覆盖重推
 ```
 
 密钥仍用现有 `CODEXFLOW_MASTER_KEY` / `runs/go/.master-key` 封装客户 Hub secret。

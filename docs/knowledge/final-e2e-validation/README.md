@@ -44,7 +44,7 @@
 - 购买：同一 unit 不可交付给两个客户；扣款、释放和交付守恒。
 - 令牌：历史 artifact 是否更新必须由实测证明；不得把 active revision 更新误写成历史订单已刷新。
 - 自动补池：只有全局 gate、客户 Hub gate、策略 live gate 同时开启才允许外部推送；重试不得重复购买或重复扣款。
-- 凭据重推：供货 `updated` 后对已有 warranty **Apply** 最新令牌（非 Import）；与补池买新货解耦；见 `docs/customer-hub-push-scheme.md` §6.1。
+- 凭据重推：供货 `updated` 后刷新已有 warranty——Sub2 **Apply**；CPA **同名完整 POST**（CLIProxy 官方覆盖）；与补池买新货解耦；见 `docs/customer-hub-push-scheme.md` §6.1。
 
 ## 文档索引
 

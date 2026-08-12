@@ -202,6 +202,67 @@ func TestCredentialRepushRaceMatrix(t *testing.T) {
 		}
 	})
 
+	t.Run("live_push_gate_off_enqueue", func(t *testing.T) {
+		fx := newCredentialRepushRaceFixture(t, databaseURL, "live-push-off")
+		defer fx.cleanup()
+		now := fx.now
+		settings, err := fx.repository.AutoReplenishSettings(fx.ctx, fx.principal, now.Add(7*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings.LivePush = false
+		if _, err := fx.repository.SaveAutoReplenishSettings(fx.ctx, fx.principal, settings, now.Add(7*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		rotateRepushCredential(t, fx.ctx, fx.database, fx.store, fx.identityID, fx.workspaceID, fx.email,
+			fx.access2, fx.refresh2, fx.id2, fx.fp2, now.Add(8*time.Second))
+		enqueued, err := fx.repository.EnqueueCredentialRepushForUpdatedIdentities(fx.ctx, []credentialRepushIdentity{
+			{IdentityID: fx.identityID, Fingerprint: fx.fp2},
+		}, "", now.Add(9*time.Second))
+		if err != nil || enqueued != 0 {
+			t.Fatalf("live push off enqueue=%d err=%v", enqueued, err)
+		}
+	})
+
+	t.Run("claim_respects_live_push_disable", func(t *testing.T) {
+		fx := newCredentialRepushRaceFixture(t, databaseURL, "claim-live-off")
+		defer fx.cleanup()
+		now := fx.now
+		rotateRepushCredential(t, fx.ctx, fx.database, fx.store, fx.identityID, fx.workspaceID, fx.email,
+			fx.access2, fx.refresh2, fx.id2, fx.fp2, now.Add(7*time.Second))
+		if _, err := fx.repository.EnqueueCredentialRepushForUpdatedIdentities(fx.ctx, []credentialRepushIdentity{
+			{IdentityID: fx.identityID, Fingerprint: fx.fp2},
+		}, "", now.Add(8*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		settings, err := fx.repository.AutoReplenishSettings(fx.ctx, fx.principal, now.Add(9*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings.LivePush = false
+		if _, err := fx.repository.SaveAutoReplenishSettings(fx.ctx, fx.principal, settings, now.Add(9*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fx.repository.ProcessCredentialRepushRound(fx.ctx, now.Add(10*time.Second), fx.hubServer.Client()); err != nil {
+			t.Fatal(err)
+		}
+		if applies, _ := fx.hub.snapshot(); applies != 0 {
+			t.Fatalf("applies=%d want 0 after live push disabled", applies)
+		}
+		var state, lastError string
+		if err := fx.database.pool.QueryRow(fx.ctx, `
+			SELECT state, COALESCE(last_error, '') FROM customer_hub_credential_repush WHERE fingerprint=$1`,
+			strings.ToLower(fx.fp2)).Scan(&state, &lastError); err != nil {
+			t.Fatal(err)
+		}
+		if state != "deferred" {
+			t.Fatalf("state=%s want deferred", state)
+		}
+		if !strings.Contains(lastError, "gates closed") {
+			t.Fatalf("last_error=%q want gates closed", lastError)
+		}
+	})
+
 	t.Run("dual_verify_skip_locked", func(t *testing.T) {
 		fx := newCredentialRepushRaceFixture(t, databaseURL, "verify-race")
 		defer fx.cleanup()

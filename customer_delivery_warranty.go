@@ -81,7 +81,7 @@ func (repository *CustomerRepository) syncDeliveryWarranties(ctx context.Context
 		WHERE item.state = 'delivered'
 		  AND unit.status = 'delivered'
 		  AND unit.expires_at > $1
-		  AND hub.hub_type = 'sub2api'
+		  AND hub.hub_type IN ('sub2api', 'cpa')
 		  AND hub.live_push_enabled = TRUE
 		  AND identity.canonical_email_normalized IS NOT NULL
 		  AND identity.workspace_external_id IS NOT NULL

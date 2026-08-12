@@ -97,7 +97,7 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 		rows, err := repository.database.pool.Query(ctx, `
 			SELECT warranty.id::text, warranty.delivery_item_id::text, warranty.hub_id::text,
 			       warranty.organization_id::text, COALESCE(warranty.hub_account_id, ''),
-			       warranty.email_normalized, warranty.workspace_external_id
+			       warranty.email_normalized, warranty.workspace_external_id, hub.hub_type
 			FROM customer_delivery_warranties warranty
 			JOIN customer_hub_connections hub ON hub.id = warranty.hub_id
 			JOIN customer_auto_replenish_settings settings
@@ -107,8 +107,9 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 			  AND warranty.warranty_expires_at > $1
 			  AND warranty.state <> 'expired'
 			  AND COALESCE(warranty.current_credential_fingerprint, '') <> $2
-			  AND hub.hub_type = 'sub2api'
+			  AND hub.hub_type IN ('sub2api', 'cpa')
 			  AND hub.live_push_enabled = TRUE
+			  AND settings.auto_push_enabled = TRUE
 			  AND settings.auto_repush_on_credential_update = TRUE
 			  AND settings.execution_mode = 'live'
 			  AND settings.hub_connection_id = warranty.hub_id
@@ -122,14 +123,17 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 			return inserted, fmt.Errorf("load credential repush targets: %w", err)
 		}
 		type target struct {
-			warrantyID, deliveryItemID, hubID, orgID, hubAccountID, email, workspaceID string
+			warrantyID, deliveryItemID, hubID, orgID, hubAccountID, email, workspaceID, hubType string
 		}
 		targets := make([]target, 0, 4)
 		for rows.Next() {
 			var item target
-			if err := rows.Scan(&item.warrantyID, &item.deliveryItemID, &item.hubID, &item.orgID, &item.hubAccountID, &item.email, &item.workspaceID); err != nil {
+			if err := rows.Scan(&item.warrantyID, &item.deliveryItemID, &item.hubID, &item.orgID, &item.hubAccountID, &item.email, &item.workspaceID, &item.hubType); err != nil {
 				rows.Close()
 				return inserted, err
+			}
+			if strings.EqualFold(strings.TrimSpace(item.hubType), "cpa") && credentialRepushCPAEnvDisabled() {
+				continue
 			}
 			targets = append(targets, item)
 		}
@@ -207,6 +211,9 @@ func (repository *CustomerRepository) ProcessCredentialRepushRound(ctx context.C
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
+	if err := repository.deferIneligibleCredentialRepushJobs(ctx, now); err != nil {
+		return 0, err
+	}
 	applied, err := repository.processCredentialRepushApplies(ctx, now, client)
 	if err != nil {
 		return applied, err
@@ -248,6 +255,40 @@ func (repository *CustomerRepository) processCredentialRepushApplies(ctx context
 	}
 	wait.Wait()
 	return processed, firstErr
+}
+
+// deferIneligibleCredentialRepushJobs parks open jobs when the customer turns
+// off live push / auto-repush (or hub live flag) so claim-time policy stays
+// consistent with auto-replenish and queued work cannot push after disable.
+func (repository *CustomerRepository) deferIneligibleCredentialRepushJobs(ctx context.Context, now time.Time) error {
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_hub_credential_repush job
+		SET state='deferred',
+		    verify_state='none',
+		    lease_until=NULL,
+		    last_error='customer live push or auto-repush gates closed',
+		    next_attempt_at=$1 + INTERVAL '5 minutes',
+		    updated_at=$1
+		FROM customer_hub_connections hub
+		WHERE hub.id = job.hub_id
+		  AND job.state IN ('queued', 'retryable', 'deferred', 'applying')
+		  AND (job.state <> 'applying' OR job.lease_until IS NULL OR job.lease_until <= $1)
+		  AND (
+		        hub.live_push_enabled = FALSE
+		        OR NOT EXISTS (
+		            SELECT 1
+		            FROM customer_auto_replenish_settings settings
+		            WHERE settings.organization_id = job.organization_id
+		              AND settings.auto_push_enabled = TRUE
+		              AND settings.auto_repush_on_credential_update = TRUE
+		              AND settings.execution_mode = 'live'
+		              AND settings.hub_connection_id = job.hub_id
+		        )
+		  )`, now.UTC())
+	if err != nil {
+		return fmt.Errorf("defer ineligible credential repush jobs: %w", err)
+	}
+	return nil
 }
 
 func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Context, now time.Time, limit int) ([]credentialRepushJob, error) {
@@ -293,6 +334,8 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		FROM customer_hub_credential_repush job
 		JOIN customer_delivery_warranties warranty ON warranty.id = job.warranty_id
 		JOIN customer_hub_connections hub ON hub.id = job.hub_id
+		JOIN customer_auto_replenish_settings settings
+		  ON settings.organization_id = job.organization_id
 		JOIN supply_identities identity ON identity.id = job.identity_id
 		JOIN LATERAL (
 			SELECT credential.secret_ref
@@ -312,6 +355,10 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		  AND (job.lease_until IS NULL OR job.lease_until <= $1)
 		  AND warranty.warranty_expires_at > $1
 		  AND hub.live_push_enabled = TRUE
+		  AND settings.auto_push_enabled = TRUE
+		  AND settings.auto_repush_on_credential_update = TRUE
+		  AND settings.execution_mode = 'live'
+		  AND settings.hub_connection_id = job.hub_id
 		  AND identity.current_fingerprint = job.fingerprint
 		ORDER BY job.next_attempt_at, job.created_at
 		LIMIT $2
@@ -378,12 +425,30 @@ func (repository *CustomerRepository) runCredentialRepushHubBatch(
 	if len(jobs) == 0 {
 		return nil
 	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > len(jobs) {
+		concurrency = len(jobs)
+	}
+	concurrency = hubPushInFlightSlots(concurrency)
+	releaseAdmission, admitErr := acquireHubDelivery(ctx, hubID, concurrency)
+	if admitErr != nil {
+		for _, job := range jobs {
+			_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", job.HubAccountID, "hub admission busy", now.Add(2*time.Second), now)
+		}
+		return admitErr
+	}
+	defer releaseAdmission()
 	adapter, err := NewCustomerHubHTTPAdapter(jobs[0].Config, client)
 	if err != nil {
 		for _, job := range jobs {
 			_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", job.HubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 		}
 		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(jobs[0].Config.HubType), "cpa") {
+		return repository.runCredentialRepushCPAHubBatch(ctx, adapter, jobs, concurrency, now)
 	}
 	needList := false
 	for _, job := range jobs {
@@ -419,11 +484,11 @@ func (repository *CustomerRepository) runCredentialRepushHubBatch(
 		}
 		ready = append(ready, resolved{job: job, accountID: accountID})
 	}
-	if concurrency < 1 {
-		concurrency = 1
-	}
 	if concurrency > len(ready) {
 		concurrency = len(ready)
+	}
+	if concurrency < 1 {
+		return nil
 	}
 	jobsCh := make(chan resolved)
 	var wait sync.WaitGroup
@@ -442,6 +507,44 @@ func (repository *CustomerRepository) runCredentialRepushHubBatch(
 	close(jobsCh)
 	wait.Wait()
 	_ = hubID
+	return nil
+}
+
+func (repository *CustomerRepository) runCredentialRepushCPAHubBatch(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	jobs []credentialRepushJob,
+	concurrency int,
+	now time.Time,
+) error {
+	if credentialRepushCPAEnvDisabled() {
+		for _, job := range jobs {
+			_ = repository.finishCredentialRepush(ctx, job, "skipped", "none", job.HubAccountID, "CPA credential repush disabled", now, now)
+		}
+		return nil
+	}
+	if concurrency > len(jobs) {
+		concurrency = len(jobs)
+	}
+	if concurrency < 1 {
+		return nil
+	}
+	jobsCh := make(chan credentialRepushJob)
+	var wait sync.WaitGroup
+	for range concurrency {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for job := range jobsCh {
+				repository.applyCredentialRepushCPAJob(ctx, adapter, job, now)
+			}
+		}()
+	}
+	for _, job := range jobs {
+		jobsCh <- job
+	}
+	close(jobsCh)
+	wait.Wait()
 	return nil
 }
 
@@ -546,6 +649,82 @@ func (repository *CustomerRepository) applyCredentialRepushJob(
 	}
 	if err := repository.commitCredentialRepushSuccess(ctx, job, hubAccountID, verifyState, now); err != nil {
 		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+	}
+}
+
+// applyCredentialRepushCPAJob refreshes one CPA auth-file by posting a complete
+// JSON under the stable cpaFilename. CLIProxyAPI writeAuthFile overwrites same path.
+func (repository *CustomerRepository) applyCredentialRepushCPAJob(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	job credentialRepushJob,
+	now time.Time,
+) {
+	hubAccountID := strings.TrimSpace(job.HubAccountID)
+	if job.AttemptCount >= credentialRepushMaxAttempts {
+		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", hubAccountID, "max attempts exceeded", now, now)
+		return
+	}
+	current, err := repository.identityFingerprintCurrent(ctx, job.IdentityID, job.Fingerprint)
+	if err != nil {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	if !current {
+		_ = repository.finishCredentialRepush(ctx, job, "skipped", "none", hubAccountID, "superseded by newer fingerprint", now, now)
+		return
+	}
+	secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{job.SecretRef})
+	if err != nil || len(secrets) != 1 {
+		message := "credential secret missing"
+		if err != nil {
+			message = err.Error()
+		}
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, message, now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	credentialJSON, parsedFingerprint, _, err := parseManualSub2Credential(secrets[0].Account, job.Email, job.WorkspaceID)
+	if err != nil || parsedFingerprint != job.Fingerprint {
+		message := "credential fingerprint mismatch"
+		if err != nil {
+			message = err.Error()
+		}
+		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", hubAccountID, message, now, now)
+		return
+	}
+	cpaFile, err := ConvertSub2AccountToCPAAuthFile(credentialJSON, job.Email, now)
+	if err != nil {
+		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", hubAccountID, err.Error(), now, now)
+		return
+	}
+	item := SupplyDeliveryItem{
+		ID:          job.DeliveryItemID,
+		Email:       job.Email,
+		WorkspaceID: job.WorkspaceID,
+		CPAAuthFile: cpaFile,
+	}
+	filename := cpaFilename(cpaFile, item)
+	if filename == "" {
+		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", hubAccountID, "CPA auth-file name missing", now, now)
+		return
+	}
+	idempotencyKey := "credential-repush-cpa:" + job.DeliveryItemID + ":" + job.Fingerprint
+	if _, err := adapter.Import(ctx, SupplyImportOperation{
+		OrderID:        "credential-repush",
+		DeliveryItemID: job.DeliveryItemID,
+		IdempotencyKey: idempotencyKey,
+		Item:           item,
+	}); err != nil {
+		state := "retryable"
+		if errors.Is(err, ErrSupplyOperationUncertain) {
+			state = "retryable"
+		}
+		_ = repository.finishCredentialRepush(ctx, job, state, "none", filename, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	// CPA has no Sub2-style SSE Test; mark succeeded without async verify.
+	if err := repository.commitCredentialRepushSuccess(ctx, job, filename, "none", now); err != nil {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", filename, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 	}
 }
 
@@ -844,5 +1023,10 @@ func collectUpdatedCredentialRepushIdentities(ctx context.Context, tx pgx.Tx) ([
 
 func credentialRepushEnvDisabled() bool {
 	value := strings.TrimSpace(os.Getenv("CODEXFLOW_HUB_CREDENTIAL_REPUSH"))
+	return value == "0" || strings.EqualFold(value, "false")
+}
+
+func credentialRepushCPAEnvDisabled() bool {
+	value := strings.TrimSpace(os.Getenv("CODEXFLOW_HUB_CPA_CREDENTIAL_REPUSH"))
 	return value == "0" || strings.EqualFold(value, "false")
 }

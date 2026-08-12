@@ -264,3 +264,9 @@
 - 审计 P0/P1：过期 `applying` 回收；成功提交与 warranty 指纹同事务 CAS；旧指纹入队 supersede；verify `SKIP LOCKED`。
 - P2：secret persist 失败不入队；settings PUT 暴露 `auto_repush_on_credential_update`；`hub_account_id` Get 校验。
 - 回归：`TestCredentialRepushRaceMatrix`（reclaim / supersede / stale CAS / concurrent claim+process / gate off / dual verify）。
+
+### 17:10 CPA 同名覆盖重推（官方 CLIProxyAPI 语义）
+
+- 证据：`writeAuthFile`=`os.WriteFile` 同路径覆盖 + `upsertAuthRecord`；POST 为 replace 设计。
+- 实现：warranty 含 `cpa`；repush worker 分支 Convert→`importCPA`；稳定 `cpaFilename`；`CODEXFLOW_HUB_CPA_CREDENTIAL_REPUSH`。
+- 回归：`TestCredentialRepushCPAOverwritesSameFilenameOnReauth`、CPA env gate；文档 §6.1 Sub2/CPA 对照。

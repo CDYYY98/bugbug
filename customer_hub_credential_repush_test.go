@@ -61,6 +61,25 @@ func TestCredentialRepushEnvDisabled(t *testing.T) {
 	}
 }
 
+func TestCredentialRepushCPAEnvDisabled(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_CPA_CREDENTIAL_REPUSH", "0")
+	if !credentialRepushCPAEnvDisabled() {
+		t.Fatal("expected CPA branch disabled")
+	}
+	t.Setenv("CODEXFLOW_HUB_CPA_CREDENTIAL_REPUSH", "")
+	if credentialRepushCPAEnvDisabled() {
+		t.Fatal("empty should enable CPA branch")
+	}
+}
+
+func TestCredentialRepushCPAStableFilename(t *testing.T) {
+	raw := []byte(`{"type":"codex","account_id":"ws-abc-long","email":"cpa@example.test","access_token":"tok"}`)
+	item := SupplyDeliveryItem{Email: "cpa@example.test", CPAAuthFile: raw}
+	if got, want := cpaFilename(raw, item), "cpa@example.test.ws.json"; got != want {
+		t.Fatalf("cpaFilename=%q want %q", got, want)
+	}
+}
+
 func TestCredentialRepushVerifyPercentBounds(t *testing.T) {
 	t.Setenv("CODEXFLOW_HUB_CREDENTIAL_REPUSH_VERIFY_PCT", "-1")
 	if got := credentialRepushVerifyPercent(); got != 0 {

@@ -627,7 +627,15 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 	if _, err := validateSupplyDeliveryItems(delivery.PublicOrderID, delivery.Items, now.UTC()); err != nil {
 		return CustomerPickupPushResult{}, err
 	}
-	releaseAdmission, err := acquireHubDelivery(ctx, len(delivery.Items))
+	// Admit by in-flight concurrency (not order size) so one 300-item push
+	// cannot monopolize the process-wide Hub gate for other tenants/hubs.
+	// Acquire before claim so an admission wait never leaves running operations.
+	accountConc := config.AccountConcurrency
+	if accountConc < 1 {
+		accountConc = 20
+	}
+	concurrency := hubPushInFlightSlots(min(accountConc, len(delivery.Items)))
+	releaseAdmission, err := acquireHubDelivery(ctx, config.InternalID, concurrency)
 	if err != nil {
 		return CustomerPickupPushResult{}, fmt.Errorf("hub delivery admission: %w", err)
 	}
@@ -641,7 +649,11 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 		for _, claim := range claims {
 			items = append(items, claim.Item)
 		}
-		results, err := RunSupplyImportBatch(ctx, adapter, delivery.PublicOrderID, items, min(config.AccountConcurrency, len(items)), func() time.Time { return now.UTC() }, func(orderID, itemID string) string {
+		workers := hubPushInFlightSlots(min(accountConc, len(items)))
+		if workers > concurrency {
+			workers = concurrency
+		}
+		results, err := RunSupplyImportBatch(ctx, adapter, delivery.PublicOrderID, items, workers, func() time.Time { return now.UTC() }, func(orderID, itemID string) string {
 			return pickupPushIdempotencyKey(config, orderID, itemID)
 		})
 		if err != nil {

@@ -205,6 +205,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 		if deliveryWarrantyEnabled() {
 			server.startWorker(server.runDeliveryWarrantyWorker)
 		}
+		server.startWorker(server.runCredentialRepushWorker)
 		server.startWorker(func() {
 			customers.RunSupplyIngestWorkers(workerContext)
 			<-workerContext.Done()

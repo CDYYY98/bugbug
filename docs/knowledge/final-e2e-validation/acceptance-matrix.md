@@ -43,6 +43,14 @@
   和 SSE health test 均成功，目标恢复 553 最新指纹。
 - [通过] `supply_account_propagations` 为 succeeded，最大 attempt=2。
 
+## Hub 凭据自动重推（补池 vs Apply）
+
+> 补池：水位触发买新货并 Import。凭据重推：供货 `updated` 后对已有 warranty 只 Apply。
+
+- [待测] `TestCredentialRepushAppliesLatestFingerprintAndStaysReadyOnReupdate`（需测试库）。
+- [待测] `TestCredentialRepushRaceMatrix`：lease 回收、指纹 supersede、stale CAS、并发 claim/process、门禁、dual verify。
+- [实现] settings PUT `auto_repush_on_credential_update`；worker lease 90s / round 120s。
+
 ## 并发与压力
 
 - [通过] 32 路突发、每路 181 行：4 个请求 `202`，28 个请求 `429`，全部 `429` 带

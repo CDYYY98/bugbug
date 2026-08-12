@@ -142,8 +142,22 @@ Body: multipart file = one auth-file JSON
 |---|---|
 | 策略 | 可保存；shadow 评估会写 reason |
 | Hub 配置 | 可密存 |
-| 执行器 | **关闭**：不建单、不推送 |
+| 执行器 | live 模式下可建单并推送（仍受全局 live gate） |
 | 开启条件 | D-006 Hub 矩阵 + 书面授权 + sandbox 契约测试 + `CODEXFLOW_HUB_LIVE_PUSH=1` |
+
+### 6.1 重授权后自动重推令牌（credential repush）
+
+补池只管水位买新货；**已推到 Hub 的账号**在供货侧重授权（fingerprint 变化）后由独立队列自动 **Apply** 最新令牌：
+
+- 触发：并行入库 `updated` → 入队 `customer_hub_credential_repush`
+- 只 Apply，不 Import（避免 Sub2 启发式双建）
+- Apply 成功后在同一事务内 CAS 更新 `warranty.current_credential_fingerprint`（identity 当前指纹必须仍匹配）
+- 过期 `applying` lease（90s）可回收；新指纹入队时旧 open job 标 `skipped`
+- Test 默认 10% 抽检异步（`FOR UPDATE SKIP LOCKED` + lease）；失败则同 fingerprint 再 Apply
+- **再更新**：唯一键含 fingerprint → 新指纹永远 `ready_to_push`
+- 并发默认 32（`CODEXFLOW_HUB_CREDENTIAL_REPUSH_CONCURRENCY`，8–64）；每 Hub 每轮 List 一次；`hub_account_id` 会先 Get 校验邮箱/workspace
+- 开关：`auto_repush_on_credential_update`（客户 settings PUT 可改，默认 true）+ live gates；`CODEXFLOW_HUB_CREDENTIAL_REPUSH=0` 可关 worker
+- 与补池边界：补池买新货/Import；本队列只刷新已有 warranty 的令牌（Apply）
 
 ---
 

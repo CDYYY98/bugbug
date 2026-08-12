@@ -53,8 +53,9 @@ type customerSettingsRequest struct {
 	TargetWatermark         *int    `json:"target_watermark"`
 	CooldownMinutes         *int    `json:"cooldown_minutes"`
 	MaxBudgetFen            *int64  `json:"max_budget_fen"`
-	PreferFreshQueue        *bool   `json:"prefer_fresh_queue"`
-	FreshWindowMinutes      *int    `json:"fresh_window_minutes"`
+	PreferFreshQueue             *bool `json:"prefer_fresh_queue"`
+	FreshWindowMinutes           *int  `json:"fresh_window_minutes"`
+	AutoRepushOnCredentialUpdate *bool `json:"auto_repush_on_credential_update"`
 }
 
 func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
@@ -972,6 +973,9 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	if request.FreshWindowMinutes != nil {
 		current.FreshWindowMinutes = *request.FreshWindowMinutes
 	}
+	if request.AutoRepushOnCredentialUpdate != nil {
+		current.AutoRepushOnCredentialUpdate = *request.AutoRepushOnCredentialUpdate
+	}
 	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
 	if errors.Is(err, ErrCustomerSettings) {
 		writeError(w, errors.New("策略参数无效：启用时需选择商品，并至少开启一个触发条件"), http.StatusBadRequest)
@@ -1138,7 +1142,7 @@ func (s *Server) requireCustomerSession(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) requireCustomerRepository(w http.ResponseWriter) bool {
 	if s.customers == nil {
-		writeError(w, errors.New("客户门户尚未初始化"), http.StatusServiceUnavailable)
+		writeError(w, errors.New("客户门户尚未初始化：进程未加载 CODEXFLOW_DATABASE_URL"), http.StatusServiceUnavailable)
 		return false
 	}
 	return true

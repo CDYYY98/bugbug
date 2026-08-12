@@ -26,7 +26,8 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		       settings.max_budget_fen, settings.last_hub_available,
 		       COALESCE(settings.last_order_public_id, ''), settings.last_execution_at,
 		       settings.next_evaluation_at, settings.last_error,
-		       COALESCE(settings.prefer_fresh_queue, TRUE), COALESCE(settings.fresh_window_minutes, 20)
+		       COALESCE(settings.prefer_fresh_queue, TRUE), COALESCE(settings.fresh_window_minutes, 20),
+		       COALESCE(settings.auto_repush_on_credential_update, TRUE)
 		FROM customer_auto_replenish_settings settings
 		LEFT JOIN customer_hub_connections hub ON hub.id = settings.hub_connection_id
 		WHERE settings.organization_id = $1`, principal.OrganizationID).Scan(
@@ -40,6 +41,7 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		&settings.MaxBudgetFen, &settings.LastHubAvailable, &settings.LastOrderID,
 		&settings.LastExecutionAt, &settings.NextEvaluationAt, &settings.LastError,
 		&settings.PreferFreshQueue, &settings.FreshWindowMinutes,
+		&settings.AutoRepushOnCredentialUpdate,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		settings.ExecutionNote = autoReplenishExecutionNote(settings)
@@ -96,10 +98,10 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			policy_state, last_trigger_reason, last_evaluated_at, updated_at, version,
 			execution_mode, hub_connection_id, auto_push_enabled, target_watermark,
 			cooldown_minutes, max_budget_fen, next_evaluation_at, last_error,
-			prefer_fresh_queue, fresh_window_minutes
+			prefer_fresh_queue, fresh_window_minutes, auto_repush_on_credential_update
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,1,
-			$16,$17,$18,$19,$20,$21,$22,'',$23,$24
+			$16,$17,$18,$19,$20,$21,$22,'',$23,$24,$25
 		)
 		ON CONFLICT (organization_id) DO UPDATE SET
 			enabled = EXCLUDED.enabled,
@@ -125,6 +127,7 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			last_error = '',
 			prefer_fresh_queue = EXCLUDED.prefer_fresh_queue,
 			fresh_window_minutes = EXCLUDED.fresh_window_minutes,
+			auto_repush_on_credential_update = EXCLUDED.auto_repush_on_credential_update,
 			updated_at = EXCLUDED.updated_at,
 			version = customer_auto_replenish_settings.version + 1`,
 		principal.OrganizationID, settings.Enabled, settings.ProductCode,
@@ -137,6 +140,7 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 		settings.TargetWatermark, settings.CooldownMinutes,
 		settings.MaxBudgetFen, settings.NextEvaluationAt,
 		settings.PreferFreshQueue, settings.FreshWindowMinutes,
+		settings.AutoRepushOnCredentialUpdate,
 	); err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("save auto replenish settings: %w", err)
 	}
@@ -166,6 +170,7 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	settings.MaxBudgetFen = input.MaxBudgetFen
 	settings.PreferFreshQueue = input.PreferFreshQueue
 	settings.FreshWindowMinutes = input.FreshWindowMinutes
+	settings.AutoRepushOnCredentialUpdate = input.AutoRepushOnCredentialUpdate
 	if settings.FreshWindowMinutes == 0 {
 		settings.FreshWindowMinutes = 20
 	}
@@ -203,7 +208,10 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 
 func autoReplenishExecutionNote(settings CustomerAutoReplenishSettings) string {
 	if settings.ExecutionMode == "live" {
-		return "实时模式已启用：系统会监测绑定 Hub，按单次预算锁款下单，库存履约后自动推送。"
+		if settings.AutoRepushOnCredentialUpdate {
+			return "实时模式已启用：补池推送后，供货重授权会自动 Apply 最新令牌到已推 Hub 账号（高并发；Test 抽检异步）。"
+		}
+		return "实时模式已启用：系统会监测绑定 Hub，按单次预算锁款下单，库存履约后自动推送；凭据自动重推已关闭。"
 	}
 	return "影子模式只评估并记录触发条件，不创建订单、不锁款、不访问外部 Hub。"
 }

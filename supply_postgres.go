@@ -31,6 +31,7 @@ var requiredSupplyMigrations = []string{
 	"031_parallel_supply_ingest.sql",
 	"032_parallel_delivery.sql",
 	"033_auto_replenish_run_fencing.sql",
+	"034_customer_hub_credential_repush.sql",
 }
 
 type RequiredSupplySchemaError struct {

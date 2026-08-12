@@ -79,7 +79,10 @@
 ### 3.2 PostgreSQL（客户商业）
 
 - URL 形态：`postgres://codexflow@127.0.0.1:5432/codexflow?sslmode=disable`（无密码本地示例；生产从 secret 注入认证参数）
-- 未配置时：进程可起，但客户 API 返回“门户尚未初始化”类 503
+- 未配置时：默认**拒绝启动**（避免 HTML 可开但 `/api/customer/*` 全 503）。仅本地无门户工具可设 `CODEXFLOW_ALLOW_NO_DATABASE=1`
+- `.env` 若写 `export CODEXFLOW_DATABASE_URL=...`，用 shell `source` 没问题；任何非 shell 加载器必须去掉 `export ` 前缀，否则会读成空
+- Hub 推送准入（导入 + 凭据重推共用）：`CODEXFLOW_HUB_ACTIVE_WEIGHT`（每 Hub in-flight，默认 32）、`CODEXFLOW_HUB_GLOBAL_ACTIVE_WEIGHT`（全进程天花板，默认 160）、`CODEXFLOW_HUB_ADMISSION_TIMEOUT`（默认 60s）
+- Hub 凭据重推（可选）：`CODEXFLOW_HUB_CREDENTIAL_REPUSH_CONCURRENCY`（默认 32）、`CODEXFLOW_HUB_CPA_CREDENTIAL_REPUSH=0` 只关 CPA 同名覆盖分支
 - 测试库：`CODEXFLOW_TEST_DATABASE_URL` 指向隔离库（如 `codexflow_test`）
 - 真实账号供货同时依赖 PostgreSQL 与 Redis：PG 保存 upload batch、workspace identity、credential `secret_ref` 和 `supply_units`；Redis 保存凭据密文。任一端未初始化时上传/真实交付不可用
 

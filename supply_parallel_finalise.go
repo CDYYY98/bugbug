@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -450,6 +451,10 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 	if err != nil {
 		return err
 	}
+	updatedIdentities, err := collectUpdatedCredentialRepushIdentities(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("collect updated identities for hub repush: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -458,6 +463,13 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 	}
 	if err := store.PersistSub2SecretRefs(ctx, secretRefs); err != nil {
 		_ = repository.reconcileReadySecretRefsFailClosed(ctx, secretRefs, time.Now().UTC())
+		// Do not enqueue Apply until secrets are durable; next re-auth/update can retry.
+		return nil
+	}
+	if !credentialRepushEnvDisabled() && len(updatedIdentities) > 0 {
+		if _, enqueueErr := repository.EnqueueCredentialRepushForUpdatedIdentities(ctx, updatedIdentities, batchID, time.Now().UTC()); enqueueErr != nil {
+			log.Printf("credential repush enqueue after shard finalise: %v", enqueueErr)
+		}
 	}
 	return nil
 }

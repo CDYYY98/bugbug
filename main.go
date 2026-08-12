@@ -8,7 +8,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+func envTruthy(value string) bool {
+	value = strings.TrimSpace(value)
+	return value == "1" || strings.EqualFold(value, "true") || strings.EqualFold(value, "yes")
+}
 
 func main() {
 	host := flag.String("host", "127.0.0.1", "监听地址")
@@ -32,7 +38,8 @@ func main() {
 	}
 	defer store.Close()
 	var supplyDatabase *SupplyPostgres
-	databaseURL := os.Getenv("CODEXFLOW_DATABASE_URL")
+	databaseURL := strings.TrimSpace(os.Getenv("CODEXFLOW_DATABASE_URL"))
+	allowNoDatabase := envTruthy(os.Getenv("CODEXFLOW_ALLOW_NO_DATABASE"))
 	if databaseURL != "" {
 		supplyDatabase, err = OpenSupplyPostgres(context.Background(), databaseURL)
 		if err != nil {
@@ -64,6 +71,9 @@ func main() {
 		if *migrateOnly {
 			return
 		}
+	} else if !*verifyR2 && !*smokeTestR2 && !allowNoDatabase {
+		// Customer/agent APIs require PostgreSQL; starting without it yields opaque 503s.
+		log.Fatal("CODEXFLOW_DATABASE_URL is required (set CODEXFLOW_ALLOW_NO_DATABASE=1 only for non-portal local tooling)")
 	}
 	if *migrateOnly {
 		log.Fatal("-migrate-only requires CODEXFLOW_DATABASE_URL")

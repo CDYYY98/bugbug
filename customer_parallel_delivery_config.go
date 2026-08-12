@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,10 +23,29 @@ const (
 
 var (
 	errCustomerParallelDeliveryAdmissionTimeout = errors.New("parallel delivery admission timed out")
-	hubDeliveryAdmissionOnce                    sync.Once
-	hubDeliveryAdmission                        *semaphore.Weighted
-	hubDeliveryAdmissionWeight                  int64
+
+	hubDeliveryGateMu sync.Mutex
+	hubDeliveryGate   *hubDeliveryAdmissionGate
 )
+
+const (
+	defaultHubPerHubActiveWeight = 32
+	defaultHubGlobalActiveWeight = 160
+	defaultHubAdmissionTimeout   = 60 * time.Second
+)
+
+// hubDeliveryAdmissionGate limits in-flight Hub HTTP work.
+// Weight is concurrency slots (not order quantity). Capacity is per hub_id
+// with a process-wide global ceiling so multi-tenant large pushes can run in
+// parallel across hubs without one 300-item order monopolizing the process.
+type hubDeliveryAdmissionGate struct {
+	perHubWeight int64
+	globalWeight int64
+	timeout      time.Duration
+	global       *semaphore.Weighted
+	mu           sync.Mutex
+	perHub       map[string]*semaphore.Weighted
+}
 
 type customerParallelDeliveryConfig struct {
 	Enabled            bool
@@ -155,29 +175,102 @@ func (runtime *customerParallelDeliveryRuntime) acquire(
 	}, nil
 }
 
-func acquireHubDelivery(ctx context.Context, quantity int) (func(), error) {
-	hubDeliveryAdmissionOnce.Do(func() {
-		hubDeliveryAdmissionWeight = int64(clampInt(
-			supplyEnvIntDefault("CODEXFLOW_HUB_ACTIVE_WEIGHT", 20),
-			1,
-			512,
-		))
-		hubDeliveryAdmission = semaphore.NewWeighted(hubDeliveryAdmissionWeight)
-	})
-	weight := int64(quantity)
+func newHubDeliveryAdmissionGateFromEnv() *hubDeliveryAdmissionGate {
+	perHub := int64(clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_ACTIVE_WEIGHT", defaultHubPerHubActiveWeight), 1, 512))
+	global := int64(clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_GLOBAL_ACTIVE_WEIGHT", defaultHubGlobalActiveWeight), 1, 2048))
+	if global < perHub {
+		global = perHub
+	}
+	timeout := clampDuration(
+		supplyEnvDurationDefault("CODEXFLOW_HUB_ADMISSION_TIMEOUT", defaultHubAdmissionTimeout),
+		10*time.Millisecond,
+		10*time.Minute,
+	)
+	return &hubDeliveryAdmissionGate{
+		perHubWeight: perHub,
+		globalWeight: global,
+		timeout:      timeout,
+		global:       semaphore.NewWeighted(global),
+		perHub:       make(map[string]*semaphore.Weighted),
+	}
+}
+
+func getHubDeliveryGate() *hubDeliveryAdmissionGate {
+	hubDeliveryGateMu.Lock()
+	defer hubDeliveryGateMu.Unlock()
+	if hubDeliveryGate == nil {
+		hubDeliveryGate = newHubDeliveryAdmissionGateFromEnv()
+	}
+	return hubDeliveryGate
+}
+
+func resetHubDeliveryAdmissionForTest() {
+	hubDeliveryGateMu.Lock()
+	defer hubDeliveryGateMu.Unlock()
+	hubDeliveryGate = nil
+}
+
+func hubDeliveryPerHubWeight() int {
+	return int(getHubDeliveryGate().perHubWeight)
+}
+
+// hubPushInFlightSlots clamps requested concurrency to the per-hub in-flight cap.
+func hubPushInFlightSlots(requested int) int {
+	if requested < 1 {
+		requested = 1
+	}
+	max := hubDeliveryPerHubWeight()
+	if requested > max {
+		return max
+	}
+	return requested
+}
+
+func (gate *hubDeliveryAdmissionGate) hubSemaphore(hubKey string) *semaphore.Weighted {
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	key := strings.TrimSpace(hubKey)
+	if key == "" {
+		key = "_default"
+	}
+	sem, ok := gate.perHub[key]
+	if !ok {
+		sem = semaphore.NewWeighted(gate.perHubWeight)
+		gate.perHub[key] = sem
+	}
+	return sem
+}
+
+// acquireHubDelivery reserves in-flight Hub push slots for one hub.
+// slots is intended concurrency (not order quantity). Callers should pass the
+// worker count they will actually use. Waits up to HUB_ADMISSION_TIMEOUT so
+// concurrent tenants queue instead of failing in ~2s.
+func acquireHubDelivery(ctx context.Context, hubKey string, slots int) (func(), error) {
+	gate := getHubDeliveryGate()
+	weight := int64(slots)
 	if weight < 1 {
 		weight = 1
 	}
-	if weight > hubDeliveryAdmissionWeight {
-		weight = hubDeliveryAdmissionWeight
+	if weight > gate.perHubWeight {
+		weight = gate.perHubWeight
 	}
-	timeout := supplyEnvDurationDefault(
-		"CODEXFLOW_HUB_ADMISSION_TIMEOUT",
-		defaultCustomerParallelDeliveryAcquireTimeout,
-	)
-	admitCtx, cancel := context.WithTimeout(ctx, clampDuration(timeout, 10*time.Millisecond, 30*time.Second))
+	timeout := gate.timeout
+	if timeout <= 0 {
+		timeout = defaultHubAdmissionTimeout
+	}
+	admitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := hubDeliveryAdmission.Acquire(admitCtx, weight); err != nil {
+
+	// Global first, then per-hub — fixed order avoids cross-hub deadlock.
+	if err := gate.global.Acquire(admitCtx, weight); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errCustomerParallelDeliveryAdmissionTimeout
+		}
+		return nil, err
+	}
+	hubSem := gate.hubSemaphore(hubKey)
+	if err := hubSem.Acquire(admitCtx, weight); err != nil {
+		gate.global.Release(weight)
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errCustomerParallelDeliveryAdmissionTimeout
 		}
@@ -186,7 +279,8 @@ func acquireHubDelivery(ctx context.Context, quantity int) (func(), error) {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			hubDeliveryAdmission.Release(weight)
+			hubSem.Release(weight)
+			gate.global.Release(weight)
 		})
 	}, nil
 }

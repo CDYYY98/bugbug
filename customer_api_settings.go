@@ -61,8 +61,9 @@ type CustomerAutoReplenishSettings struct {
 	NextEvaluationAt        *time.Time `json:"next_evaluation_at,omitempty"`
 	LastError               string     `json:"last_error,omitempty"`
 	ExecutionNote           string     `json:"execution_note"`
-	PreferFreshQueue        bool       `json:"prefer_fresh_queue"`
-	FreshWindowMinutes      int        `json:"fresh_window_minutes"`
+	PreferFreshQueue              bool       `json:"prefer_fresh_queue"`
+	FreshWindowMinutes            int        `json:"fresh_window_minutes"`
+	AutoRepushOnCredentialUpdate  bool       `json:"auto_repush_on_credential_update"`
 }
 
 func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSettings {
@@ -83,9 +84,10 @@ func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSe
 		TargetWatermark:         5,
 		CooldownMinutes:         15,
 		ExecutionMode:           "shadow",
-		PreferFreshQueue:        true,
-		FreshWindowMinutes:      20,
-		ExecutionNote:           "策略可保存并回读；当前不会自动创建订单或访问外部 Hub。",
+		PreferFreshQueue:             true,
+		FreshWindowMinutes:           20,
+		AutoRepushOnCredentialUpdate: true,
+		ExecutionNote:                "策略可保存并回读；当前不会自动创建订单或访问外部 Hub。",
 	}
 }
 

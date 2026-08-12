@@ -252,3 +252,21 @@
 - 合并提交：`a08ff4d`；调用点补参提交：`6e7bcad`。
 - PR：https://github.com/35844493/teambug/pull/14 → `main`，已合并（merge commit `a7cc2d7`）。
 - 计划完工判断：**否**——A/B/C/D 完成；E（生产 canary）与 F（观测性长尾）仍待办。
+
+### 15:44 自动 Hub 凭据重推开工（feat/auto-hub-credential-repush）
+
+- 产品：重授权后对已有 warranty 的账号自动 Apply；Apply 成功即 succeeded；Test 抽检异步。
+- 再更新：fingerprint 进唯一键，新令牌永远 ready-to-push。
+- 吞吐：默认并发 32；hub_account_id 优先；否则每 Hub list-once。
+
+### 16:10 审计修复 + 并发竞态矩阵
+
+- 审计 P0/P1：过期 `applying` 回收；成功提交与 warranty 指纹同事务 CAS；旧指纹入队 supersede；verify `SKIP LOCKED`。
+- P2：secret persist 失败不入队；settings PUT 暴露 `auto_repush_on_credential_update`；`hub_account_id` Get 校验。
+- 回归：`TestCredentialRepushRaceMatrix`（reclaim / supersede / stale CAS / concurrent claim+process / gate off / dual verify）。
+
+### 17:10 CPA 同名覆盖重推（官方 CLIProxyAPI 语义）
+
+- 证据：`writeAuthFile`=`os.WriteFile` 同路径覆盖 + `upsertAuthRecord`；POST 为 replace 设计。
+- 实现：warranty 含 `cpa`；repush worker 分支 Convert→`importCPA`；稳定 `cpaFilename`；`CODEXFLOW_HUB_CPA_CREDENTIAL_REPUSH`。
+- 回归：`TestCredentialRepushCPAOverwritesSameFilenameOnReauth`、CPA env gate；文档 §6.1 Sub2/CPA 对照。

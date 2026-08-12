@@ -69,7 +69,7 @@ func TestNormalizeAutoReplenishLiveRequiresBoundedBudgetAndPush(t *testing.T) {
 		"missing push":                 func(v *CustomerAutoReplenishSettings) { v.LivePush = false },
 		"missing budget":               func(v *CustomerAutoReplenishSettings) { v.MaxBudgetFen = 0 },
 		"target not above low":         func(v *CustomerAutoReplenishSettings) { v.TargetWatermark = v.LowWatermark },
-		"quantity over database limit": func(v *CustomerAutoReplenishSettings) { v.ReplenishLimit = 101 },
+		"quantity over database limit": func(v *CustomerAutoReplenishSettings) { v.ReplenishLimit = customerOrderQuantityMax + 1 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			candidate := base
@@ -90,12 +90,51 @@ func TestCalculateAutoReplenishQuantityHonorsScheduleAndOrderCeiling(t *testing.
 		LastExecutionAt: func() *time.Time { t := now.Add(-time.Hour); return &t }(),
 	}
 	quantity, reason := calculateAutoReplenishQuantity(settings, 1, now)
-	if quantity != 100 || reason != "low_watermark" {
-		t.Fatalf("low-watermark quantity = %d/%q, want 100/low_watermark", quantity, reason)
+	if quantity != 150 || reason != "low_watermark" {
+		t.Fatalf("low-watermark quantity = %d/%q, want 150/low_watermark", quantity, reason)
 	}
 	quantity, reason = calculateAutoReplenishQuantity(settings, 10, now)
-	if quantity != 100 || reason != "scheduled" {
-		t.Fatalf("scheduled quantity = %d/%q, want 100/scheduled", quantity, reason)
+	if quantity != 150 || reason != "scheduled" {
+		t.Fatalf("scheduled quantity = %d/%q, want 150/scheduled", quantity, reason)
+	}
+}
+
+func TestNormalizeAutoReplenishScheduleModeSkipsWatermarkGap(t *testing.T) {
+	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", TriggerMode: autoReplenishTriggerSchedule,
+		LowWatermark: 5, TargetWatermark: 5, ReplenishLimit: 800,
+		ScheduleIntervalMinutes: 50, ScheduleQuantity: 800, PollIntervalSeconds: 60,
+		ForecastLeadMinutes: 30, ExecutionMode: "live", HubID: "hub_test",
+		LivePush: true, CooldownMinutes: 10, MaxBudgetFen: 500000, PreferFreshQueue: true,
+		FreshWindowMinutes: 20,
+	}, now)
+	if err != nil {
+		t.Fatalf("schedule mode rejected: %v", err)
+	}
+	if !saved.ReplenishOnSchedule || saved.ReplenishOnETA || saved.TriggerMode != autoReplenishTriggerSchedule {
+		t.Fatalf("schedule mode flags = schedule=%v eta=%v mode=%q", saved.ReplenishOnSchedule, saved.ReplenishOnETA, saved.TriggerMode)
+	}
+	if saved.TargetWatermark <= saved.LowWatermark {
+		t.Fatalf("schedule mode should auto-repair watermark pair, got low=%d target=%d", saved.LowWatermark, saved.TargetWatermark)
+	}
+	if saved.ReplenishLimit != 800 || saved.ScheduleQuantity != 800 {
+		t.Fatalf("quantity = limit=%d schedule=%d, want 800/800", saved.ReplenishLimit, saved.ScheduleQuantity)
+	}
+}
+
+func TestNormalizeAutoReplenishWatermarkModeRequiresTargetAboveLow(t *testing.T) {
+	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+	_, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", TriggerMode: autoReplenishTriggerWatermark,
+		LowWatermark: 5, TargetWatermark: 5, ReplenishLimit: 10,
+		ScheduleIntervalMinutes: 50, ScheduleQuantity: 1, PollIntervalSeconds: 60,
+		ForecastLeadMinutes: 30, ExecutionMode: "live", HubID: "hub_test",
+		LivePush: true, CooldownMinutes: 10, MaxBudgetFen: 5000, PreferFreshQueue: true,
+		FreshWindowMinutes: 20,
+	}, now)
+	if err == nil {
+		t.Fatal("watermark mode accepted target == low")
 	}
 }
 

@@ -61,33 +61,83 @@ type CustomerAutoReplenishSettings struct {
 	NextEvaluationAt        *time.Time `json:"next_evaluation_at,omitempty"`
 	LastError               string     `json:"last_error,omitempty"`
 	ExecutionNote           string     `json:"execution_note"`
-	PreferFreshQueue              bool       `json:"prefer_fresh_queue"`
-	FreshWindowMinutes            int        `json:"fresh_window_minutes"`
-	AutoRepushOnCredentialUpdate  bool       `json:"auto_repush_on_credential_update"`
+	PreferFreshQueue             bool `json:"prefer_fresh_queue"`
+	FreshWindowMinutes           int  `json:"fresh_window_minutes"`
+	AutoRepushOnCredentialUpdate bool `json:"auto_repush_on_credential_update"`
+	// TriggerMode is the exclusive UX mode: "schedule" or "watermark".
+	// Legacy rows that still have both bools enabled report "both".
+	TriggerMode string `json:"trigger_mode"`
 }
+
+const (
+	autoReplenishTriggerSchedule  = "schedule"
+	autoReplenishTriggerWatermark = "watermark"
+	autoReplenishTriggerBoth      = "both"
+)
 
 func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSettings {
 	return CustomerAutoReplenishSettings{
-		Enabled:                 false,
-		ProductCode:             "",
-		LowWatermark:            1,
-		ReplenishLimit:          10,
-		ReplenishOnETA:          true,
-		ForecastLeadMinutes:     30,
-		ReplenishOnSchedule:     false,
-		ScheduleIntervalMinutes: 50,
-		ScheduleQuantity:        1,
-		PollIntervalSeconds:     60,
-		PolicyState:             "disabled",
-		LastTriggerReason:       "",
-		UpdatedAt:               now.UTC(),
-		TargetWatermark:         5,
-		CooldownMinutes:         15,
-		ExecutionMode:           "shadow",
+		Enabled:                      false,
+		ProductCode:                  "",
+		LowWatermark:                 1,
+		ReplenishLimit:               10,
+		ReplenishOnETA:               false,
+		ForecastLeadMinutes:          30,
+		ReplenishOnSchedule:          true,
+		ScheduleIntervalMinutes:      50,
+		ScheduleQuantity:             1,
+		PollIntervalSeconds:          60,
+		PolicyState:                  "disabled",
+		LastTriggerReason:            "",
+		UpdatedAt:                    now.UTC(),
+		TargetWatermark:              5,
+		CooldownMinutes:              15,
+		ExecutionMode:                "shadow",
 		PreferFreshQueue:             true,
 		FreshWindowMinutes:           20,
 		AutoRepushOnCredentialUpdate: true,
+		TriggerMode:                  autoReplenishTriggerSchedule,
 		ExecutionNote:                "策略可保存并回读；当前不会自动创建订单或访问外部 Hub。",
+	}
+}
+
+func resolveAutoReplenishTriggerMode(input CustomerAutoReplenishSettings) string {
+	mode := strings.ToLower(strings.TrimSpace(input.TriggerMode))
+	switch mode {
+	case autoReplenishTriggerSchedule, autoReplenishTriggerWatermark:
+		return mode
+	}
+	if input.ReplenishOnSchedule && input.ReplenishOnETA {
+		return autoReplenishTriggerBoth
+	}
+	if input.ReplenishOnSchedule {
+		return autoReplenishTriggerSchedule
+	}
+	if input.ReplenishOnETA {
+		return autoReplenishTriggerWatermark
+	}
+	return autoReplenishTriggerSchedule
+}
+
+func applyAutoReplenishTriggerMode(settings *CustomerAutoReplenishSettings, mode string) {
+	if settings == nil {
+		return
+	}
+	switch mode {
+	case autoReplenishTriggerSchedule:
+		settings.ReplenishOnSchedule = true
+		settings.ReplenishOnETA = false
+		settings.TriggerMode = autoReplenishTriggerSchedule
+	case autoReplenishTriggerWatermark:
+		settings.ReplenishOnSchedule = false
+		settings.ReplenishOnETA = true
+		settings.TriggerMode = autoReplenishTriggerWatermark
+	case autoReplenishTriggerBoth:
+		settings.TriggerMode = autoReplenishTriggerBoth
+	default:
+		settings.ReplenishOnSchedule = true
+		settings.ReplenishOnETA = false
+		settings.TriggerMode = autoReplenishTriggerSchedule
 	}
 }
 
@@ -306,7 +356,7 @@ func normalizeAutoReplenishSettingsLegacy(input CustomerAutoReplenishSettings, n
 	if settings.LowWatermark < 0 || settings.LowWatermark > 1000 {
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
-	if settings.ReplenishLimit < 1 || settings.ReplenishLimit > 500 {
+	if settings.ReplenishLimit < 1 || settings.ReplenishLimit > customerOrderQuantityMax {
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
 	if settings.ForecastLeadMinutes < 1 || settings.ForecastLeadMinutes > 1440 {
@@ -315,7 +365,7 @@ func normalizeAutoReplenishSettingsLegacy(input CustomerAutoReplenishSettings, n
 	if settings.ScheduleIntervalMinutes < 5 || settings.ScheduleIntervalMinutes > 10080 {
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
-	if settings.ScheduleQuantity < 1 || settings.ScheduleQuantity > 500 {
+	if settings.ScheduleQuantity < 1 || settings.ScheduleQuantity > customerOrderQuantityMax {
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
 	if settings.PollIntervalSeconds < 5 || settings.PollIntervalSeconds > 3600 {

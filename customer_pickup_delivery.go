@@ -91,6 +91,42 @@ func strictSub2Envelope(raw json.RawMessage) error {
 	return nil
 }
 
+// rewriteSub2DocumentAccountType rewrites each account's top-level "type" for
+// client Sub2 downloads. Factory/shelf artifacts may use "codex"; Sub2 import
+// only accepts "oauth".
+func rewriteSub2DocumentAccountType(payload []byte, accountType string) ([]byte, error) {
+	accountType = strings.ToLower(strings.TrimSpace(accountType))
+	if accountType == "" {
+		accountType = "oauth"
+	}
+	var document Sub2Document
+	if len(payload) == 0 || !json.Valid(payload) || json.Unmarshal(payload, &document) != nil {
+		return nil, ErrPickupArtifact
+	}
+	rewritten := make([]json.RawMessage, 0, len(document.Accounts))
+	for _, raw := range document.Accounts {
+		var root map[string]any
+		if !json.Valid(raw) || json.Unmarshal(raw, &root) != nil {
+			return nil, ErrPickupArtifact
+		}
+		root["type"] = accountType
+		encoded, err := json.Marshal(root)
+		if err != nil {
+			return nil, fmt.Errorf("rewrite Sub2 account type: %w", err)
+		}
+		rewritten = append(rewritten, encoded)
+	}
+	document.Accounts = rewritten
+	if document.Proxies == nil {
+		document.Proxies = []any{}
+	}
+	out, err := json.Marshal(document)
+	if err != nil {
+		return nil, fmt.Errorf("encode rewritten Sub2 document: %w", err)
+	}
+	return out, nil
+}
+
 func normalizePickupSub2Artifact(raw json.RawMessage, fallbackExportedAt time.Time) (Sub2Document, []byte, error) {
 	var document Sub2Document
 	if len(raw) == 0 || !json.Valid(raw) {
@@ -374,7 +410,13 @@ func (repository *CustomerRepository) DownloadPickupArtifact(ctx context.Context
 		if err != nil {
 			return "", "", nil, err
 		}
-		return "sub2-" + delivery.PublicOrderID + ".json", "application/json; charset=utf-8", delivery.Payload, nil
+		// Sub2 admin import rejects type=codex ("account type is invalid: codex").
+		// Shelf/upload may store codex; customer Sub2 downloads must emit oauth.
+		payload, err := rewriteSub2DocumentAccountType(delivery.Payload, "oauth")
+		if err != nil {
+			return "", "", nil, err
+		}
+		return "sub2-" + delivery.PublicOrderID + ".json", "application/json; charset=utf-8", payload, nil
 	}
 	delivery, err := repository.loadPickupSub2Delivery(ctx, principal, publicID, true, true)
 	if err != nil {

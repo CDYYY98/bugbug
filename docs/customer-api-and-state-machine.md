@@ -272,23 +272,26 @@ charged_fen + released_fen = quoted_total_fen
 策略字段范围：
 
 ```text
-low_watermark: 0–1000
-replenish_limit: 1–500
+trigger_mode: schedule | watermark   # 门户单选；也会同步 replenish_on_schedule / replenish_on_eta
+low_watermark: 0–999                 # 仅水位补齐模式必用
+target_watermark: 1–3000             # 水位模式必须 > low_watermark
+replenish_limit / schedule_quantity: 1–3000
 forecast_lead_minutes: 1–1440
-schedule_interval_minutes: 5–10080
-schedule_quantity: 1–500
+schedule_interval_minutes: 5–10080   # 定时模式：默认 50 分钟补一轮
 poll_interval_seconds: 5–3600
 ```
 
 启用时必须：
 
 - 选择已启用 `product_code`
-- 至少开启 `replenish_on_eta` 或 `replenish_on_schedule` 之一
+- 选择触发模式：`trigger_mode=schedule`（定时触发）或 `trigger_mode=watermark`（水位补齐）
+- 兼容旧客户端：仍可直接传 `replenish_on_eta` / `replenish_on_schedule`；两者都开时回读为 `trigger_mode=both`
 
 `execution_mode` 支持 `shadow` 与 `live`：
 
 - `shadow`：只评估并记录条件，不建单、不锁款、不访问 Hub。
-- `live`：必须绑定已启用实时推送的 Hub，配置 `target_watermark`、`cooldown_minutes`、`max_budget_fen`，并开启 `live_push`。
+- `live`：必须绑定已启用实时推送的 Hub，配置 `cooldown_minutes`、`max_budget_fen`，并开启 `live_push`。
+- 定时模式按 `schedule_interval_minutes` + `schedule_quantity` 补货，不强制水位差；水位模式按 `low_watermark` / `target_watermark` 补齐。
 - Hub 水位优先按 Sub2 `schedulable=true` 且有效期晚于 `forecast_lead_minutes` 的账号统计；字段缺失时退化为显式 `total` 并标记 approximate。
 - 触发后以组织级唯一 active run 防重，使用固定订单幂等键创建锁款订单；库存到位后自动履约并推送 Hub。
 - `uncertain` 不自动重试且阻止下一轮；`retryable` 只重试失败 item；成功或终态后从完成时间开始计算冷却。

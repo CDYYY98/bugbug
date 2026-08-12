@@ -7,6 +7,25 @@ import (
 	"time"
 )
 
+func TestRewriteSub2DocumentAccountTypeCodexToOAuth(t *testing.T) {
+	raw := []byte(`{"accounts":[{"name":"a@example.test","type":"codex","platform":"openai","credentials":{"email":"a@example.test","access_token":"tok"}}],"exported_at":"2026-08-12T00:00:00Z","proxies":[]}`)
+	out, err := rewriteSub2DocumentAccountType(raw, "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Accounts []struct {
+			Type string `json:"type"`
+		} `json:"accounts"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Accounts) != 1 || doc.Accounts[0].Type != "oauth" {
+		t.Fatalf("rewritten type = %#v, want oauth", doc.Accounts)
+	}
+}
+
 func TestNormalizePickupSub2ArtifactStripsOrderMetadata(t *testing.T) {
 	fallback := time.Date(2026, 7, 31, 10, 0, 0, 0, time.UTC)
 	raw := json.RawMessage(`{

@@ -88,10 +88,17 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		existing.ExpiryBucketStart = existingBucket
 		if immediate && existing.State != "completed" && existing.State != "cancelled" {
 			_ = tx.Rollback(ctx)
+			repository.beforeImmediatePickupTake()
 			takeResult, takeErr := repository.TakePickupOrder(ctx, principal, existing.PublicID, now)
 			if takeErr != nil {
-				if cancelErr := repository.cancelImmediatePickup(principal, existing.PublicID, now); cancelErr != nil {
+				compensated, cancelErr := repository.cancelImmediatePickup(principal, existing.PublicID, now)
+				if cancelErr != nil {
 					return CustomerPickupOrder{}, errors.Join(takeErr, cancelErr)
+				}
+				if compensated.State == "completed" {
+					compensated.Source = source
+					compensated.ExpiryBucketStart = bucket
+					return compensated, nil
 				}
 				if errors.Is(takeErr, ErrPickupNotReady) || errors.Is(takeErr, ErrPickupShelfStock) {
 					return CustomerPickupOrder{}, ErrPickupShelfStock
@@ -99,12 +106,21 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 				return CustomerPickupOrder{}, takeErr
 			}
 			if takeResult.Status != "completed" {
-				if cancelErr := repository.cancelImmediatePickup(principal, existing.PublicID, now); cancelErr != nil {
+				compensated, cancelErr := repository.cancelImmediatePickup(principal, existing.PublicID, now)
+				if cancelErr != nil {
 					return CustomerPickupOrder{}, errors.Join(ErrPickupShelfStock, cancelErr)
+				}
+				if compensated.State == "completed" {
+					compensated.Source = source
+					compensated.ExpiryBucketStart = bucket
+					return compensated, nil
 				}
 				return CustomerPickupOrder{}, ErrPickupShelfStock
 			}
 			return takeResult.Order, nil
+		}
+		if immediate && existing.State == "cancelled" {
+			return CustomerPickupOrder{}, ErrPickupShelfStock
 		}
 		return existing, nil
 	}
@@ -190,10 +206,17 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		if err := tx.Commit(ctx); err != nil {
 			return CustomerPickupOrder{}, fmt.Errorf("commit slot order: %w", err)
 		}
+		repository.beforeImmediatePickupTake()
 		takeResult, takeErr := repository.TakePickupOrder(ctx, principal, publicID, now)
 		if takeErr != nil {
-			if cancelErr := repository.cancelImmediatePickup(principal, publicID, now); cancelErr != nil {
+			compensated, cancelErr := repository.cancelImmediatePickup(principal, publicID, now)
+			if cancelErr != nil {
 				return CustomerPickupOrder{}, errors.Join(takeErr, cancelErr)
+			}
+			if compensated.State == "completed" {
+				compensated.Source = source
+				compensated.ExpiryBucketStart = bucket
+				return compensated, nil
 			}
 			if errors.Is(takeErr, ErrPickupNotReady) || errors.Is(takeErr, ErrPickupShelfStock) {
 				return CustomerPickupOrder{}, ErrPickupShelfStock
@@ -201,8 +224,14 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 			return CustomerPickupOrder{}, takeErr
 		}
 		if takeResult.Status != "completed" {
-			if cancelErr := repository.cancelImmediatePickup(principal, publicID, now); cancelErr != nil {
+			compensated, cancelErr := repository.cancelImmediatePickup(principal, publicID, now)
+			if cancelErr != nil {
 				return CustomerPickupOrder{}, errors.Join(ErrPickupShelfStock, cancelErr)
+			}
+			if compensated.State == "completed" {
+				compensated.Source = source
+				compensated.ExpiryBucketStart = bucket
+				return compensated, nil
 			}
 			return CustomerPickupOrder{}, ErrPickupShelfStock
 		}
@@ -218,11 +247,16 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 	return order, nil
 }
 
-func (repository *CustomerRepository) cancelImmediatePickup(principal CustomerPrincipal, publicID string, now time.Time) error {
+func (repository *CustomerRepository) cancelImmediatePickup(principal CustomerPrincipal, publicID string, now time.Time) (CustomerPickupOrder, error) {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := repository.CancelPickupOrder(cleanupCtx, principal, publicID, now)
-	return err
+	return repository.CancelPickupOrder(cleanupCtx, principal, publicID, now)
+}
+
+func (repository *CustomerRepository) beforeImmediatePickupTake() {
+	if repository != nil && repository.immediateBeforeTake != nil {
+		repository.immediateBeforeTake()
+	}
 }
 
 func (repository *CustomerRepository) CreatePickupOrder(ctx context.Context, principal CustomerPrincipal, productCode string, quantity int, idempotencyKey string, now time.Time) (CustomerPickupOrder, error) {

@@ -23,7 +23,7 @@ func TestLoadCustomerParallelDeliveryConfigDefaults(t *testing.T) {
 	}
 
 	cfg := loadCustomerParallelDeliveryConfig()
-	if !cfg.Enabled ||
+	if cfg.Enabled ||
 		cfg.AdmissionMaxWeight != defaultCustomerParallelDeliveryMaxWeight ||
 		cfg.AcquireTimeout != defaultCustomerParallelDeliveryAcquireTimeout ||
 		cfg.WorkerCount != defaultCustomerParallelDeliveryWorkerCount ||
@@ -109,6 +109,26 @@ func TestCustomerParallelDeliveryAdmission(t *testing.T) {
 		t.Fatalf("oversize acquire should consume full capacity: %v", err)
 	}
 	oversizeRelease()
+}
+
+func TestCustomerParallelDeliveryAdmissionSharedByRepositories(t *testing.T) {
+	t.Setenv("CODEXFLOW_PARALLEL_DELIVERY", "1")
+	t.Setenv("CODEXFLOW_PARALLEL_DELIVERY_MAX_WEIGHT", "1")
+	t.Setenv("CODEXFLOW_PARALLEL_DELIVERY_ACQUIRE_TIMEOUT", "10ms")
+	database := &SupplyPostgres{}
+	first := (&CustomerRepository{database: database}).parallelDeliveryRuntime()
+	second := (&CustomerRepository{database: database}).parallelDeliveryRuntime()
+	if first != second {
+		t.Fatal("repositories sharing one database must share delivery admission")
+	}
+	release, err := first.acquire(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err := second.acquire(context.Background(), 1); !errors.Is(err, errCustomerParallelDeliveryAdmissionTimeout) {
+		t.Fatalf("second repository acquire error=%v, want admission timeout", err)
+	}
 }
 
 func TestCustomerParallelDeliveryAdmissionDisabledAndLazy(t *testing.T) {

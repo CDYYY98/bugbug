@@ -13,7 +13,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-var errParallelDeliveryLeased = errors.New("parallel delivery batch is already leased")
+var (
+	errParallelDeliveryLeased                 = errors.New("parallel delivery batch is already leased")
+	errParallelDeliveryRetryPending           = errors.New("parallel delivery retry is not due")
+	errParallelDeliveryAllocationLeaseExpired = errors.New("parallel delivery allocation lease expired")
+)
 
 type parallelDeliveryBatch struct {
 	ID            string
@@ -101,6 +105,9 @@ func (repository *CustomerRepository) finishReservedParallelDelivery(ctx context
 	prepared, err := repository.prepareParallelDelivery(prepareCtx, batch, now)
 	cancelPrepare()
 	if err != nil {
+		if errors.Is(err, errParallelDeliveryRetryPending) {
+			return repository.loadParallelPendingTake(ctx, batch.Principal, batch.PublicOrderID)
+		}
 		if errors.Is(err, errParallelDeliveryLeased) {
 			return repository.waitParallelDelivery(ctx, batch.Principal, batch.PublicOrderID, batch.ID)
 		}
@@ -143,7 +150,6 @@ func isPermanentParallelDeliveryError(err error) bool {
 		"exceeds order quantity",
 		"no longer",
 		"is not capturable",
-		"not configured",
 	} {
 		if strings.Contains(message, marker) {
 			return true
@@ -152,12 +158,37 @@ func isPermanentParallelDeliveryError(err error) bool {
 	return false
 }
 
+func isPoisonedParallelDeliveryInventory(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"parallel delivery item count mismatch",
+		"parallel delivery snapshot is incomplete",
+		"parallel delivery credential version mismatch",
+		"parallel delivery has duplicate",
+		"parallel credential count mismatch",
+		"parallel credential fingerprint missing",
+		"parallel credential identity mismatch",
+		"render parallel sub2 bundle",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return strings.Contains(message, "load parallel credentials") &&
+		strings.Contains(message, "not found")
+}
+
 func (repository *CustomerRepository) transitionParallelDeliveryFailure(batch parallelDeliveryBatch, cause error, now time.Time) error {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if errors.Is(cause, ErrPickupBalance) || errors.Is(cause, ErrPickupReservationExpired) ||
 		isPermanentParallelDeliveryError(cause) {
-		if err := repository.releaseDeadParallelDelivery(cleanupCtx, batch, now); err != nil {
+		if err := repository.releaseDeadParallelDelivery(
+			cleanupCtx, batch, now, isPoisonedParallelDeliveryInventory(cause),
+		); err != nil {
 			return fmt.Errorf("release failed parallel delivery: %w", err)
 		}
 		if errors.Is(cause, ErrPickupReservationExpired) {
@@ -255,20 +286,20 @@ func (repository *CustomerRepository) reserveParallelDelivery(ctx context.Contex
 	var holdID, productCode, state, source string
 	var quantity, outstanding, billingBaseSeconds int
 	var unitPrice int64
-	var deadline time.Time
+	var deadline, databaseNow time.Time
 	var bucket *time.Time
 	err = tx.QueryRow(ctx, `
 		SELECT pickup.id, pickup.public_id, pickup.hold_id, product.code, product.name,
 		       pickup.quantity, pickup.outstanding_quantity, pickup.billing_base_seconds,
 		       pickup.unit_price_fen, pickup.state, pickup.source, pickup.reservation_expires_at,
-		       pickup.expiry_bucket_start
+		       pickup.expiry_bucket_start, clock_timestamp()
 		FROM customer_pickup_orders pickup
 		JOIN customer_products product ON product.id=pickup.product_id
 		WHERE pickup.public_id=$1 AND pickup.organization_id=$2
 		FOR UPDATE OF pickup`,
 		publicID, principal.OrganizationID).Scan(
 		&batch.OrderID, &batch.PublicOrderID, &holdID, &productCode, &batch.ProductName,
-		&quantity, &outstanding, &billingBaseSeconds, &unitPrice, &state, &source, &deadline, &bucket,
+		&quantity, &outstanding, &billingBaseSeconds, &unitPrice, &state, &source, &deadline, &bucket, &databaseNow,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return parallelDeliveryBatch{}, false, ErrPickupNotFound
@@ -288,7 +319,7 @@ func (repository *CustomerRepository) reserveParallelDelivery(ctx context.Contex
 	if err := tx.QueryRow(ctx, `SELECT state, expires_at FROM customer_wallet_holds WHERE id=$1 FOR UPDATE`, holdID).Scan(&holdState, &holdExpires); err != nil {
 		return parallelDeliveryBatch{}, false, fmt.Errorf("lock parallel hold: %w", err)
 	}
-	if !deadline.After(now) || !holdExpires.After(now) || holdState != "held" {
+	if !deadline.After(databaseNow) || !holdExpires.After(databaseNow) || holdState != "held" {
 		return parallelDeliveryBatch{}, false, ErrPickupReservationExpired
 	}
 	if state != "waiting_inventory" && state != "partial" && state != "ready" {
@@ -333,7 +364,7 @@ func (repository *CustomerRepository) reserveParallelDelivery(ctx context.Contex
 		}
 		selectionLimit += autoNeed
 	}
-	args := []any{productCode, minSellableDeadline(now)}
+	args := []any{productCode, minSellableDeadline(databaseNow)}
 	predicate := withDeadlinePlaceholder(sellableUnitPredicate, 2)
 	bucketFilter := ""
 	if bucket != nil {
@@ -372,7 +403,7 @@ func (repository *CustomerRepository) reserveParallelDelivery(ctx context.Contex
 			return parallelDeliveryBatch{}, false, err
 		}
 		item.Ordinal = len(batch.Items) + 1
-		item.Seconds = remainingBillableSeconds(item.ExpiresAt, now, billingBaseSeconds)
+		item.Seconds = remainingBillableSeconds(item.ExpiresAt, databaseNow, billingBaseSeconds)
 		item.ChargedFen = proratedChargeFen(unitPrice, item.Seconds, billingBaseSeconds)
 		batch.Items = append(batch.Items, item)
 	}
@@ -405,7 +436,7 @@ func (repository *CustomerRepository) reserveParallelDelivery(ctx context.Contex
 			id,public_id,commerce_order_id,requested_quantity,state,reserved_at,next_attempt_at,
 			attempt_count,created_at,updated_at)
 		VALUES($1,$2,$3,$4,'reserved',$5,$5,0,$5,$5)`,
-		batch.ID, batch.PublicID, batch.OrderID, batch.Requested, now); err != nil {
+		batch.ID, batch.PublicID, batch.OrderID, batch.Requested, databaseNow); err != nil {
 		return parallelDeliveryBatch{}, false, fmt.Errorf("create parallel batch: %w", err)
 	}
 	unitIDs := make([]string, len(batch.Items))
@@ -424,9 +455,9 @@ func (repository *CustomerRepository) reserveParallelDelivery(ctx context.Contex
 		unitIDs[index] = item.UnitID
 		itemRows[index] = []any{
 			item.ID, batch.ID, item.Ordinal, item.UnitID, "reserved", item.Seconds, item.ChargedFen,
-			item.IdentityID, item.WorkspaceID, item.Email, item.SecretRef, item.Fingerprint, item.ExpiresAt, now, now,
+			item.IdentityID, item.WorkspaceID, item.Email, item.SecretRef, item.Fingerprint, item.ExpiresAt, databaseNow, databaseNow,
 		}
-		allocationRows[index] = []any{allocationID, item.UnitID, item.ID, "active", now.Add(leaseDuration), now}
+		allocationRows[index] = []any{allocationID, item.UnitID, item.ID, "active", databaseNow.Add(leaseDuration), databaseNow}
 	}
 	copied, err := tx.CopyFrom(ctx, pgx.Identifier{"supply_delivery_items"}, []string{
 		"id", "batch_id", "ordinal", "supply_unit_id", "state", "effective_seconds", "charged_fen",
@@ -450,11 +481,11 @@ func (repository *CustomerRepository) reserveParallelDelivery(ctx context.Contex
 	}
 	command, err := tx.Exec(ctx, `
 		UPDATE supply_units SET status='reserved',updated_at=$2,version=version+1
-		WHERE id=ANY($1::uuid[]) AND status='ready'`, unitIDs, now)
+		WHERE id=ANY($1::uuid[]) AND status='ready'`, unitIDs, databaseNow)
 	if err != nil || command.RowsAffected() != int64(len(unitIDs)) {
 		return parallelDeliveryBatch{}, false, fmt.Errorf("reserve parallel units: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE customer_pickup_orders SET delivery_batch_id=$2,updated_at=$3 WHERE id=$1`, batch.OrderID, batch.ID, now); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE customer_pickup_orders SET delivery_batch_id=$2,updated_at=$3 WHERE id=$1`, batch.OrderID, batch.ID, databaseNow); err != nil {
 		return parallelDeliveryBatch{}, false, fmt.Errorf("link parallel batch: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -471,19 +502,73 @@ func (repository *CustomerRepository) prepareParallelDelivery(ctx context.Contex
 		return preparedParallelDelivery{Batch: batch}, errors.New("sub2 credential store is not configured")
 	}
 	leaseDuration := repository.parallelDeliveryRuntime().cfg.Lease
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return preparedParallelDelivery{}, fmt.Errorf("begin parallel preparation claim: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var version int64
-	err := repository.database.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE supply_delivery_batches
-		SET state='preparing', lease_until=$2, attempt_count=attempt_count+1,
-		    error_code=NULL,error_message=NULL,updated_at=$3,version=version+1
-		WHERE id=$1 AND state IN ('reserved','retryable','preparing')
-		  AND (lease_until IS NULL OR lease_until < $3 OR state <> 'preparing')
-		RETURNING version`, batch.ID, now.Add(leaseDuration), now).Scan(&version)
+		SET state='preparing', lease_until=clock_timestamp()+$2::interval,
+		    attempt_count=attempt_count+1,error_code=NULL,error_message=NULL,
+		    updated_at=clock_timestamp(),version=version+1
+		WHERE id=$1
+		  AND (
+		      state='reserved'
+		      OR (state='retryable' AND next_attempt_at <= clock_timestamp())
+		      OR (state='preparing' AND lease_until < clock_timestamp())
+		  )
+		RETURNING version`, batch.ID, leaseDuration.String()).Scan(&version)
 	if errors.Is(err, pgx.ErrNoRows) {
+		var state string
+		var nextAttempt *time.Time
+		if inspectErr := tx.QueryRow(ctx, `
+			SELECT state,next_attempt_at
+			FROM supply_delivery_batches
+			WHERE id=$1`, batch.ID).Scan(&state, &nextAttempt); inspectErr != nil {
+			return preparedParallelDelivery{}, errParallelDeliveryLeased
+		}
+		if state == "retryable" && nextAttempt != nil {
+			var due bool
+			if inspectErr := tx.QueryRow(ctx, `SELECT $1 <= clock_timestamp()`, *nextAttempt).Scan(&due); inspectErr == nil && !due {
+				return preparedParallelDelivery{}, errParallelDeliveryRetryPending
+			}
+		}
 		return preparedParallelDelivery{}, errParallelDeliveryLeased
 	}
 	if err != nil {
 		return preparedParallelDelivery{}, fmt.Errorf("claim parallel preparation: %w", err)
+	}
+	var validAllocationLeases int
+	err = tx.QueryRow(ctx, `
+		WITH renewed AS (
+			UPDATE supply_allocations allocation
+			SET lease_until=clock_timestamp()+$2::interval,version=allocation.version+1
+			FROM supply_delivery_items item
+			WHERE item.batch_id=$1 AND allocation.delivery_item_id=item.id
+			  AND allocation.state='active'
+			  AND allocation.lease_until < clock_timestamp()+$3::interval
+			RETURNING allocation.id
+		)
+		SELECT
+			(SELECT count(*) FROM renewed) +
+			(SELECT count(*)
+			 FROM supply_allocations allocation
+			 JOIN supply_delivery_items item ON item.id=allocation.delivery_item_id
+			 WHERE item.batch_id=$1 AND allocation.state='active'
+			   AND allocation.lease_until >= clock_timestamp()+$3::interval)`,
+		batch.ID, leaseDuration.String(),
+		repository.parallelDeliveryRuntime().cfg.PrepareTimeout.String(),
+	).Scan(&validAllocationLeases)
+	if err != nil {
+		return preparedParallelDelivery{}, fmt.Errorf("renew parallel allocation leases: %w", err)
+	}
+	if validAllocationLeases != batch.Requested {
+		return preparedParallelDelivery{}, errors.New("parallel allocation lease renewal count mismatch")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return preparedParallelDelivery{}, fmt.Errorf("commit parallel preparation claim: %w", err)
 	}
 	batch.Version = version
 	rows, err := repository.database.pool.Query(ctx, `
@@ -623,21 +708,68 @@ func (repository *CustomerRepository) finaliseParallelDelivery(ctx context.Conte
 		&requestedBy, &createdAt, &deadline, &completedAt, &databaseNow); err != nil {
 		return CustomerPickupTakeResult{}, fmt.Errorf("lock parallel order: %w", err)
 	}
-	if orderState == "completed" {
-		_ = tx.Rollback(ctx)
-		return repository.loadCompletedParallelTake(ctx, batch.Principal, batch.PublicOrderID)
-	}
+	now = databaseNow
 	var state string
 	var version int64
-	if err := tx.QueryRow(ctx, `SELECT state,version FROM supply_delivery_batches WHERE id=$1 FOR UPDATE`, batch.ID).Scan(&state, &version); err != nil {
+	var batchLeaseUntil *time.Time
+	if err := tx.QueryRow(ctx, `SELECT state,version,lease_until FROM supply_delivery_batches WHERE id=$1 FOR UPDATE`, batch.ID).Scan(&state, &version, &batchLeaseUntil); err != nil {
 		return CustomerPickupTakeResult{}, fmt.Errorf("lock parallel batch: %w", err)
 	}
 	if state == "completed" {
 		_ = tx.Rollback(ctx)
 		return repository.loadCompletedParallelTake(ctx, batch.Principal, batch.PublicOrderID)
 	}
+	if orderState == "completed" {
+		if state != "reserved" && state != "preparing" && state != "retryable" {
+			return CustomerPickupTakeResult{}, errors.New("parallel delivery batch changed before completed-order cleanup")
+		}
+		if version != batch.Version {
+			return CustomerPickupTakeResult{}, errors.New("parallel delivery batch changed before completed-order cleanup")
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE supply_units unit SET status='ready',updated_at=$2,version=unit.version+1
+			FROM supply_delivery_items item
+			WHERE item.batch_id=$1 AND item.supply_unit_id=unit.id AND unit.status='reserved'`,
+			batch.ID, databaseNow); err != nil {
+			return CustomerPickupTakeResult{}, fmt.Errorf("release completed-order parallel units: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE supply_allocations allocation
+			SET state='released',released_at=$2,version=allocation.version+1
+			FROM supply_delivery_items item
+			WHERE item.batch_id=$1 AND allocation.delivery_item_id=item.id
+			  AND allocation.state='active'`, batch.ID, databaseNow); err != nil {
+			return CustomerPickupTakeResult{}, fmt.Errorf("release completed-order parallel allocations: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE supply_delivery_items
+			SET state='cancelled',updated_at=$2
+			WHERE batch_id=$1 AND state IN ('reserved','prepared')`, batch.ID, databaseNow); err != nil {
+			return CustomerPickupTakeResult{}, fmt.Errorf("cancel completed-order parallel items: %w", err)
+		}
+		command, err := tx.Exec(ctx, `
+			UPDATE supply_delivery_batches
+			SET state='cancelled',lease_until=NULL,next_attempt_at=NULL,
+			    error_code='order_completed',error_message='order completed by another delivery',
+			    updated_at=$2,version=version+1
+			WHERE id=$1 AND version=$3 AND state IN ('reserved','preparing','retryable')`,
+			batch.ID, databaseNow, batch.Version)
+		if err != nil {
+			return CustomerPickupTakeResult{}, fmt.Errorf("cancel completed-order parallel batch: %w", err)
+		}
+		if command.RowsAffected() != 1 {
+			return CustomerPickupTakeResult{}, errors.New("parallel completed-order cleanup CAS failed")
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return CustomerPickupTakeResult{}, fmt.Errorf("commit completed-order parallel cleanup: %w", err)
+		}
+		return repository.loadCompletedParallelTake(ctx, batch.Principal, batch.PublicOrderID)
+	}
 	if state != "preparing" || version != batch.Version {
 		return CustomerPickupTakeResult{}, errors.New("parallel delivery batch changed before finalise")
+	}
+	if batchLeaseUntil == nil || !batchLeaseUntil.After(databaseNow) {
+		return CustomerPickupTakeResult{}, errors.New("parallel delivery batch lease expired before finalise")
 	}
 	if !deadline.After(databaseNow) || (orderState != "waiting_inventory" && orderState != "partial" && orderState != "ready") {
 		return CustomerPickupTakeResult{}, ErrPickupReservationExpired
@@ -664,7 +796,8 @@ func (repository *CustomerRepository) finaliseParallelDelivery(ctx context.Conte
 	unitIDs := make([]string, len(batch.Items))
 	var waveCharged int64
 	rows, err := tx.Query(ctx, `
-		SELECT item.id,item.supply_unit_id,item.ordinal,item.charged_fen,item.state,unit.status,allocation.state
+		SELECT item.id,item.supply_unit_id,item.ordinal,item.charged_fen,item.state,unit.status,
+		       allocation.state,allocation.lease_until
 		FROM supply_delivery_items item
 		JOIN supply_units unit ON unit.id=item.supply_unit_id
 		JOIN supply_allocations allocation ON allocation.delivery_item_id=item.id
@@ -676,11 +809,16 @@ func (repository *CustomerRepository) finaliseParallelDelivery(ctx context.Conte
 	index := 0
 	for rows.Next() {
 		var itemID, unitID, itemState, unitState, allocationState string
+		var allocationLeaseUntil time.Time
 		var ordinal int
 		var itemCharge int64
-		if err := rows.Scan(&itemID, &unitID, &ordinal, &itemCharge, &itemState, &unitState, &allocationState); err != nil {
+		if err := rows.Scan(&itemID, &unitID, &ordinal, &itemCharge, &itemState, &unitState, &allocationState, &allocationLeaseUntil); err != nil {
 			rows.Close()
 			return CustomerPickupTakeResult{}, err
+		}
+		if !allocationLeaseUntil.After(databaseNow) {
+			rows.Close()
+			return CustomerPickupTakeResult{}, errParallelDeliveryAllocationLeaseExpired
 		}
 		if index >= len(batch.Items) || itemID != batch.Items[index].ID || ordinal != index+1 ||
 			itemState != "reserved" || unitState != "reserved" || allocationState != "active" ||
@@ -817,7 +955,10 @@ func (repository *CustomerRepository) finaliseParallelDelivery(ctx context.Conte
 		    lease_until=NULL,next_attempt_at=NULL,
 		    error_code=NULL,error_message=NULL,updated_at=$2,version=version+1
 		WHERE id=$1 AND state='preparing' AND version=$4`, batch.ID, now, waveOrdinal, batch.Version)
-	if err != nil || command.RowsAffected() != 1 {
+	if err != nil {
+		return CustomerPickupTakeResult{}, fmt.Errorf("complete parallel batch: %w", err)
+	}
+	if command.RowsAffected() != 1 {
 		return CustomerPickupTakeResult{}, errors.New("parallel batch completion CAS failed")
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -846,7 +987,7 @@ func (repository *CustomerRepository) markParallelDeliveryRetryable(ctx context.
 		return err
 	}
 	if attempts >= cfg.MaxAttempts {
-		return repository.releaseDeadParallelDelivery(ctx, batch, now)
+		return repository.releaseDeadParallelDelivery(ctx, batch, now, false)
 	}
 	backoff := cfg.RetryBase * time.Duration(1<<min(attempts, 20))
 	if backoff > cfg.RetryMax {
@@ -858,10 +999,11 @@ func (repository *CustomerRepository) markParallelDeliveryRetryable(ctx context.
 	}
 	command, err := repository.database.pool.Exec(ctx, `
 		UPDATE supply_delivery_batches
-		SET state='retryable',lease_until=NULL,next_attempt_at=$2,error_code=$3,
-		    error_message='credential preparation failed',updated_at=$4,version=version+1
-		WHERE id=$1 AND state='preparing' AND version=$5`,
-		batch.ID, now.Add(backoff), code, now, batch.Version)
+		SET state='retryable',lease_until=NULL,
+		    next_attempt_at=clock_timestamp()+$2::interval,error_code=$3,
+		    error_message='credential preparation failed',updated_at=clock_timestamp(),version=version+1
+		WHERE id=$1 AND state='preparing' AND version=$4`,
+		batch.ID, backoff.String(), code, batch.Version)
 	if err != nil {
 		return err
 	}
@@ -871,7 +1013,7 @@ func (repository *CustomerRepository) markParallelDeliveryRetryable(ctx context.
 	return nil
 }
 
-func (repository *CustomerRepository) releaseDeadParallelDelivery(ctx context.Context, batch parallelDeliveryBatch, now time.Time) error {
+func (repository *CustomerRepository) releaseDeadParallelDelivery(ctx context.Context, batch parallelDeliveryBatch, now time.Time, quarantine bool) error {
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
@@ -895,10 +1037,19 @@ func (repository *CustomerRepository) releaseDeadParallelDelivery(ctx context.Co
 	if batch.Version > 0 && batchVersion != batch.Version {
 		return errors.New("parallel delivery dead transition CAS failed")
 	}
+	unitStatus := "ready"
+	errorCode := "attempts_exhausted"
+	errorMessage := "credential preparation retries exhausted"
+	if quarantine {
+		unitStatus = "quarantined"
+		errorCode = "credential_integrity_failed"
+		errorMessage = "credential integrity validation failed; inventory quarantined"
+	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE supply_units unit SET status='ready',updated_at=$2,version=unit.version+1
+		UPDATE supply_units unit SET status=$3,updated_at=$2,version=unit.version+1
 		FROM supply_delivery_items item
-		WHERE item.batch_id=$1 AND item.supply_unit_id=unit.id AND unit.status='reserved'`, batch.ID, now); err != nil {
+		WHERE item.batch_id=$1 AND item.supply_unit_id=unit.id AND unit.status='reserved'`,
+		batch.ID, now, unitStatus); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -913,9 +1064,10 @@ func (repository *CustomerRepository) releaseDeadParallelDelivery(ctx context.Co
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE supply_delivery_batches
-		SET state='dead',lease_until=NULL,next_attempt_at=NULL,error_code='attempts_exhausted',
-		    error_message='credential preparation retries exhausted',updated_at=$2,version=version+1
-		WHERE id=$1 AND version=$3 AND state IN ('reserved','preparing','retryable')`, batch.ID, now, batchVersion); err != nil {
+		SET state='dead',lease_until=NULL,next_attempt_at=NULL,error_code=$4,
+		    error_message=$5,updated_at=$2,version=version+1
+		WHERE id=$1 AND version=$3 AND state IN ('reserved','preparing','retryable')`,
+		batch.ID, now, batchVersion, errorCode, errorMessage); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -991,10 +1143,10 @@ func (repository *CustomerRepository) RecoverParallelDeliveries(ctx context.Cont
 		JOIN customer_organizations organization ON organization.id=pickup.organization_id
 		JOIN customer_users customer ON customer.id=pickup.requested_by_user_id
 		WHERE batch.state IN ('reserved','retryable','preparing')
-		  AND COALESCE(batch.next_attempt_at,batch.created_at) <= $1
-		  AND (batch.lease_until IS NULL OR batch.lease_until < $1)
-		ORDER BY COALESCE(batch.next_attempt_at,batch.created_at),batch.created_at
-		FOR UPDATE OF batch SKIP LOCKED LIMIT $2`, now, limit)
+		  AND batch.next_attempt_at <= clock_timestamp()
+		  AND (batch.lease_until IS NULL OR batch.lease_until < clock_timestamp())
+		ORDER BY batch.next_attempt_at,batch.created_at
+		FOR UPDATE OF batch SKIP LOCKED LIMIT $1`, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -1039,7 +1191,8 @@ func (repository *CustomerRepository) RecoverParallelDeliveries(ctx context.Cont
 		}
 		release()
 		if prepareErr != nil {
-			if errors.Is(prepareErr, errParallelDeliveryLeased) {
+			if errors.Is(prepareErr, errParallelDeliveryLeased) ||
+				errors.Is(prepareErr, errParallelDeliveryRetryPending) {
 				continue
 			}
 			retryBatch := prepared.Batch

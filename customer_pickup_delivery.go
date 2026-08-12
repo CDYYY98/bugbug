@@ -464,6 +464,50 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 
 func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliveryItem) string {
 	hubType := strings.ToLower(strings.TrimSpace(config.HubType))
+	baseURL, err := normalizeHubBaseURL(config.BaseURL)
+	if err != nil {
+		baseURL = strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
+	}
+	apiKeyFingerprint := sha256Hex([]byte(strings.TrimSpace(config.APIKey)))
+	if hubType == "cpa" {
+		payload, _ := json.Marshal(struct {
+			HubType           string          `json:"hub_type"`
+			BaseURL           string          `json:"base_url"`
+			APIKeyFingerprint string          `json:"api_key_fingerprint"`
+			Account           json.RawMessage `json:"account"`
+			Filename          string          `json:"filename"`
+		}{hubType, baseURL, apiKeyFingerprint, item.CPAAuthFile, cpaFilename(item.CPAAuthFile, item)})
+		return sha256Hex(payload)
+	}
+	groups := append([]int(nil), config.GroupIDs...)
+	sort.Ints(groups)
+	accountConcurrency := config.AccountConcurrency
+	if accountConcurrency < 1 {
+		accountConcurrency = 20
+	}
+	content, err := flattenSub2AccountForImport(item.Sub2Account, item)
+	if err != nil {
+		content = string(item.Sub2Account)
+	}
+	payload, _ := json.Marshal(struct {
+		HubType            string `json:"hub_type"`
+		BaseURL            string `json:"base_url"`
+		APIKeyFingerprint  string `json:"api_key_fingerprint"`
+		Contract           string `json:"contract"`
+		Content            string `json:"content"`
+		Name               string `json:"name"`
+		Groups             []int  `json:"groups,omitempty"`
+		AccountConcurrency int    `json:"account_concurrency,omitempty"`
+		UpdateExisting     bool   `json:"update_existing,omitempty"`
+	}{hubType, baseURL, apiKeyFingerprint, sub2ImportContractVersion, content, sub2ImportName(item.Sub2Account, item), groups, accountConcurrency, config.UpdateExisting})
+	return sha256Hex(payload)
+}
+
+// pickupPushLegacyRequestDigest recognizes operations created before destination
+// identity was added to the digest. A successful compatibility claim rewrites
+// the row to the current digest before any external retry.
+func pickupPushLegacyRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliveryItem) string {
+	hubType := strings.ToLower(strings.TrimSpace(config.HubType))
 	if hubType == "cpa" {
 		payload, _ := json.Marshal(struct {
 			HubType string          `json:"hub_type"`
@@ -485,7 +529,11 @@ func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliver
 		Groups             []int  `json:"groups,omitempty"`
 		AccountConcurrency int    `json:"account_concurrency,omitempty"`
 		UpdateExisting     bool   `json:"update_existing,omitempty"`
-	}{hubType, sub2ImportContractVersion, content, sub2ImportName(item.Sub2Account, item), groups, config.AccountConcurrency, config.UpdateExisting})
+	}{
+		hubType, sub2ImportContractVersion, content,
+		sub2ImportName(item.Sub2Account, item), groups,
+		config.AccountConcurrency, config.UpdateExisting,
+	})
 	return sha256Hex(payload)
 }
 
@@ -494,6 +542,24 @@ func pickupPushIdempotencyKey(config CustomerHubAdapterConfig, orderID, itemID s
 		return VersionedSupplyImportIdempotencyKey(sub2ImportContractVersion, orderID, itemID)
 	}
 	return SupplyImportIdempotencyKey(orderID, itemID)
+}
+
+type pickupPushGenerationAction uint8
+
+const (
+	pickupPushGenerationCompatible pickupPushGenerationAction = iota
+	pickupPushGenerationPreserveSucceeded
+	pickupPushGenerationFailClosed
+)
+
+func pickupPushGenerationCompatibility(state, existingDigest, requestDigest, legacyDigest string) pickupPushGenerationAction {
+	if existingDigest == requestDigest || existingDigest == legacyDigest {
+		return pickupPushGenerationCompatible
+	}
+	if state == string(supplyOperationSucceeded) {
+		return pickupPushGenerationPreserveSucceeded
+	}
+	return pickupPushGenerationFailClosed
 }
 
 func preparePickupDeliveryForHub(delivery *pickupSub2Delivery, hubType string, now time.Time) error {
@@ -564,7 +630,13 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 		if err != nil {
 			return nil, 0, fmt.Errorf("load pickup push operation: %w", err)
 		}
-		if existingDigest != digest {
+		switch pickupPushGenerationCompatibility(
+			state, existingDigest, digest, pickupPushLegacyRequestDigest(config, item),
+		) {
+		case pickupPushGenerationPreserveSucceeded:
+			skipped++
+			continue
+		case pickupPushGenerationFailClosed:
 			redacted, _ := json.Marshal(map[string]string{"reason": "request_digest_changed"})
 			if _, err := tx.Exec(ctx, `UPDATE supply_adapter_operations SET state='uncertain', result_redacted=$2, updated_at=$3 WHERE id=$1`, operationID, redacted, now.UTC()); err != nil {
 				return nil, 0, err
@@ -595,7 +667,11 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			skipped++
 			continue
 		case string(supplyOperationRetryable), "queued", "cancelled":
-			if _, err := tx.Exec(ctx, `UPDATE supply_adapter_operations SET state='running', attempt=$2, result_redacted='{}'::jsonb, updated_at=$3 WHERE id=$1`, operationID, attempt+1, now.UTC()); err != nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE supply_adapter_operations
+				SET state='running',attempt=$2,request_digest=$3,
+				    result_redacted='{}'::jsonb,updated_at=$4
+				WHERE id=$1`, operationID, attempt+1, digest, now.UTC()); err != nil {
 				return nil, 0, err
 			}
 			claims = append(claims, pickupPushClaim{OperationID: operationID, Item: item})

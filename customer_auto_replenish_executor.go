@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -16,6 +17,18 @@ const (
 	autoReplenishRetryBase   = 10 * time.Second
 	autoReplenishBatchLimit  = 50
 )
+
+var ErrAutoReplenishLeaseLost = errors.New("auto-replenish run lease lost")
+
+func requireAutoReplenishRunLease(command pgconn.CommandTag, err error) error {
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrAutoReplenishLeaseLost
+	}
+	return nil
+}
 
 func autoReplenishRunStateActive(state string) bool {
 	switch state {
@@ -152,6 +165,7 @@ type CustomerAutoReplenishRun struct {
 
 	InternalID      string            `json:"-"`
 	SettingsVersion int64             `json:"-"`
+	RunVersion      int64             `json:"-"`
 	AutoPush        bool              `json:"-"`
 	Principal       CustomerPrincipal `json:"-"`
 }
@@ -211,7 +225,9 @@ func (repository *CustomerRepository) ProcessAutoReplenishRound(ctx context.Cont
 	if limit < 1 || limit > autoReplenishBatchLimit {
 		limit = autoReplenishBatchLimit
 	}
-	now = now.UTC()
+	if err := repository.database.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return 0, err
+	}
 	policies, err := repository.claimDueAutoReplenishPolicies(ctx, now, limit)
 	if err != nil {
 		return 0, err
@@ -454,7 +470,8 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 		       run.hub_available_before, run.requested_quantity, run.quoted_total_fen,
 		       run.max_budget_fen, run.auto_push_enabled,
 		       COALESCE(run.pickup_order_public_id, ''), run.state, run.attempt_count,
-		       run.next_attempt_at, run.last_error, run.created_at, run.updated_at, run.completed_at
+		       run.run_version, run.next_attempt_at, run.last_error,
+		       run.created_at, run.updated_at, run.completed_at
 		FROM customer_auto_replenish_runs run
 		JOIN customer_organizations organization ON organization.id = run.organization_id
 		JOIN customer_hub_connections hub ON hub.id = run.hub_connection_id
@@ -464,10 +481,10 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 			ORDER BY created_at, id LIMIT 1
 		) user_account ON TRUE
 		WHERE run.state IN ('queued','ordering','waiting_inventory','pushing','retryable','blocked_hub')
-		  AND run.next_attempt_at IS NOT NULL AND run.next_attempt_at <= $1
+		  AND run.next_attempt_at IS NOT NULL AND run.next_attempt_at <= clock_timestamp()
 		ORDER BY run.next_attempt_at, run.created_at
 		FOR UPDATE OF run SKIP LOCKED
-		LIMIT $2`, now, limit)
+		LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -483,8 +500,8 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 			&run.HubID, &run.ProductCode, &run.TriggerReason, &run.HubAvailable,
 			&run.RequestedQuantity, &run.QuotedTotalFen, &run.MaxBudgetFen,
 			&run.AutoPush, &run.PickupOrderID, &run.State, &run.AttemptCount,
-			&run.NextAttemptAt, &run.LastError, &run.CreatedAt, &run.UpdatedAt,
-			&run.CompletedAt,
+			&run.RunVersion, &run.NextAttemptAt, &run.LastError, &run.CreatedAt,
+			&run.UpdatedAt, &run.CompletedAt,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -501,14 +518,17 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 		return nil, err
 	}
 	rows.Close()
-	leaseUntil := now.Add(autoReplenishWorkerLease)
 	for index := range runs {
 		runs[index].AttemptCount++
-		if _, err := tx.Exec(ctx, `
+		if err := tx.QueryRow(ctx, `
 			UPDATE customer_auto_replenish_runs
-			SET state=$2, attempt_count=attempt_count+1, next_attempt_at=$3,
-			    updated_at=$4
-			WHERE id=$1`, runs[index].InternalID, runs[index].State, leaseUntil, now); err != nil {
+			SET state=$2, attempt_count=attempt_count+1,
+			    next_attempt_at=clock_timestamp()+$3::interval,
+			    updated_at=clock_timestamp(), run_version=run_version+1
+			WHERE id=$1
+			RETURNING run_version`,
+			runs[index].InternalID, runs[index].State, autoReplenishWorkerLease.String(),
+		).Scan(&runs[index].RunVersion); err != nil {
 			return nil, err
 		}
 	}
@@ -519,6 +539,12 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 }
 
 func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, now time.Time, client *http.Client) error {
+	if err := repository.ensureAutoReplenishRunLease(ctx, run); err != nil {
+		return err
+	}
+	if err := repository.database.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return err
+	}
 	switch run.State {
 	case "ordering":
 		order, err := repository.CreatePickupOrderEx(ctx, run.Principal, CreatePickupOrderInput{
@@ -542,11 +568,13 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			return err
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		if _, err = tx.Exec(ctx, `
+		command, err := tx.Exec(ctx, `
 			UPDATE customer_auto_replenish_runs
 			SET pickup_order_public_id=$2, state='waiting_inventory', next_attempt_at=$3,
 			    last_error='', updated_at=$3
-			WHERE id=$1`, run.InternalID, order.PublicID, now); err != nil {
+			WHERE id=$1 AND run_version=$4`,
+			run.InternalID, order.PublicID, now, run.RunVersion)
+		if err := requireAutoReplenishRunLease(command, err); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `
@@ -569,25 +597,27 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			if !run.AutoPush {
 				return repository.finishAutoReplenishRun(ctx, run, "failed", "自动推送未启用", now)
 			}
-			_, err := repository.database.pool.Exec(ctx, `
+			command, err := repository.database.pool.Exec(ctx, `
 				UPDATE customer_auto_replenish_runs
 				SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2
-				WHERE id=$1`, run.InternalID, now)
-			return err
+				WHERE id=$1 AND run_version=$3`, run.InternalID, now, run.RunVersion)
+			return requireAutoReplenishRunLease(command, err)
 		case "cancelled":
 			return repository.finishAutoReplenishRun(ctx, run, "cancelled", "订单保留期已结束，锁款已释放", now)
 		case "partial", "waiting_inventory", "ready":
-			_, err := repository.database.pool.Exec(ctx, `
+			command, err := repository.database.pool.Exec(ctx, `
 				UPDATE customer_auto_replenish_runs
 				SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
-				WHERE id=$1`, run.InternalID, now.Add(pickupFulfillmentScanInterval), now)
-			return err
+				WHERE id=$1 AND run_version=$4`,
+				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+			return requireAutoReplenishRunLease(command, err)
 		default:
-			_, err := repository.database.pool.Exec(ctx, `
+			command, err := repository.database.pool.Exec(ctx, `
 				UPDATE customer_auto_replenish_runs
 				SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
-				WHERE id=$1`, run.InternalID, now.Add(pickupFulfillmentScanInterval), now)
-			return err
+				WHERE id=$1 AND run_version=$4`,
+				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+			return requireAutoReplenishRunLease(command, err)
 		}
 
 	case "pushing":
@@ -612,52 +642,72 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 	return nil
 }
 
+func (repository *CustomerRepository) ensureAutoReplenishRunLease(ctx context.Context, run CustomerAutoReplenishRun) error {
+	command, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()+$4::interval,
+		    updated_at=clock_timestamp()
+		WHERE id=$1 AND run_version=$2 AND state=$3
+		  AND next_attempt_at > clock_timestamp()`,
+		run.InternalID, run.RunVersion, run.State, autoReplenishWorkerLease.String())
+	return requireAutoReplenishRunLease(command, err)
+}
+
 func (repository *CustomerRepository) retryAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, message string, now time.Time) error {
+	_ = now
 	delay := autoReplenishRetryBase * time.Duration(1<<min(max(run.AttemptCount-1, 0), 5))
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `
+	command, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_runs
-		SET state='retryable', next_attempt_at=$2, last_error=$3, updated_at=$4
-		WHERE id=$1`, run.InternalID, now.Add(delay), message, now); err != nil {
+		SET state='retryable', next_attempt_at=clock_timestamp()+$2::interval,
+		    last_error=$3, updated_at=clock_timestamp()
+		WHERE id=$1 AND run_version=$4`,
+		run.InternalID, delay.String(), message, run.RunVersion)
+	if err := requireAutoReplenishRunLease(command, err); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state='delivering', last_trigger_reason='retry_scheduled',
-		    last_error=$2, updated_at=$3, version=version+1
-		WHERE organization_id=$1`, run.Principal.OrganizationID, message, now); err != nil {
+		    last_error=$2, updated_at=clock_timestamp(), version=version+1
+		WHERE organization_id=$1`, run.Principal.OrganizationID, message); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 func (repository *CustomerRepository) blockAutoReplenishHub(ctx context.Context, run CustomerAutoReplenishRun, message string, now time.Time) error {
+	_ = now
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `
+	command, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_runs
-		SET state='blocked_hub', next_attempt_at=$2, last_error=$3, updated_at=$4
-		WHERE id=$1`, run.InternalID, now.Add(time.Minute), message, now); err != nil {
+		SET state='blocked_hub', next_attempt_at=clock_timestamp()+interval '1 minute',
+		    last_error=$2, updated_at=clock_timestamp()
+		WHERE id=$1 AND run_version=$3`,
+		run.InternalID, message, run.RunVersion)
+	if err := requireAutoReplenishRunLease(command, err); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state='blocked_hub', last_trigger_reason='hub_push_blocked',
-		    last_error=$2, updated_at=$3, version=version+1
-		WHERE organization_id=$1`, run.Principal.OrganizationID, message, now); err != nil {
+		    last_error=$2, updated_at=clock_timestamp(), version=version+1
+		WHERE organization_id=$1`, run.Principal.OrganizationID, message); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, state, message string, now time.Time) error {
+	_ = now
 	policyState := "cooldown"
 	trigger := "run_" + state
 	switch state {
@@ -672,29 +722,28 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 	case "uncertain", "failed":
 		policyState = "manual_review"
 	}
-	var completed any = now
-	var next any
-	if state == "uncertain" || state == "blocked_hub" {
-		completed = nil
-	}
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `
+	command, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_runs
-		SET state=$2, next_attempt_at=$3, last_error=$4, completed_at=$5, updated_at=$6
-		WHERE id=$1`, run.InternalID, state, next, message, completed, now); err != nil {
+		SET state=$2, next_attempt_at=NULL, last_error=$3,
+		    completed_at=CASE WHEN $2 IN ('uncertain','blocked_hub') THEN NULL ELSE clock_timestamp() END,
+		    updated_at=clock_timestamp()
+		WHERE id=$1 AND run_version=$4`,
+		run.InternalID, state, message, run.RunVersion)
+	if err := requireAutoReplenishRunLease(command, err); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state=$2, last_trigger_reason=$3, last_error=$4,
-		    last_execution_at=$5::timestamptz,
-		    next_evaluation_at=$5::timestamptz + make_interval(mins => cooldown_minutes),
-		    updated_at=$5::timestamptz, version=version+1
-		WHERE organization_id=$1`, run.Principal.OrganizationID, policyState, trigger, message, now); err != nil {
+		    last_execution_at=clock_timestamp(),
+		    next_evaluation_at=clock_timestamp() + make_interval(mins => cooldown_minutes),
+		    updated_at=clock_timestamp(), version=version+1
+		WHERE organization_id=$1`, run.Principal.OrganizationID, policyState, trigger, message); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

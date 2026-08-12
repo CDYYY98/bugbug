@@ -121,8 +121,10 @@ func newDeliveryRaceFixture(t *testing.T, suffix string, balanceFen int64) *deli
 		principal: principal, product: product, now: now,
 	}
 	t.Cleanup(func() {
-		resetCustomerTestData(t, database)
-		resetSupplyTestData(t, database)
+		if strings.TrimSpace(os.Getenv("CODEXFLOW_DELIVERY_PRESERVE_EVIDENCE")) != "1" {
+			resetCustomerTestData(t, database)
+			resetSupplyTestData(t, database)
+		}
 		cleanupDeliveryEvidenceStore(t, store)
 		_ = store.Close()
 		database.Close()
@@ -488,21 +490,36 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 		); err == nil {
 			t.Fatal("take with a missing Redis secret unexpectedly succeeded")
 		}
-		var delivered, takes, activeAllocations, deadBatches int
+		var delivered, quarantined, takes, activeAllocations, deadBatches int
 		if err := fixture.database.pool.QueryRow(fixture.ctx, `
 			SELECT
 				(SELECT COUNT(*) FROM supply_units WHERE status = 'delivered'),
+				(SELECT COUNT(*) FROM supply_units WHERE status = 'quarantined'),
 				(SELECT COUNT(*) FROM customer_pickup_takes),
 				(SELECT COUNT(*) FROM supply_allocations WHERE state='active'),
 				(SELECT COUNT(*) FROM supply_delivery_batches WHERE state='dead')`,
-		).Scan(&delivered, &takes, &activeAllocations, &deadBatches); err != nil {
+		).Scan(&delivered, &quarantined, &takes, &activeAllocations, &deadBatches); err != nil {
 			t.Fatal(err)
 		}
-		if delivered != 0 || takes != 0 || activeAllocations != 0 || deadBatches != 1 {
+		if delivered != 0 || quarantined != 1 || takes != 0 || activeAllocations != 0 || deadBatches != 1 {
 			t.Fatalf(
-				"failed prepare delivered=%d takes=%d active_allocations=%d dead_batches=%d",
-				delivered, takes, activeAllocations, deadBatches,
+				"failed prepare delivered=%d quarantined=%d takes=%d active_allocations=%d dead_batches=%d",
+				delivered, quarantined, takes, activeAllocations, deadBatches,
 			)
+		}
+		result, retryErr := fixture.repository.TakePickupOrder(
+			fixture.ctx, fixture.principal, order.PublicID, fixture.now.Add(2*time.Second),
+		)
+		if retryErr != nil || result.Status != "waiting_inventory" {
+			t.Fatalf("poisoned inventory retry result=%#v err=%v", result, retryErr)
+		}
+		if err := fixture.database.pool.QueryRow(fixture.ctx,
+			`SELECT COUNT(*) FROM supply_delivery_batches WHERE state='dead'`,
+		).Scan(&deadBatches); err != nil {
+			t.Fatal(err)
+		}
+		if deadBatches != 1 {
+			t.Fatalf("poisoned inventory created repeated dead batches: %d", deadBatches)
 		}
 	})
 
@@ -1019,16 +1036,85 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 		); err == nil {
 			t.Fatal("credential rotation after reserve did not fail closed")
 		}
-		var delivered, dead int
+		var delivered, quarantined, dead int
 		if err := fixture.database.pool.QueryRow(fixture.ctx, `
 			SELECT
 				(SELECT count(*) FROM supply_units WHERE status='delivered'),
+				(SELECT count(*) FROM supply_units WHERE status='quarantined'),
 				(SELECT count(*) FROM supply_delivery_batches WHERE state='dead')`,
-		).Scan(&delivered, &dead); err != nil {
+		).Scan(&delivered, &quarantined, &dead); err != nil {
 			t.Fatal(err)
 		}
-		if delivered != 1 || dead != 1 {
-			t.Fatalf("credential rotation conservation delivered=%d dead=%d", delivered, dead)
+		if delivered != 1 || quarantined != 1 || dead != 1 {
+			t.Fatalf("credential rotation conservation delivered=%d quarantined=%d dead=%d", delivered, quarantined, dead)
+		}
+	})
+
+	t.Run("R-DELIV-17_hub_config_generation_fails_closed", func(t *testing.T) {
+		fixture := newDeliveryRaceFixture(t, "r17-generation", 1000)
+		fixture.seed(t, 0, 1)
+		order, err := fixture.repository.CreatePickupOrder(
+			fixture.ctx, fixture.principal, fixture.product, 1, "r17-generation-order", fixture.now,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.repository.TakePickupOrder(
+			fixture.ctx, fixture.principal, order.PublicID, fixture.now.Add(time.Second),
+		); err != nil {
+			t.Fatal(err)
+		}
+		delivery, err := fixture.repository.loadPickupSub2Delivery(
+			fixture.ctx, fixture.principal, order.PublicID, true,
+		)
+		if err != nil || len(delivery.Items) != 1 {
+			t.Fatalf("load generation delivery=%#v err=%v", delivery, err)
+		}
+		hubID, err := newSupplyID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		config := CustomerHubAdapterConfig{
+			InternalID: hubID, HubID: "r17-generation-hub", HubType: "sub2api",
+			BaseURL: "https://hub-generation.example.test", APIKey: "key-one",
+			GroupIDs: []int{7}, AccountConcurrency: 1, UpdateExisting: true,
+		}
+		adapter := NewMockSupplyAdapter()
+		adapter.SetFailure(delivery.Items[0].ID, errors.New("temporary hub failure"))
+		first, err := fixture.repository.pushPickupOrderWithAdapter(
+			fixture.ctx, fixture.principal, order.PublicID, config, adapter, fixture.now.Add(2*time.Second),
+		)
+		if err != nil || first.State != "retryable" {
+			t.Fatalf("initial retryable generation push=%#v err=%v", first, err)
+		}
+		key := pickupPushIdempotencyKey(config, order.PublicID, delivery.Items[0].ID)
+		rotated := config
+		rotated.BaseURL = "https://replacement-generation.example.test"
+		rotated.APIKey = "key-two"
+		adapter.SetFailure(delivery.Items[0].ID, nil)
+		second, err := fixture.repository.pushPickupOrderWithAdapter(
+			fixture.ctx, fixture.principal, order.PublicID, rotated, adapter, fixture.now.Add(3*time.Second),
+		)
+		if err != nil || second.State != "uncertain" {
+			t.Fatalf("rotated retry generation push=%#v err=%v", second, err)
+		}
+		if calls := adapter.CallCount(key); calls != 1 {
+			t.Fatalf("rotated retry reached external adapter: calls=%d", calls)
+		}
+		if _, err := fixture.database.pool.Exec(fixture.ctx, `
+			UPDATE supply_adapter_operations
+			SET state='succeeded'
+			WHERE hub_id=$1 AND idempotency_key=$2`, config.InternalID, key); err != nil {
+			t.Fatal(err)
+		}
+		third, err := fixture.repository.pushPickupOrderWithAdapter(
+			fixture.ctx, fixture.principal, order.PublicID, rotated, adapter, fixture.now.Add(4*time.Second),
+		)
+		if err != nil || third.State != "succeeded" {
+			t.Fatalf("rotated succeeded generation push=%#v err=%v", third, err)
+		}
+		if calls := adapter.CallCount(key); calls != 1 {
+			t.Fatalf("succeeded generation was pushed again: calls=%d", calls)
 		}
 	})
 
@@ -1170,6 +1256,12 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		dropConflict()
+		if _, err := fixture.database.pool.Exec(fixture.ctx, `
+			UPDATE supply_delivery_batches
+			SET next_attempt_at=clock_timestamp()-interval '1 second'
+			WHERE id=$1 AND state='retryable'`, prepared.Batch.ID); err != nil {
+			t.Fatal(err)
+		}
 		progressed, err := fixture.repository.RecoverParallelDeliveries(
 			fixture.ctx, fixture.now.Add(10*time.Second), 10,
 		)

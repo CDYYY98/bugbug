@@ -195,9 +195,18 @@ func TestAutoReplenishCompletesAfterInventoryAndPushesOnceFromCompletionCooldown
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantNext := completedAt.Add(2 * time.Minute)
-	if settings.LastExecutionAt == nil || !settings.LastExecutionAt.Equal(completedAt) || settings.NextEvaluationAt == nil || !settings.NextEvaluationAt.Equal(wantNext) {
-		t.Fatalf("completion cooldown last_execution=%v next_evaluation=%v, want %s/%s", settings.LastExecutionAt, settings.NextEvaluationAt, completedAt, wantNext)
+	var databaseNow time.Time
+	if err := database.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&databaseNow); err != nil {
+		t.Fatal(err)
+	}
+	if settings.LastExecutionAt == nil || settings.NextEvaluationAt == nil ||
+		settings.LastExecutionAt.After(databaseNow) ||
+		settings.LastExecutionAt.Before(databaseNow.Add(-10*time.Second)) ||
+		settings.NextEvaluationAt.Sub(*settings.LastExecutionAt) != 2*time.Minute {
+		t.Fatalf(
+			"completion cooldown last_execution=%v next_evaluation=%v database_now=%s",
+			settings.LastExecutionAt, settings.NextEvaluationAt, databaseNow,
+		)
 	}
 	if settings.LastExecutionAt.Equal(createdAt) {
 		t.Fatal("cooldown was incorrectly anchored to run creation time")

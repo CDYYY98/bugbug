@@ -67,7 +67,6 @@
 
 ## 当前分支状态
 
-- 功能修复提交：`690d8f7`
-- 清理记录提交：`c6c8987`
-- 仓库无 `dev` 分支；合入目标需按计划 Phase D 由用户确认（新建 `dev` / PR 到 `main` / 等待并行交付）。
-- 并行冲突面：`feat/parallel-delivery` 正在改 `customer_pickup_delivery.go`、`store.go` 等重叠文件。
+- 功能修复：`690d8f7`；清理：`c6c8987`；race/审计：`ab16ed6`；已 merge `origin/main`（含 parallel-delivery）。
+- Phase D：用户指定 PR → `main`（隔离验收 + 阻断修复合入）。
+- Phase E/F（生产 canary、F-006 观测性、teampro 长尾）**未完工**，不在本 PR 范围。

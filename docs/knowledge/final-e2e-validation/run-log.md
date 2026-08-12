@@ -243,3 +243,11 @@
   - 8 路旧凭据回放：全部 `completed_with_rejections` / rejected=1
   - 批次计数与 active revision 不变量：0 违规
 - 证据：`runtime/load-audit-summary.json`、`runtime/go-test-race-matrix.log`（远端，含敏感路径，不入库）。
+
+### 15:00 Phase D — merge main + PR
+
+- 用户确认合入目标：`main`（非新建 `dev`）。
+- `git merge origin/main`：仅 `customer_pickup_delivery.go` 冲突；保留 parallel-delivery 的
+  snapshot/`wave_ordinal`/先 commit TX，并保留本分支 `useLatestCredentials` 刷新路径。
+- 合并提交：`a08ff4d`。
+- 计划完工判断：**否**——A/B/C + 阻断修复完成；E（生产 canary）与 F（观测性长尾）仍待办。

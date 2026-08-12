@@ -663,6 +663,13 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 	if err := preparePickupDeliveryForHub(&delivery, config.HubType, delivery.TakenAt); err != nil {
 		return CustomerPickupPushResult{}, err
 	}
+	// Shelf TTL gates selling, not post-purchase hub import. Already-taken seats
+	// must still push to CPA after the commercial 1h pin elapses.
+	for index := range delivery.Items {
+		if !delivery.Items[index].ExpiresAt.After(now.UTC()) {
+			delivery.Items[index].ExpiresAt = now.UTC().Add(time.Minute)
+		}
+	}
 	// Validate all batch-level invariants before persisting running operations.
 	// RunSupplyImportBatch repeats this check, but doing it here prevents an
 	// expired or malformed allocation set from being stranded in running state.

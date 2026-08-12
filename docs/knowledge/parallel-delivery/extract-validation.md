@@ -68,4 +68,14 @@ workers 1/2/4/8/12 × admission 1/2/4/8/16/24；真实 100 并发突发全部通
 - PR：[35844493/teambug#12](https://github.com/35844493/teambug/pull/12)
 - merge SHA：`991114c93ddb756ce170428ead8686304fcc2fb3`
 - 参数：worker 4、weight 1；feature flag 显式开启
-- 本轮审计修复待新 PR / 迁移 033 后滚动发布
+
+## 审计修复生产滚动（本轮）
+
+- PR：[35844493/teambug#15](https://github.com/35844493/teambug/pull/15)
+- 分支 commit：`b2cc312`
+- 备份：`/www/wwwroot/codexflow/backups/pre-parallel-delivery-audit-20260812T073540Z`
+- migration 033 已应用；`run_version` 列存在
+- 本机/公网健康：200；未认证客户路由：401
+- active batches=0；duplicate active units=0
+- 参数保持：`PARALLEL_DELIVERY=1`、workers=4、weight=1
+- 常驻二进制 SHA：`36faf66e602b7afdcaa058647e20ae6d6b564a461fe3ff9d491f47a92b19e7dc`

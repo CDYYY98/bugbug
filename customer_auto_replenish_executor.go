@@ -928,11 +928,11 @@ func (repository *CustomerRepository) healStaleAutoReplenishManualReview(ctx con
 		SET policy_state='monitoring',
 		    last_trigger_reason='manual_review_timeout_heal',
 		    last_error='',
-		    next_evaluation_at=$1,
-		    updated_at=$1,
+		    next_evaluation_at=$1::timestamptz,
+		    updated_at=$1::timestamptz,
 		    version=version+1
 		WHERE settings.policy_state='manual_review'
-		  AND settings.updated_at < $1 - interval '15 minutes'
+		  AND settings.updated_at < $1::timestamptz - interval '15 minutes'
 		  AND NOT EXISTS (
 			SELECT 1 FROM customer_auto_replenish_runs active_run
 			WHERE active_run.organization_id = settings.organization_id

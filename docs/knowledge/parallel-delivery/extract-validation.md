@@ -83,3 +83,15 @@ Redis 当前为 RDB（`save 3600 1 300 100 60 10000`），AOF 未开启；验证
 
 完整矩阵从 migration 032、race、20 轮竞态、相关套件、全仓套件、30 格 benchmark
 到 SQL 不变量均以 exit code 0 完成。
+
+## 生产发布
+
+- PR：[35844493/teambug#12](https://github.com/35844493/teambug/pull/12)
+- merge SHA：`991114c93ddb756ce170428ead8686304fcc2fb3`
+- 发布前 PG custom dump、`pg_restore --list`、Redis RDB、旧二进制与 `.env` 均已备份
+- 备份目录：`/www/wwwroot/codexflow/backups/pre-parallel-delivery-20260812T014815Z`
+- 先以 `CODEXFLOW_PARALLEL_DELIVERY=0` 应用 migration 032 并完成旧路径健康检查
+- 切换后参数：worker 4、weight 1；发布前 waiting orders=0、active batches=0
+- migration 032 ledger：存在
+- 本机健康：200；公网 `https://bugteam.team/`：200；未认证客户路由：401
+- 发布后 active batches=0、duplicate active units=0，常驻进程 SHA 与 merge SHA 一致

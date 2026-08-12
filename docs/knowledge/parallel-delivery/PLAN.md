@@ -273,4 +273,4 @@ prepare 结果只存在调用栈内；明文账号不写 staging 表、错误或
 - [x] 严格 Sub2 / 多波次 merge 校验
 - [x] R-DELIV-01..20 竞态矩阵
 - [x] extract 参数网格与验收报告
-- [ ] 文档语义修正、生产 canary 与回滚验证
+- [x] 文档语义修正、生产 canary 与回滚验证

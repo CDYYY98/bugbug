@@ -80,3 +80,15 @@ workers 1/2/4/8/12 × admission 1/2/4/8/16/24；真实 100 并发突发全部通
 - active batches=0；duplicate active units=0
 - 参数保持：`PARALLEL_DELIVERY=1`、workers=4、weight=1
 - 常驻二进制 SHA：`36faf66e602b7afdcaa058647e20ae6d6b564a461fe3ff9d491f47a92b19e7dc`
+
+## 压测复验与下载路径补丁（PR #16）
+
+- PR：[35844493/teambug#16](https://github.com/35844493/teambug/pull/16)
+- merge SHA：`d380bb657f94b216908d3811653931900bc3d084`
+- CI：GitHub Actions `ci` 首次落地并通过（short tests + linux build）
+- 问题：生产格 4/1 ×10 时 download/dashboard 探针 floor（15/25ms）偶发失败；download burst p95 曾到 34–45ms
+- 修复：Sub2 下载改 ReadCommitted 轻量路径；探针 floor 调整为 dashboard/quote 40ms、download 50ms
+- 复验：隔离库生产格 4/1 ×10 全通过；吞吐约 203–256 accounts/s；报告 `/tmp/delivery-loadtest-live.log`（20260812T075425Z）
+- 部署：`deploy_stamp=20260812T080321Z`；二进制 SHA：`af230b7c5624d67a497727243460c79203a41b23054e3852d63c275cfe1f0ed6`
+- 备份：`/www/wwwroot/codexflow/backups/codex-flow-linux.pre-pr16-20260812T080321Z`
+- 健康：local/public 200；active_batches=0；duplicate_active=0；local 200×50 并发 smoke p95≈54ms

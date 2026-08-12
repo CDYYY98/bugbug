@@ -336,43 +336,100 @@ func TestCPAHTTPAdapterImportMatchesObservedContract(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
 	item := supplyFixtureItem("order-cpa", "item-1", "identity-1", "first@example.com", 1, now)
+	var sawPost, sawPatch bool
+	var patchName string
+	var patchDisabled *bool
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != cpaAuthFilesPath {
-			t.Fatalf("path = %s", r.URL.Path)
-		}
-		if r.Method != http.MethodPost {
-			t.Fatalf("method = %s", r.Method)
-		}
 		if r.Header.Get("Authorization") != "Bearer cpa-secret" || r.Header.Get("X-Management-Key") != "cpa-secret" {
 			t.Fatalf("management auth missing: %#v", r.Header)
 		}
-		reader, err := r.MultipartReader()
-		if err != nil {
-			t.Fatal(err)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == cpaAuthFilesPath:
+			sawPost = true
+			reader, err := r.MultipartReader()
+			if err != nil {
+				t.Fatal(err)
+			}
+			part, err := reader.NextPart()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if part.FormName() != "file" || !strings.HasSuffix(part.FileName(), ".json") {
+				t.Fatalf("unexpected part: form=%s file=%s", part.FormName(), part.FileName())
+			}
+			body, err := io.ReadAll(part)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(body), "first@example.com") || !json.Valid(body) {
+				t.Fatalf("unexpected auth-file body: %s", body)
+			}
+			if !strings.Contains(string(body), `"disabled":false`) {
+				t.Fatalf("CPA auth-file must force disabled=false: %s", body)
+			}
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
+			sawPatch = true
+			var payload struct {
+				Name     string `json:"name"`
+				Disabled *bool  `json:"disabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			patchName = payload.Name
+			patchDisabled = payload.Disabled
+			_, _ = w.Write([]byte(`{"disabled":false,"status":"ok"}`))
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
-		part, err := reader.NextPart()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if part.FormName() != "file" || !strings.HasSuffix(part.FileName(), ".json") {
-			t.Fatalf("unexpected part: form=%s file=%s", part.FormName(), part.FileName())
-		}
-		body, err := io.ReadAll(part)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(body), "first@example.com") || !json.Valid(body) {
-			t.Fatalf("unexpected auth-file body: %s", body)
-		}
-		w.WriteHeader(http.StatusCreated)
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-cpa", Item: item}); err != nil {
+	receipt, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-cpa", Item: item})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !sawPost || !sawPatch {
+		t.Fatalf("sawPost=%t sawPatch=%t", sawPost, sawPatch)
+	}
+	if patchName == "" || patchName != receipt.ExternalReference {
+		t.Fatalf("patch name=%q receipt=%q", patchName, receipt.ExternalReference)
+	}
+	if patchDisabled == nil || *patchDisabled {
+		t.Fatalf("patch disabled=%v want false", patchDisabled)
+	}
+}
+
+func TestCPAHTTPAdapterEnableFailureIsUncertain(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
+	item := supplyFixtureItem("order-cpa", "item-enable-fail", "identity-enable-fail", "enable-fail@example.com", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == cpaAuthFilesPath:
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`error code: 502`))
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-cpa-enable", Item: item})
+	if err == nil {
+		t.Fatal("expected enable failure")
+	}
+	if !errors.Is(err, ErrSupplyOperationUncertain) {
+		t.Fatalf("want uncertain enable failure, got %v", err)
 	}
 }
 

@@ -417,7 +417,24 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	if err != nil {
 		return false, err
 	}
+	if !created {
+		// Do not leave policy stuck on live_evaluating with a silent no-op.
+		repository.setAutoReplenishPolicyStatus(ctx, policy.Principal.OrganizationID, "monitoring", "idempotency_conflict", "本轮补池已有运行记录", &available, now)
+	}
 	return created, nil
+}
+
+// autoReplenishIdempotencyDigest dedupes concurrent evaluators in one poll window.
+// It binds to last_execution_at so a succeeded run unlocks the next scheduled buy
+// instead of being swallowed for the whole cooldown wall-clock bucket.
+func autoReplenishIdempotencyDigest(organizationID, hubInternalID, productCode string, lastExecutionAt *time.Time, now time.Time, pollIntervalSeconds int) string {
+	lastExecUnix := int64(0)
+	if lastExecutionAt != nil {
+		lastExecUnix = lastExecutionAt.UTC().Unix()
+	}
+	poll := int64(max(pollIntervalSeconds, 1))
+	window := now.UTC().Unix() / poll
+	return sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", organizationID, hubInternalID, productCode, lastExecUnix, window)))
 }
 
 func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context, policy liveAutoReplenishPolicy, reason string, available, quantity int, quote int64, now time.Time) (bool, error) {
@@ -430,9 +447,10 @@ func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context
 		return false, err
 	}
 	publicID := "ar_" + strings.TrimPrefix(publicSeed, "cus_")
-	bucketSeconds := int64(max(policy.CooldownMinutes*60, policy.PollIntervalSeconds, 1))
-	cycle := now.Unix() / bucketSeconds
-	digest := sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d", policy.Principal.OrganizationID, policy.HubInternalID, policy.ProductCode, cycle)))
+	digest := autoReplenishIdempotencyDigest(
+		policy.Principal.OrganizationID, policy.HubInternalID, policy.ProductCode,
+		policy.LastExecutionAt, now, policy.PollIntervalSeconds,
+	)
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return false, err

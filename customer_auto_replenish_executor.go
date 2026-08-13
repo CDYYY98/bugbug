@@ -1375,9 +1375,10 @@ func (repository *CustomerRepository) healStaleAutoReplenishPushing(ctx context.
 	lease := autoReplenishWorkerLease()
 	_, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_auto_replenish_runs
-		SET next_attempt_at=$1::timestamptz,
+		SET next_attempt_at=clock_timestamp(),
 		    last_error='pushing lease expired',
-		    updated_at=$1::timestamptz
+		    updated_at=clock_timestamp(),
+		    run_version=run_version+1
 		WHERE state='pushing'
 		  AND completed_at IS NULL
 		  AND updated_at < $1::timestamptz - $2::interval

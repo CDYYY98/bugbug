@@ -49,15 +49,6 @@ func hubWorkspacePushSkipReasonQuery(ctx context.Context, queryer hubWorkspaceSk
 		SELECT COALESCE(NULLIF(reason, ''), 'chatgpt workspace killed')
 		FROM chatgpt_workspace_kill
 		WHERE workspace_id=$1`, workspaceID).Scan(&globalReason)
-	if err != nil {
-		short := cpaWorkspaceShortID(workspaceID)
-		if short != "" && short != workspaceID {
-			err = queryer.QueryRow(ctx, `
-				SELECT COALESCE(NULLIF(reason, ''), 'chatgpt workspace killed')
-				FROM chatgpt_workspace_kill
-				WHERE workspace_id=$1`, short).Scan(&globalReason)
-		}
-	}
 	if err == nil && strings.TrimSpace(globalReason) != "" {
 		return globalReason
 	}
@@ -133,8 +124,12 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 	if input.HubType == "" {
 		input.HubType = hubType
 	}
-	if input.HubPublicID == "" {
-		input.HubPublicID = hubPublicID
+	// The persisted Hub connection is authoritative. Callers may carry stale or
+	// malformed metadata, but must never mislabel a global workspace kill.
+	input.HubType = strings.ToLower(strings.TrimSpace(hubType))
+	input.HubPublicID = hubPublicID
+	if strings.TrimSpace(input.Reason) == "" || hubWorkspaceResultIsKilled(input.Reason) {
+		input.Reason = hubWorkspaceKilledReason(input.HubType)
 	}
 
 	short := hubWorkspaceShortID(input.WorkspaceID)
@@ -263,14 +258,15 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	markCPAWorkspaceKilled(input.WorkspaceID)
+	if strings.EqualFold(input.HubType, "cpa") {
+		markCPAWorkspaceKilled(input.WorkspaceID)
+	}
 	return nil
 }
 
 func (repository *CustomerRepository) persistWorkspaceDead(ctx context.Context, input KillHubWorkspaceInput) error {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
-		markCPAWorkspaceKilled(input.WorkspaceID)
-		return nil
+		return errors.New("customer repository is not initialized")
 	}
 	if input.Class == "" {
 		input.Class = probeClassWorkspaceDead

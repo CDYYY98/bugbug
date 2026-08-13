@@ -94,52 +94,7 @@ func NewCustomerRepository(database *SupplyPostgres) *CustomerRepository {
 	if database == nil || database.pool == nil {
 		return nil
 	}
-	repository := &CustomerRepository{database: database}
-	repository.loadCPAWorkspaceKilled(context.Background())
-	setCPAWorkspaceKilledPersister(repository.persistCPAWorkspaceKilled)
-	return repository
-}
-
-func (repository *CustomerRepository) persistCPAWorkspaceKilled(workspaceID string) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil {
-		return
-	}
-	workspaceID = normalizeHubWorkspaceID(workspaceID)
-	if workspaceID == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, _ = repository.database.pool.Exec(ctx, `
-		INSERT INTO chatgpt_workspace_kill (workspace_id, first_hub_type, reason, killed_at)
-		VALUES ($1, 'cpa', 'cpa deactivated_workspace', NOW())
-		ON CONFLICT (workspace_id) DO NOTHING`, workspaceID)
-}
-
-func (repository *CustomerRepository) loadCPAWorkspaceKilled(ctx context.Context) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil {
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	rows, err := repository.database.pool.Query(ctx, `
-		SELECT workspace_id FROM chatgpt_workspace_kill
-		UNION
-		SELECT workspace_id FROM hub_workspace_kill WHERE state='killed' AND hub_type='cpa'`)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	cpaWorkspaceCooldownMu.Lock()
-	defer cpaWorkspaceCooldownMu.Unlock()
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return
-		}
-		rememberCPAWorkspaceKilledMemory(id)
-	}
+	return &CustomerRepository{database: database}
 }
 
 func (repository *CustomerRepository) WithStore(store *Store) *CustomerRepository {

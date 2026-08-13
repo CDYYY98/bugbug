@@ -20,18 +20,10 @@ var errCPAAuthFileStillDisabled = errors.New("cpa auth-file still disabled after
 var errCPAWorkspacePaymentRequired = errors.New("cpa workspace payment required")
 
 var (
-	cpaWorkspaceCooldownMu         sync.Mutex
-	cpaWorkspaceCooldown           = map[string]time.Time{}
-	cpaWorkspaceKilled             = map[string]struct{}{}
-	cpaWorkspaceKilledShort        = map[string]struct{}{}
-	persistCPAWorkspaceKilledFn    func(workspaceID string)
+	cpaWorkspaceCooldownMu sync.Mutex
+	cpaWorkspaceCooldown   = map[string]time.Time{}
+	cpaWorkspaceKilled     = map[string]struct{}{}
 )
-
-func setCPAWorkspaceKilledPersister(fn func(workspaceID string)) {
-	cpaWorkspaceCooldownMu.Lock()
-	persistCPAWorkspaceKilledFn = fn
-	cpaWorkspaceCooldownMu.Unlock()
-}
 
 func cpaWorkspaceShortID(workspaceID string) string {
 	workspaceID = strings.TrimSpace(strings.ToLower(workspaceID))
@@ -44,29 +36,14 @@ func cpaWorkspaceShortID(workspaceID string) string {
 	return workspaceID
 }
 
-func rememberCPAWorkspaceKilledMemory(workspaceID string) {
-	workspaceID = normalizeHubWorkspaceID(workspaceID)
-	if workspaceID == "" {
-		return
-	}
-	cpaWorkspaceKilled[workspaceID] = struct{}{}
-	if !strings.Contains(workspaceID, "-") {
-		cpaWorkspaceKilledShort[workspaceID] = struct{}{}
-	}
-}
-
 func markCPAWorkspaceKilled(workspaceID string) {
 	workspaceID = normalizeHubWorkspaceID(workspaceID)
 	if workspaceID == "" {
 		return
 	}
 	cpaWorkspaceCooldownMu.Lock()
-	rememberCPAWorkspaceKilledMemory(workspaceID)
-	persist := persistCPAWorkspaceKilledFn
+	cpaWorkspaceKilled[workspaceID] = struct{}{}
 	cpaWorkspaceCooldownMu.Unlock()
-	if persist != nil {
-		go persist(workspaceID)
-	}
 }
 
 func cpaWorkspaceKilledLocked(workspaceID string) bool {
@@ -74,14 +51,7 @@ func cpaWorkspaceKilledLocked(workspaceID string) bool {
 	if workspaceID == "" {
 		return false
 	}
-	if _, ok := cpaWorkspaceKilled[workspaceID]; ok {
-		return true
-	}
-	short := cpaWorkspaceShortID(workspaceID)
-	if short == "" || short == workspaceID {
-		return false
-	}
-	_, ok := cpaWorkspaceKilledShort[short]
+	_, ok := cpaWorkspaceKilled[workspaceID]
 	return ok
 }
 
@@ -138,6 +108,20 @@ func (repository *CustomerRepository) cpaWorkspacePushSkipReason(
 	}
 	if cpaWorkspaceIsKilled(workspaceID) {
 		return "cpa workspace payment required"
+	}
+	if adapter != nil && adapter.cpaWorkspaceDead(workspaceID) {
+		if repository != nil && strings.TrimSpace(adapter.config.InternalID) != "" {
+			err := repository.persistWorkspaceDead(ctx, KillHubWorkspaceInput{
+				HubID: adapter.config.InternalID, HubPublicID: adapter.config.HubID,
+				HubType: adapter.config.HubType, WorkspaceID: workspaceID,
+				Class: probeClassWorkspaceDead, Reason: hubWorkspaceKilledReason(adapter.config.HubType),
+				Now: time.Now().UTC(),
+			})
+			if err != nil {
+				return "cpa workspace deactivated on this hub; persistence failed"
+			}
+		}
+		return "cpa workspace deactivated on this hub"
 	}
 	if cpaWorkspaceOnCooldown(workspaceID) {
 		return "cpa workspace cooling after disabled readback"

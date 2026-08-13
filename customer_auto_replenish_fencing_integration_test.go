@@ -149,6 +149,46 @@ func TestAutoReplenishRetryScheduleUsesDatabaseClock(t *testing.T) {
 	}
 }
 
+func TestStalePushingHealerFencesPreviousWorker(t *testing.T) {
+	const productCode = "auto-replenish-fence-pushing-healer"
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "fence-pushing-healer", 5000)
+	ctx := context.Background()
+	if _, err := repository.SaveAutoReplenishSettings(
+		ctx, principal, liveAutoReplenishTestSettings(productCode, hub.PublicID, 500), now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	insertAutoReplenishFencingRun(t, database, principal, productCode, now)
+	stale := claimSingleAutoReplenishFencingRun(t, repository, now)
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET state='pushing',
+		    updated_at=clock_timestamp()-($2::double precision * interval '1 second'),
+		    next_attempt_at=clock_timestamp()+interval '1 hour'
+		WHERE id=$1`, stale.InternalID, (autoReplenishWorkerLease() + time.Minute).Seconds()); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.healStaleAutoReplenishPushing(ctx, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	var runVersion int64
+	var due bool
+	var lastError string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT run_version, next_attempt_at <= clock_timestamp(), last_error
+		FROM customer_auto_replenish_runs
+		WHERE id=$1`, stale.InternalID).Scan(&runVersion, &due, &lastError); err != nil {
+		t.Fatal(err)
+	}
+	if runVersion != stale.RunVersion+1 || !due || lastError != "pushing lease expired" {
+		t.Fatalf("healed version=%d due=%t error=%q, want version=%d due=true", runVersion, due, lastError, stale.RunVersion+1)
+	}
+	if err := repository.retryAutoReplenishRun(ctx, stale, "stale pushing worker", now); !errors.Is(err, ErrAutoReplenishLeaseLost) {
+		t.Fatalf("stale pushing worker error=%v, want ErrAutoReplenishLeaseLost", err)
+	}
+}
+
 type autoReplenishFencingState struct {
 	RunState        string
 	RunVersion      int64

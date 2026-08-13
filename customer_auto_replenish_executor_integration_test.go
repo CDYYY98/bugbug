@@ -224,7 +224,7 @@ func TestAutoReplenishCompletesAfterInventoryAndPushesOnceFromCompletionCooldown
 	}
 }
 
-func TestUncertainAutoReplenishRunBlocksNewOrganizationCycle(t *testing.T) {
+func TestUncertainAutoReplenishRunDoesNotBlockNewOrganizationCycle(t *testing.T) {
 	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "uncertain", 5000)
 	ctx := context.Background()
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, liveAutoReplenishTestSettings("auto-replenish-uncertain", hub.PublicID, 500), now); err != nil {
@@ -243,10 +243,10 @@ func TestUncertainAutoReplenishRunBlocksNewOrganizationCycle(t *testing.T) {
 			id, public_id, organization_id, settings_version, hub_connection_id,
 			product_code, trigger_reason, idempotency_key_sha256, hub_available_before,
 			requested_quantity, quoted_total_fen, max_budget_fen, auto_push_enabled,
-			state, next_attempt_at, created_at, updated_at
+			state, next_attempt_at, created_at, updated_at, completed_at
 		)
 		SELECT $1,$2,$3,settings.version,hub.id,$4,'test_uncertain',$5,0,1,500,500,TRUE,
-		       'uncertain',NULL,$6,$6
+		       'uncertain',NULL,$6,$6,$6
 		FROM customer_auto_replenish_settings settings
 		JOIN customer_hub_connections hub ON hub.id=settings.hub_connection_id
 		WHERE settings.organization_id=$3`, runID, "ar_"+publicSeed[4:], principal.OrganizationID,
@@ -258,24 +258,15 @@ func TestUncertainAutoReplenishRunBlocksNewOrganizationCycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if progressed != 0 {
-		t.Fatalf("uncertain-blocked round progressed=%d, want 0", progressed)
+	if progressed < 1 {
+		t.Fatalf("residual uncertain must not latch org: progressed=%d, want >=1", progressed)
 	}
-	var runCount, orderCount, holdCount int
+	var runCount int
 	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_auto_replenish_runs WHERE organization_id=$1`, principal.OrganizationID).Scan(&runCount); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.pool.QueryRow(ctx, `SELECT count(*) FROM customer_pickup_orders WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderCount); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.pool.QueryRow(ctx, `
-		SELECT count(*) FROM customer_wallet_holds hold
-		JOIN customer_wallets wallet ON wallet.id=hold.wallet_id
-		WHERE wallet.organization_id=$1`, principal.OrganizationID).Scan(&holdCount); err != nil {
-		t.Fatal(err)
-	}
-	if runCount != 1 || orderCount != 0 || holdCount != 0 || hub.imports.Load() != 0 {
-		t.Fatalf("uncertain cycle runs=%d orders=%d holds=%d imports=%d, want 1/0/0/0", runCount, orderCount, holdCount, hub.imports.Load())
+	if runCount < 2 {
+		t.Fatalf("expected new cycle despite residual uncertain: runs=%d", runCount)
 	}
 }
 

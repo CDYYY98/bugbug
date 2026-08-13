@@ -33,7 +33,7 @@ var customerParallelDeliveryEvidence = map[string]deliveryRaceEvidence{
 	"R-DELIV-15": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "100 concurrent downloads retain one SHA"},
 	"R-DELIV-16": {Kind: "executable", Source: "customer_pickup_worker_integration_test.go", Note: "independent automatic workers preserve FIFO and one take"},
 	"R-DELIV-17": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "concurrent Hub push uses one operation per item"},
-	"R-DELIV-18": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "uncertain operation is not retried and download remains available"},
+	"R-DELIV-18": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "uncertain is not blind-retried; expired running reclaims; download remains available"},
 	"R-DELIV-19": {Kind: "executable+benchmark", Source: "customer_parallel_delivery_benchmark_test.go", Note: "gated 100x20 grid probes dashboard, quote, and download during delivery"},
 	"R-DELIV-20": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "repository and Redis client restart recover reserved work without duplicate delivery"},
 }

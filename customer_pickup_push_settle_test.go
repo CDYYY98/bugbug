@@ -14,8 +14,12 @@ func TestClassifyPickupPushStateRunningIsRetryableNotUncertain(t *testing.T) {
 		t.Fatalf("running-only remainder state=%q, want retryable", state)
 	}
 	state, _ = classifyPickupPushState(CustomerPickupPushResult{Total: 10, Succeeded: 7, Uncertain: 1, Running: 2})
+	if state != "retryable" {
+		t.Fatalf("in-flight running must not terminalize as uncertain, got %q", state)
+	}
+	state, _ = classifyPickupPushState(CustomerPickupPushResult{Total: 10, Succeeded: 7, Uncertain: 3})
 	if state != "uncertain" {
-		t.Fatalf("true uncertain must win over running, got %q", state)
+		t.Fatalf("residual uncertain-only must stay uncertain, got %q", state)
 	}
 	state, _ = classifyPickupPushState(CustomerPickupPushResult{Total: 10, Succeeded: 10})
 	if state != "succeeded" {

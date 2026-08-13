@@ -929,7 +929,7 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("R-DELIV-18_uncertain_hub_operation_is_not_retried", func(t *testing.T) {
+	t.Run("R-DELIV-18_uncertain_hub_operation_is_not_blind_retried", func(t *testing.T) {
 		fixture := newDeliveryRaceFixture(t, "r18", 1000)
 		fixture.seed(t, 0, 1)
 		order, err := fixture.repository.CreatePickupOrder(
@@ -982,14 +982,15 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 			config.InternalID, fixture.now.Add(-10*time.Minute), key); err != nil {
 			t.Fatal(err)
 		}
+		adapter.ClearFailure(delivery.Items[0].ID)
 		third, err := fixture.repository.pushPickupOrderWithAdapter(
 			fixture.ctx, fixture.principal, order.PublicID, config, adapter, fixture.now.Add(10*time.Minute),
 		)
-		if err != nil || third.State != "uncertain" {
+		if err != nil || third.State != "succeeded" {
 			t.Fatalf("stale running push = %#v, %v", third, err)
 		}
-		if calls := adapter.CallCount(key); calls != 1 {
-			t.Fatalf("stale running operation was retried externally: calls=%d", calls)
+		if calls := adapter.CallCount(key); calls != 2 {
+			t.Fatalf("stale running operation should reclaim: calls=%d want 2", calls)
 		}
 		if _, payload, err := fixture.repository.DownloadPickupSub2(
 			fixture.ctx, fixture.principal, order.PublicID,

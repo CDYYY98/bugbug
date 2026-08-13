@@ -732,6 +732,9 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 		return CustomerPickupPushResult{}, fmt.Errorf("hub delivery admission: %w", err)
 	}
 	defer releaseAdmission()
+	if err := repository.reconcileUncertainPickupPushOperations(ctx, delivery, config, adapter, now); err != nil {
+		return CustomerPickupPushResult{}, err
+	}
 	claims, skipped, err := repository.claimPickupPushOperations(ctx, delivery, config, now)
 	if err != nil {
 		return CustomerPickupPushResult{}, err
@@ -1067,6 +1070,7 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 				skipped++
 				continue
 			}
+			// Expired lease: reclaim as retryable work (not terminal uncertain).
 			redacted, _ := json.Marshal(map[string]string{"reason": "running_lease_expired"})
 			if _, err := tx.Exec(ctx, `
 				UPDATE supply_adapter_operations
@@ -1131,6 +1135,59 @@ func (repository *CustomerRepository) finishPickupPushOperation(ctx context.Cont
 	return nil
 }
 
+func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx context.Context, delivery pickupSub2Delivery, config CustomerHubAdapterConfig, adapter SupplyImportAdapter, now time.Time) error {
+	checker, ok := adapter.(SupplyAuthPresenceChecker)
+	if !ok || checker == nil || len(delivery.Items) == 0 {
+		return nil
+	}
+	for _, item := range delivery.Items {
+		key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
+		var operationID, state, externalReference string
+		err := repository.database.pool.QueryRow(ctx, `
+			SELECT id, state, COALESCE(external_reference, '')
+			FROM supply_adapter_operations
+			WHERE hub_id = $1 AND operation = 'import' AND idempotency_key = $2`,
+			config.InternalID, key).Scan(&operationID, &state, &externalReference)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("load uncertain pickup push operation: %w", err)
+		}
+		if state != string(supplyOperationUncertain) {
+			continue
+		}
+		filename := strings.TrimSpace(externalReference)
+		if filename == "" {
+			filename = cpaFilename(item.CPAAuthFile, item)
+		}
+		if filename == "" {
+			continue
+		}
+		present, verifyErr := checker.AuthFilePresent(ctx, filename)
+		if verifyErr != nil {
+			// Keep uncertain only when the hub cannot be verified.
+			continue
+		}
+		nextState := string(supplyOperationRetryable)
+		redacted := map[string]string{"reason": "reconcile_absent"}
+		if present {
+			nextState = string(supplyOperationSucceeded)
+			redacted = map[string]string{"reason": "reconcile_present"}
+		}
+		encoded, _ := json.Marshal(redacted)
+		if _, err := repository.database.pool.Exec(ctx, `
+			UPDATE supply_adapter_operations
+			SET state=$2, external_reference=COALESCE(NULLIF(external_reference,''), NULLIF($3,'')),
+			    result_redacted=$4, updated_at=$5
+			WHERE id=$1 AND state='uncertain'`,
+			operationID, nextState, filename, encoded, now.UTC()); err != nil {
+			return fmt.Errorf("reconcile uncertain pickup push operation: %w", err)
+		}
+	}
+	return nil
+}
+
 func (repository *CustomerRepository) pickupPushResult(ctx context.Context, delivery pickupSub2Delivery, config CustomerHubAdapterConfig, skipped int, now time.Time) (CustomerPickupPushResult, error) {
 	result := CustomerPickupPushResult{OrderID: delivery.PublicOrderID, HubID: config.HubID, Total: len(delivery.Items), Skipped: skipped}
 	currentKeys := make([]string, len(delivery.Items))
@@ -1162,16 +1219,21 @@ func (repository *CustomerRepository) pickupPushResult(ctx context.Context, deli
 }
 
 func classifyPickupPushState(result CustomerPickupPushResult) (state, message string) {
+	pending := result.Total - result.Succeeded - result.Retryable - result.Uncertain - result.Running
+	if pending < 0 {
+		pending = 0
+	}
 	switch {
 	case result.Succeeded == result.Total && result.Total > 0:
 		return "succeeded", "账号已全部推送入池"
-	case result.Uncertain > 0:
-		return "uncertain", "部分账号结果未知，已停止自动重试以避免重复导入"
+	case result.Retryable > 0 || pending > 0:
+		// Historical uncertain must not block later waves / unpushed seats.
+		return "retryable", "部分账号待推送或可重试"
 	case result.Running > 0:
 		// Running is in-flight, not a terminal unknown outcome.
-		return "retryable", "部分账号仍在推送或可重试，请稍后重试"
-	case result.Retryable > 0:
-		return "retryable", "部分账号推送失败，可再次点击重试"
+		return "retryable", "部分账号推送进行中，将自动继续"
+	case result.Uncertain > 0:
+		return "uncertain", "部分账号结果待核实，将自动重试验证"
 	default:
 		return "not_started", "尚未推送"
 	}

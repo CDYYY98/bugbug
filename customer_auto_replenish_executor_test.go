@@ -209,7 +209,7 @@ func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
 	}
 }
 
-func TestUncertainAndBlockedHubRunsBlockNewCycle(t *testing.T) {
+func TestActiveAutoReplenishRunsBlockNewCycle(t *testing.T) {
 	for _, state := range []string{"queued", "ordering", "waiting_inventory", "pushing", "retryable", "blocked_hub"} {
 		if !autoReplenishRunStateActive(state) {
 			t.Fatalf("state %q must block a new organization run while incomplete", state)
@@ -217,7 +217,7 @@ func TestUncertainAndBlockedHubRunsBlockNewCycle(t *testing.T) {
 	}
 	for _, state := range []string{"succeeded", "cancelled", "blocked_balance", "blocked_budget", "failed", "uncertain"} {
 		if autoReplenishRunStateActive(state) {
-			t.Fatalf("terminal state %q unexpectedly blocks all future cycles", state)
+			t.Fatalf("terminal/non-latching state %q unexpectedly blocks all future cycles", state)
 		}
 	}
 }
@@ -246,7 +246,7 @@ func TestManualReviewBlocksNewAutoReplenishClaim(t *testing.T) {
 		t.Fatal("claim due must exclude manual_review cooloff")
 	}
 	if !strings.Contains(text, "interval '15 minutes'") {
-		t.Fatal("uncertain/failed finish must schedule 15m cooloff")
+		t.Fatal("failed finish must schedule 15m cooloff")
 	}
 	if !strings.Contains(text, "$3::int * interval '1 second'") {
 		t.Fatal("sweeper must use typed interval arithmetic, not bare make_interval param")

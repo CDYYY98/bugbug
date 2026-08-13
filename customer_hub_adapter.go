@@ -687,15 +687,33 @@ func (adapter *CustomerHubHTTPAdapter) importCPA(ctx context.Context, operation 
 	request.Header.Set("Idempotency-Key", operation.IdempotencyKey)
 	response, _, err := adapter.do(request)
 	if err != nil {
-		return SupplyImportReceipt{}, ErrSupplyOperationUncertain
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		present, verifyErr := adapter.AuthFilePresent(ctx, filename)
+		if verifyErr != nil {
+			return SupplyImportReceipt{}, fmt.Errorf("%w: cpa import transport and verify failed", ErrSupplyOperationUncertain)
+		}
+		if !present {
+			return SupplyImportReceipt{}, fmt.Errorf("cpa import transport failed and auth-file absent")
+		}
+	} else if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return SupplyImportReceipt{}, fmt.Errorf("cpa import http_%d", response.StatusCode)
 	}
 	if err := adapter.enableCPAAuthFile(ctx, filename); err != nil {
 		return SupplyImportReceipt{}, err
 	}
 	return SupplyImportReceipt{ExternalReference: filename}, nil
+}
+
+func forceCPAAuthFileEnabled(raw []byte) ([]byte, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("decode CPA auth-file for enable: %w", err)
+	}
+	obj["disabled"] = false
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode CPA auth-file for enable: %w", err)
+	}
+	return encoded, nil
 }
 
 func (adapter *CustomerHubHTTPAdapter) enableCPAAuthFile(ctx context.Context, name string) error {
@@ -712,25 +730,83 @@ func (adapter *CustomerHubHTTPAdapter) enableCPAAuthFile(ctx context.Context, na
 	}
 	response, responseBody, err := adapter.do(request)
 	if err != nil {
-		return ErrSupplyOperationUncertain
+		present, verifyErr := adapter.AuthFilePresent(ctx, name)
+		if verifyErr != nil {
+			return fmt.Errorf("%w: cpa enable transport and verify failed", ErrSupplyOperationUncertain)
+		}
+		if present {
+			return nil
+		}
+		return fmt.Errorf("cpa enable transport failed and auth-file absent")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		present, verifyErr := adapter.AuthFilePresent(ctx, name)
+		if verifyErr == nil && present {
+			return nil
+		}
+		if verifyErr == nil && !present {
+			return fmt.Errorf("cpa enable http_%d and auth-file absent: %s", response.StatusCode, trimHubBody(responseBody, response.Status))
+		}
 		return fmt.Errorf("%w: cpa enable http_%d:%s", ErrSupplyOperationUncertain, response.StatusCode, trimHubBody(responseBody, response.Status))
 	}
 	return nil
 }
 
-func forceCPAAuthFileEnabled(raw []byte) ([]byte, error) {
-	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return nil, fmt.Errorf("decode CPA auth-file for enable: %w", err)
+// AuthFilePresent reports whether CPA lists an auth-file with the given name.
+func (adapter *CustomerHubHTTPAdapter) AuthFilePresent(ctx context.Context, name string) (bool, error) {
+	name = strings.TrimSpace(name)
+	if adapter == nil || name == "" {
+		return false, fmt.Errorf("cpa auth-file name is required")
 	}
-	obj["disabled"] = false
-	encoded, err := json.Marshal(obj)
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, cpaAuthFilesPath, nil)
 	if err != nil {
-		return nil, fmt.Errorf("encode CPA auth-file for enable: %w", err)
+		return false, err
 	}
-	return encoded, nil
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return false, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return false, fmt.Errorf("cpa auth-files list http_%d", response.StatusCode)
+	}
+	return cpaAuthFileNameInList(body, name), nil
+}
+
+func cpaAuthFileNameInList(body []byte, want string) bool {
+	want = strings.TrimSpace(want)
+	if want == "" || len(body) == 0 {
+		return false
+	}
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return false
+	}
+	var walk func(any) bool
+	walk = func(node any) bool {
+		switch value := node.(type) {
+		case []any:
+			for _, item := range value {
+				if walk(item) {
+					return true
+				}
+			}
+		case map[string]any:
+			for _, key := range []string{"name", "filename", "file_name", "path", "id"} {
+				if strings.EqualFold(strings.TrimSpace(stringFromAny(value[key])), want) {
+					return true
+				}
+			}
+			for _, key := range []string{"auth_files", "files", "data", "items"} {
+				if nested, ok := value[key]; ok && walk(nested) {
+					return true
+				}
+			}
+		case string:
+			return strings.EqualFold(strings.TrimSpace(value), want)
+		}
+		return false
+	}
+	return walk(decoded)
 }
 
 func (adapter *CustomerHubHTTPAdapter) newJSONRequest(ctx context.Context, method, pathname string, payload any) (*http.Request, error) {

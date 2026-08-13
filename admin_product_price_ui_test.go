@@ -26,7 +26,7 @@ func TestAdminProductPriceUIUsesGovernedPatchAndPersistentErrors(t *testing.T) {
 		`function productYuanToFen(raw)`,
 		`Number.isSafeInteger(fen)`,
 		`fen>maximumProductPriceFen`,
-		`error.code=p?.code||'error'`,
+		`error.code=p?.code||(r.status>=502&&r.status<=504?'gateway_error':'error')`,
 		`error.status=r.status`,
 		`setActionError('#product-price-status',err)`,
 	} {

@@ -415,6 +415,9 @@ func TestCPAHTTPAdapterEnableFailureIsUncertain(t *testing.T) {
 		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`error code: 502`))
+		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			// Verify also fails → remain uncertain.
+			w.WriteHeader(http.StatusBadGateway)
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
@@ -430,6 +433,85 @@ func TestCPAHTTPAdapterEnableFailureIsUncertain(t *testing.T) {
 	}
 	if !errors.Is(err, ErrSupplyOperationUncertain) {
 		t.Fatalf("want uncertain enable failure, got %v", err)
+	}
+}
+
+func TestCPAHTTPAdapterTransportPresentBecomesSucceeded(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
+	item := supplyFixtureItem("order-cpa", "item-transport-present", "identity-transport-present", "present@example.com", 1, now)
+	filename := ""
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == cpaAuthFilesPath:
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("hijack unsupported")
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.Close()
+		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			if filename == "" {
+				raw, _ := validateCPAAuthFile(item)
+				filename = cpaFilename(raw, item)
+			}
+			_, _ = w.Write([]byte(`{"files":[{"name":"` + filename + `"}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
+			_, _ = w.Write([]byte(`{"disabled":false}`))
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-present", Item: item})
+	if err != nil {
+		t.Fatalf("transport+present should succeed: %v", err)
+	}
+	if strings.TrimSpace(receipt.ExternalReference) == "" {
+		t.Fatal("expected external reference")
+	}
+}
+
+func TestCPAHTTPAdapterTransportAbsentIsRetryable(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
+	item := supplyFixtureItem("order-cpa", "item-transport-absent", "identity-transport-absent", "absent@example.com", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == cpaAuthFilesPath:
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("hijack unsupported")
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.Close()
+		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			_, _ = w.Write([]byte(`{"files":[]}`))
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-absent", Item: item})
+	if err == nil {
+		t.Fatal("expected retryable absence error")
+	}
+	if errors.Is(err, ErrSupplyOperationUncertain) {
+		t.Fatalf("absent after transport must be retryable, got uncertain: %v", err)
 	}
 }
 

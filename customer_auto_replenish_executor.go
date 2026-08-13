@@ -704,7 +704,10 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 				WHERE organization_id=$1`, run.Principal.OrganizationID, now)
 			return nil
 		case "uncertain":
-			return repository.finishAutoReplenishRun(ctx, run, "uncertain", "Hub 返回未知结果，已停止自动重试", now)
+			// Residual unverifiable seats must not latch the organization forever.
+			// Keep reclaimable so reconcile/retry can clear absences; do not finish
+			// as terminal uncertain (B2: no permanent manual_review latch).
+			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分结果待核实，将自动重试", now)
 		case "retryable":
 			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分项目可重试", now)
 		default:
@@ -837,8 +840,11 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 		policyState = "blocked_inventory"
 	case "blocked_hub":
 		policyState = "blocked_hub"
-	case "uncertain", "failed":
+	case "failed":
 		policyState = "manual_review"
+	case "uncertain":
+		// Legacy terminal path: completed_at is set; do not enter manual_review latch.
+		policyState = "cooldown"
 	}
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -859,7 +865,8 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 	// Failures keep polling (short next_evaluation) so blocked_balance / budget / hub
 	// do not burn a full schedule_interval_minutes window. manual_review cools 15m and
 	// is also excluded from claimDue until heal flips policy_state back.
-	manualReview := state == "uncertain" || state == "failed"
+	// Uncertain is no longer a permanent org latch (retry path preferred; finish is legacy).
+	manualReview := state == "failed"
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state=$2, last_trigger_reason=$3, last_error=$4,

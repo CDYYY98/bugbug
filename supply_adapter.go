@@ -29,6 +29,12 @@ type SupplyImportAdapter interface {
 	Import(context.Context, SupplyImportOperation) (SupplyImportReceipt, error)
 }
 
+// SupplyAuthPresenceChecker optionally lets push reconcile uncertain ops against
+// the remote hub (e.g. CPA auth-file list) before deciding retry vs keep.
+type SupplyAuthPresenceChecker interface {
+	AuthFilePresent(ctx context.Context, name string) (bool, error)
+}
+
 type SupplyAdapterOperationState string
 
 const (
@@ -162,6 +168,12 @@ func (adapter *MockSupplyAdapter) SetFailure(deliveryItemID string, err error) {
 	adapter.mu.Lock()
 	defer adapter.mu.Unlock()
 	adapter.failures[deliveryItemID] = err
+}
+
+func (adapter *MockSupplyAdapter) ClearFailure(deliveryItemID string) {
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	delete(adapter.failures, deliveryItemID)
 }
 
 func (adapter *MockSupplyAdapter) Import(ctx context.Context, operation SupplyImportOperation) (SupplyImportReceipt, error) {

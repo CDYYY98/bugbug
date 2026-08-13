@@ -355,6 +355,12 @@ func TestCancelledPushRestoresScheduleDeficit(t *testing.T) {
 				!strings.Contains(text, "run_version=run_version+1")) {
 			t.Fatal("workspace kill does not fence detached push runs")
 		}
+		if file == "customer_hub_workspace_kill.go" &&
+			(!strings.Contains(text, "retry hub workspace auto-replenish remainder") ||
+				!strings.Contains(text, "Close detached push only when this kill cancelled the last unpushed seats") ||
+				!strings.Contains(text, "AND NOT EXISTS (")) {
+			t.Fatal("workspace kill must keep mixed-order push runs alive")
+		}
 	}
 }
 

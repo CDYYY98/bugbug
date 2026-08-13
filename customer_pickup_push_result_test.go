@@ -1,6 +1,46 @@
 package main
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
+
+func TestUncertainPickupReconcileOutcomeMatrix(t *testing.T) {
+	state, reason := uncertainPickupReconcileOutcome(true)
+	if state != "succeeded" || reason != "reconcile_present" {
+		t.Fatalf("present => %s/%s, want succeeded/reconcile_present", state, reason)
+	}
+	state, reason = uncertainPickupReconcileOutcome(false)
+	if state != "retryable" || reason != "reconcile_absent" {
+		t.Fatalf("absent => %s/%s, want retryable/reconcile_absent", state, reason)
+	}
+	const workers = 32
+	var wg sync.WaitGroup
+	errs := make(chan string, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 1000; i++ {
+				s, r := uncertainPickupReconcileOutcome(i%2 == 0)
+				if i%2 == 0 {
+					if s != "succeeded" || r != "reconcile_present" {
+						errs <- s + "/" + r
+						return
+					}
+				} else if s != "retryable" || r != "reconcile_absent" {
+					errs <- s + "/" + r
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("reconcile outcome race: %s", msg)
+	}
+}
 
 func TestUncertainPickupPushOpsAreReclaimable(t *testing.T) {
 	// Guard the claim switch contract: residual uncertain seats must be

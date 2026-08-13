@@ -1150,6 +1150,15 @@ func (repository *CustomerRepository) finishPickupPushOperation(ctx context.Cont
 	return nil
 }
 
+// uncertainPickupReconcileOutcome maps CPA presence to the next op state/reason
+// used when clearing stranded uncertain import rows before a push wave.
+func uncertainPickupReconcileOutcome(present bool) (nextState, reason string) {
+	if present {
+		return string(supplyOperationSucceeded), "reconcile_present"
+	}
+	return string(supplyOperationRetryable), "reconcile_absent"
+}
+
 func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx context.Context, delivery pickupSub2Delivery, config CustomerHubAdapterConfig, adapter SupplyImportAdapter, now time.Time) error {
 	checker, ok := adapter.(SupplyAuthPresenceChecker)
 	if !ok || checker == nil || len(delivery.Items) == 0 {
@@ -1203,12 +1212,8 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 				continue
 			}
 		}
-		nextState := string(supplyOperationRetryable)
-		redacted := map[string]string{"reason": "reconcile_absent"}
-		if present {
-			nextState = string(supplyOperationSucceeded)
-			redacted = map[string]string{"reason": "reconcile_present"}
-		}
+		nextState, reason := uncertainPickupReconcileOutcome(present)
+		redacted := map[string]string{"reason": reason}
 		encoded, _ := json.Marshal(redacted)
 		if _, err := repository.database.pool.Exec(ctx, `
 			UPDATE supply_adapter_operations

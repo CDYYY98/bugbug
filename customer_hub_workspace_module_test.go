@@ -172,7 +172,7 @@ func TestHubWorkspaceInventoryTimestampCast(t *testing.T) {
 	if !strings.Contains(source, "'pending', $1::timestamptz, $1::timestamptz, $1::timestamptz") {
 		t.Fatal("inventory upsert must cast next_probe_at/created_at/updated_at to timestamptz")
 	}
-	if !strings.Contains(source, "next_probe_at=$1::timestamptz + interval '60 seconds'") {
+	if !strings.Contains(source, "next_probe_at = $1::timestamptz + interval '60 seconds'") {
 		t.Fatal("probe finish must cast next_probe_at to timestamptz")
 	}
 }
@@ -189,6 +189,43 @@ func TestHubWorkspaceProbeRoundLimit(t *testing.T) {
 	t.Setenv("CODEXFLOW_HUB_WORKSPACE_PROBE_CONCURRENCY", "999")
 	if hubWorkspaceProbeRoundLimit() != 200 {
 		t.Fatalf("cap limit=%d", hubWorkspaceProbeRoundLimit())
+	}
+}
+
+func TestHubWorkspaceProbeBatchCollect(t *testing.T) {
+	now := time.Date(2026, 8, 13, 15, 0, 0, 0, time.UTC)
+	results := []hubWorkspaceProbeResult{
+		{
+			Target:  hubWorkspaceProbeTarget{HubID: "h1", WorkspaceID: "ws-a"},
+			ProbeID: "p1",
+			Alive:   true,
+			Hits: []ProbeHit{
+				{HTTPStatus: 200, Class: probeClassOK, Pinned: true, PinRef: "a.json", Attempt: 0},
+				{HTTPStatus: 0, Class: "", PinRef: ""},
+			},
+		},
+		{
+			Target:  hubWorkspaceProbeTarget{HubID: "h1", WorkspaceID: "ws-b"},
+			ProbeID: "p2",
+			Miss:    1,
+			Hits:    []ProbeHit{{HTTPStatus: 401, Class: probeClassAccountDead, PinRef: "b.json", Attempt: 0}},
+		},
+		{
+			Target: hubWorkspaceProbeTarget{HubID: "h2", WorkspaceID: "ws-c"},
+			Dead:   true,
+			Hits:   []ProbeHit{{HTTPStatus: 402, Class: probeClassWorkspaceDead, Pinned: true, PinRef: "c.json", Attempt: 0}},
+		},
+	}
+	rows := collectProbeHitRows(results, now)
+	if len(rows) != 3 {
+		t.Fatalf("hit rows=%d want 3 (empty hit dropped)", len(rows))
+	}
+	hubs, wss, states, misses := collectProbeSettlements(results)
+	if len(hubs) != 2 || states[0] != "alive" || states[1] != "pending" || misses[1] != 1 {
+		t.Fatalf("settlements hubs=%v states=%v misses=%v", hubs, states, misses)
+	}
+	if wss[0] != "ws-a" || wss[1] != "ws-b" {
+		t.Fatalf("dead workspace leaked into settlement: %v", wss)
 	}
 }
 

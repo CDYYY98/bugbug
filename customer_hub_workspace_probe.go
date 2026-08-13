@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -21,12 +20,9 @@ const (
 	hubWorkspaceProbeLease        = 45 * time.Second
 	hubWorkspaceProbeInterval     = 15 * time.Second
 	hubWorkspaceProbeConcurrency  = 80
-	hubWorkspaceProbeHTTPSlots    = 100
 	hubWorkspaceProbeMissWarn     = 5
 	hubWorkspaceProbeOverdueAfter = 90 * time.Second
 )
-
-var hubWorkspaceProbeHTTP = make(chan struct{}, hubWorkspaceProbeHTTPSlots)
 
 func hubWorkspaceProbeRoundLimit() int {
 	value := strings.TrimSpace(os.Getenv("CODEXFLOW_HUB_WORKSPACE_PROBE_CONCURRENCY"))
@@ -41,15 +37,6 @@ func hubWorkspaceProbeRoundLimit() int {
 		return 200
 	}
 	return n
-}
-
-func acquireHubWorkspaceProbeHTTP(ctx context.Context) func() {
-	select {
-	case hubWorkspaceProbeHTTP <- struct{}{}:
-		return func() { <-hubWorkspaceProbeHTTP }
-	case <-ctx.Done():
-		return func() {}
-	}
 }
 
 func runClaimedHubWorkspaceProbes(targets []hubWorkspaceProbeTarget, probe func(hubWorkspaceProbeTarget)) int {
@@ -69,6 +56,19 @@ func runClaimedHubWorkspaceProbes(targets []hubWorkspaceProbeTarget, probe func(
 	}
 	wg.Wait()
 	return int(processed.Load())
+}
+
+type hubWorkspaceProbeResult struct {
+	Target  hubWorkspaceProbeTarget
+	ProbeID string
+	Hits    []ProbeHit
+	Dead    bool
+	Alive   bool
+	Miss    int
+}
+
+func probeTargetKey(hubID, workspaceID string) string {
+	return strings.TrimSpace(hubID) + "\x00" + normalizeHubWorkspaceID(workspaceID)
 }
 
 type hubWorkspaceProbeTarget struct {
@@ -131,17 +131,44 @@ func (repository *CustomerRepository) processHubWorkspaceProbeRound(ctx context.
 	if err != nil {
 		return 0, err
 	}
+	if len(targets) == 0 {
+		return 0, nil
+	}
 	if newAdapter == nil {
 		newAdapter = func(config CustomerHubAdapterConfig) (*CustomerHubHTTPAdapter, error) {
 			return NewCustomerHubHTTPAdapter(config, nil)
 		}
 	}
-	processed := runClaimedHubWorkspaceProbes(targets, func(target hubWorkspaceProbeTarget) {
-		if err := repository.probeOneHubWorkspace(ctx, target, now, newAdapter); err != nil {
-			log.Printf("hub workspace probe hub=%s type=%s ws=%s: %v", target.HubPublicID, target.HubType, hubWorkspaceShortID(target.WorkspaceID), err)
+	adapters, err := repository.hubAdaptersForTargets(ctx, targets, newAdapter)
+	if err != nil {
+		return 0, err
+	}
+	pins := repository.loadHubWorkspaceProbePins(ctx, targets, adapters)
+	results := make([]hubWorkspaceProbeResult, len(targets))
+	var wg sync.WaitGroup
+	for i, target := range targets {
+		i, target := i, target
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = executeHubWorkspaceProbeHTTP(ctx, target, adapters[target.HubID], pins[probeTargetKey(target.HubID, target.WorkspaceID)])
+		}()
+	}
+	wg.Wait()
+	for i := range results {
+		if results[i].Dead && !hubWorkspaceProbeKillEnabled() {
+			log.Printf("hub workspace probe dry-log kill hub=%s type=%s ws=%s probe=%s",
+				results[i].Target.HubPublicID, results[i].Target.HubType, results[i].Target.WorkspaceID, results[i].ProbeID)
+			results[i].Dead = false
+			results[i].Alive = true
+			results[i].Miss = 0
 		}
-	})
-	return processed, nil
+	}
+	if err := repository.persistHubWorkspaceProbeRound(ctx, results, now); err != nil {
+		return 0, err
+	}
+	repository.applyHubWorkspaceProbeKills(ctx, results, adapters, now)
+	return len(results), nil
 }
 
 func (repository *CustomerRepository) upsertHubWorkspaceInventory(ctx context.Context, now time.Time) error {
@@ -271,15 +298,23 @@ func (repository *CustomerRepository) claimHubWorkspaceProbes(ctx context.Contex
 		return nil, err
 	}
 	leaseUntil := now.UTC().Add(hubWorkspaceProbeLease)
-	for _, target := range targets {
+	hubIDs := make([]string, len(targets))
+	workspaceIDs := make([]string, len(targets))
+	for i, target := range targets {
+		hubIDs[i] = target.HubID
+		workspaceIDs[i] = target.WorkspaceID
+	}
+	if len(targets) > 0 {
 		if _, err := tx.Exec(ctx, `
-			UPDATE hub_workspace_kill
+			UPDATE hub_workspace_kill k
 			SET state='probing',
-			    probe_lease_until=$3::timestamptz,
-			    probe_lease_owner=$4,
-			    updated_at=$1::timestamptz
-			WHERE hub_connection_id=$2::uuid AND workspace_id=$5`,
-			now.UTC(), target.HubID, leaseUntil, owner, target.WorkspaceID); err != nil {
+			    probe_lease_until=$1::timestamptz,
+			    probe_lease_owner=$2,
+			    updated_at=$3::timestamptz
+			FROM unnest($4::uuid[], $5::text[]) AS claimed(hub_id, workspace_id)
+			WHERE k.hub_connection_id = claimed.hub_id
+			  AND k.workspace_id = claimed.workspace_id`,
+			leaseUntil, owner, now.UTC(), hubIDs, workspaceIDs); err != nil {
 			return nil, err
 		}
 	}
@@ -289,36 +324,16 @@ func (repository *CustomerRepository) claimHubWorkspaceProbes(ctx context.Contex
 	return targets, nil
 }
 
-func (repository *CustomerRepository) probeOneHubWorkspace(ctx context.Context, target hubWorkspaceProbeTarget, now time.Time, newAdapter func(CustomerHubAdapterConfig) (*CustomerHubHTTPAdapter, error)) error {
-	module := hubWorkspaceModuleFor(target.HubType)
-	if module == nil {
-		log.Printf("hub workspace probe skip unknown hub_type=%s hub=%s", target.HubType, target.HubPublicID)
-		return repository.finishHubWorkspaceProbeMiss(ctx, target, now, 0)
-	}
-	config, err := repository.loadHubAdapterConfigByInternalID(ctx, target.HubID)
-	if err != nil {
-		return repository.finishHubWorkspaceProbeMiss(ctx, target, now, 0)
-	}
-	adapter, err := newAdapter(config)
-	if err != nil {
-		return repository.finishHubWorkspaceProbeMiss(ctx, target, now, 0)
-	}
-	pins, err := module.PinCandidates(ctx, repository, adapter, target.WorkspaceID)
-	if err != nil {
-		var management *CustomerHubManagementError
-		if errors.As(err, &management) && management.Unauthorized() {
-			return repository.finishHubWorkspaceProbeMiss(ctx, target, now, 0)
-		}
-		if len(pins) == 0 {
-			return repository.finishHubWorkspaceProbeMiss(ctx, target, now, 0)
-		}
-	}
-	if len(pins) == 0 {
-		return repository.finishHubWorkspaceProbeMiss(ctx, target, now, 0)
-	}
+func executeHubWorkspaceProbeHTTP(ctx context.Context, target hubWorkspaceProbeTarget, adapter *CustomerHubHTTPAdapter, pins []ProbePin) hubWorkspaceProbeResult {
+	result := hubWorkspaceProbeResult{Target: target, Miss: 1}
 	probeID, err := newSupplyID()
 	if err != nil {
-		return err
+		return result
+	}
+	result.ProbeID = probeID
+	module := hubWorkspaceModuleFor(target.HubType)
+	if module == nil || adapter == nil || len(pins) == 0 {
+		return result
 	}
 	hits := make([]ProbeHit, hubWorkspaceProbeAttempts)
 	var dead atomic.Bool
@@ -330,11 +345,6 @@ func (repository *CustomerRepository) probeOneHubWorkspace(ctx context.Context, 
 		wg.Add(1)
 		go func(attempt int, pin ProbePin) {
 			defer wg.Done()
-			if dead.Load() {
-				return
-			}
-			release := acquireHubWorkspaceProbeHTTP(probeCtx)
-			defer release()
 			if dead.Load() || probeCtx.Err() != nil {
 				return
 			}
@@ -354,36 +364,116 @@ func (repository *CustomerRepository) probeOneHubWorkspace(ctx context.Context, 
 		}(attempt, pin)
 	}
 	wg.Wait()
-	if err := repository.insertHubWorkspaceProbeHits(ctx, probeID, target, hits, now); err != nil {
-		log.Printf("hub workspace probe hit persist: %v", err)
+	result.Hits = hits
+	_, pinnedDead, pinnedAlive, _ := decideHubWorkspaceProbeOutcome(hits)
+	result.Dead = pinnedDead
+	result.Alive = pinnedAlive && !pinnedDead
+	if result.Alive || result.Dead {
+		result.Miss = 0
 	}
-	return repository.finishHubWorkspaceProbeRound(ctx, target, probeID, hits, now)
+	return result
 }
 
-func (repository *CustomerRepository) insertHubWorkspaceProbeHits(ctx context.Context, probeID string, target hubWorkspaceProbeTarget, hits []ProbeHit, now time.Time) error {
-	args := make([]any, 0, len(hits)*11)
-	var values []string
-	for _, hit := range hits {
-		if hit.Class == "" && hit.HTTPStatus == 0 && hit.PinRef == "" {
+func collectProbeHitRows(results []hubWorkspaceProbeResult, now time.Time) [][]any {
+	rows := make([][]any, 0, len(results)*hubWorkspaceProbeAttempts)
+	for _, result := range results {
+		for _, hit := range result.Hits {
+			if hit.Class == "" && hit.HTTPStatus == 0 && hit.PinRef == "" {
+				continue
+			}
+			rows = append(rows, []any{
+				result.ProbeID, result.Target.HubID, result.Target.HubType, result.Target.WorkspaceID, hit.Attempt,
+				hit.HTTPStatus, string(hit.Class), hit.Pinned, hit.PinRef, hit.LatencyMS, now.UTC(),
+			})
+		}
+	}
+	return rows
+}
+
+func collectProbeSettlements(results []hubWorkspaceProbeResult) (hubIDs, workspaceIDs, states []string, misses []int32) {
+	for _, result := range results {
+		if result.Dead {
 			continue
 		}
-		n := len(args) + 1
-		values = append(values, fmt.Sprintf(
-			"($%d,$%d::uuid,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d::timestamptz)",
-			n, n+1, n+2, n+3, n+4, n+5, n+6, n+7, n+8, n+9, n+10,
-		))
-		args = append(args, probeID, target.HubID, target.HubType, target.WorkspaceID, hit.Attempt,
-			hit.HTTPStatus, string(hit.Class), hit.Pinned, hit.PinRef, hit.LatencyMS, now.UTC())
+		state := "pending"
+		miss := result.Miss
+		if result.Alive {
+			state = "alive"
+			miss = 0
+		}
+		hubIDs = append(hubIDs, result.Target.HubID)
+		workspaceIDs = append(workspaceIDs, result.Target.WorkspaceID)
+		states = append(states, state)
+		misses = append(misses, int32(miss))
 	}
-	if len(values) == 0 {
+	return hubIDs, workspaceIDs, states, misses
+}
+
+func (repository *CustomerRepository) persistHubWorkspaceProbeRound(ctx context.Context, results []hubWorkspaceProbeResult, now time.Time) error {
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return nil
+	}
+	if rows := collectProbeHitRows(results, now); len(rows) > 0 {
+		_, err := repository.database.pool.CopyFrom(ctx, pgx.Identifier{"hub_workspace_probe_hit"},
+			[]string{"probe_id", "hub_connection_id", "hub_type", "workspace_id", "attempt", "http_status", "class", "pinned", "pin_ref", "latency_ms", "created_at"},
+			pgx.CopyFromSlice(len(rows), func(i int) ([]any, error) { return rows[i], nil }))
+		if err != nil {
+			return fmt.Errorf("copy probe hits: %w", err)
+		}
+	}
+	hubIDs, workspaceIDs, states, misses := collectProbeSettlements(results)
+	if len(hubIDs) == 0 {
 		return nil
 	}
 	_, err := repository.database.pool.Exec(ctx, `
-		INSERT INTO hub_workspace_probe_hit (
-			probe_id, hub_connection_id, hub_type, workspace_id, attempt,
-			http_status, class, pinned, pin_ref, latency_ms, created_at
-		) VALUES `+strings.Join(values, ","), args...)
+		UPDATE hub_workspace_kill k
+		SET state = v.state,
+		    last_probed_at = $1::timestamptz,
+		    next_probe_at = $1::timestamptz + interval '60 seconds',
+		    probe_lease_until = NULL,
+		    probe_lease_owner = '',
+		    consecutive_miss = CASE
+		        WHEN v.state = 'alive' THEN 0
+		        ELSE k.consecutive_miss + v.miss
+		    END,
+		    updated_at = $1::timestamptz
+		FROM unnest($2::uuid[], $3::text[], $4::text[], $5::int[]) AS v(hub_id, workspace_id, state, miss)
+		WHERE k.hub_connection_id = v.hub_id
+		  AND k.workspace_id = v.workspace_id
+		  AND k.state IN ('pending', 'probing', 'alive')`,
+		now.UTC(), hubIDs, workspaceIDs, states, misses)
 	return err
+}
+
+func (repository *CustomerRepository) applyHubWorkspaceProbeKills(ctx context.Context, results []hubWorkspaceProbeResult, adapters map[string]*CustomerHubHTTPAdapter, now time.Time) {
+	for _, result := range results {
+		if !result.Dead {
+			continue
+		}
+		if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
+			HubID:       result.Target.HubID,
+			HubPublicID: result.Target.HubPublicID,
+			HubType:     result.Target.HubType,
+			WorkspaceID: result.Target.WorkspaceID,
+			Class:       probeClassWorkspaceDead,
+			Reason:      hubWorkspaceKilledReason(result.Target.HubType),
+			ProbeID:     result.ProbeID,
+			Now:         now,
+		}); err != nil {
+			log.Printf("hub workspace probe kill hub=%s ws=%s: %v", result.Target.HubPublicID, result.Target.WorkspaceID, err)
+			continue
+		}
+		module := hubWorkspaceModuleFor(result.Target.HubType)
+		adapter := adapters[result.Target.HubID]
+		if module == nil || adapter == nil {
+			continue
+		}
+		var organizationID string
+		_ = repository.database.pool.QueryRow(ctx, `SELECT organization_id::text FROM customer_hub_connections WHERE id=$1::uuid`, result.Target.HubID).Scan(&organizationID)
+		if err := module.ComplementAfterKill(ctx, repository, adapter, organizationID, result.Target.WorkspaceID); err != nil {
+			log.Printf("hub workspace complement hub=%s ws=%s: %v", result.Target.HubPublicID, result.Target.WorkspaceID, err)
+		}
+	}
 }
 
 func decideHubWorkspaceProbeOutcome(hits []ProbeHit) (class ProbeClass, pinnedDead bool, pinnedAlive bool, hubAuth bool) {
@@ -405,90 +495,6 @@ func decideHubWorkspaceProbeOutcome(hits []ProbeHit) (class ProbeClass, pinnedDe
 		return probeClassOK, false, true, hubAuth
 	}
 	return probeClassTimeout, false, false, hubAuth
-}
-
-func (repository *CustomerRepository) finishHubWorkspaceProbeRound(ctx context.Context, target hubWorkspaceProbeTarget, probeID string, hits []ProbeHit, now time.Time) error {
-	class, pinnedDead, pinnedAlive, hubAuth := decideHubWorkspaceProbeOutcome(hits)
-	if pinnedDead {
-		if !hubWorkspaceProbeKillEnabled() {
-			log.Printf("hub workspace probe dry-log kill hub=%s type=%s ws=%s probe=%s", target.HubPublicID, target.HubType, target.WorkspaceID, probeID)
-			return repository.finishHubWorkspaceProbeAlive(ctx, target, now, 0)
-		}
-		if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
-			HubID:       target.HubID,
-			HubPublicID: target.HubPublicID,
-			HubType:     target.HubType,
-			WorkspaceID: target.WorkspaceID,
-			Class:       probeClassWorkspaceDead,
-			Reason:      hubWorkspaceKilledReason(target.HubType),
-			ProbeID:     probeID,
-			Now:         now,
-		}); err != nil {
-			return err
-		}
-		module := hubWorkspaceModuleFor(target.HubType)
-		if module == nil {
-			return nil
-		}
-		config, cfgErr := repository.loadHubAdapterConfigByInternalID(ctx, target.HubID)
-		if cfgErr != nil {
-			return nil
-		}
-		adapter, adErr := NewCustomerHubHTTPAdapter(config, nil)
-		if adErr != nil {
-			return nil
-		}
-		var organizationID string
-		_ = repository.database.pool.QueryRow(ctx, `SELECT organization_id::text FROM customer_hub_connections WHERE id=$1::uuid`, target.HubID).Scan(&organizationID)
-		if compErr := module.ComplementAfterKill(ctx, repository, adapter, organizationID, target.WorkspaceID); compErr != nil {
-			log.Printf("hub workspace complement hub=%s ws=%s: %v", target.HubPublicID, target.WorkspaceID, compErr)
-		}
-		return nil
-	}
-	if pinnedAlive {
-		return repository.finishHubWorkspaceProbeAlive(ctx, target, now, 0)
-	}
-	_ = class
-	_ = hubAuth
-	return repository.finishHubWorkspaceProbeMiss(ctx, target, now, 1)
-}
-
-func (repository *CustomerRepository) finishHubWorkspaceProbeAlive(ctx context.Context, target hubWorkspaceProbeTarget, now time.Time, missDelta int) error {
-	_, err := repository.database.pool.Exec(ctx, `
-		UPDATE hub_workspace_kill
-		SET state='alive',
-		    last_probed_at=$1::timestamptz,
-		    next_probe_at=$1::timestamptz + interval '60 seconds',
-		    probe_lease_until=NULL,
-		    probe_lease_owner='',
-		    consecutive_miss=CASE WHEN $4 > 0 THEN consecutive_miss + $4 ELSE 0 END,
-		    updated_at=$1::timestamptz
-		WHERE hub_connection_id=$2::uuid AND workspace_id=$3 AND state IN ('pending', 'probing', 'alive')`,
-		now.UTC(), target.HubID, target.WorkspaceID, missDelta)
-	return err
-}
-
-func (repository *CustomerRepository) finishHubWorkspaceProbeMiss(ctx context.Context, target hubWorkspaceProbeTarget, now time.Time, missDelta int) error {
-	if missDelta < 1 {
-		missDelta = 1
-	}
-	var miss int
-	err := repository.database.pool.QueryRow(ctx, `
-		UPDATE hub_workspace_kill
-		SET state='pending',
-		    last_probed_at=$1::timestamptz,
-		    next_probe_at=$1::timestamptz + interval '60 seconds',
-		    probe_lease_until=NULL,
-		    probe_lease_owner='',
-		    consecutive_miss=consecutive_miss + $4,
-		    updated_at=$1::timestamptz
-		WHERE hub_connection_id=$2::uuid AND workspace_id=$3 AND state IN ('pending', 'probing', 'alive')
-		RETURNING consecutive_miss`,
-		now.UTC(), target.HubID, target.WorkspaceID, missDelta).Scan(&miss)
-	if err == nil && miss >= hubWorkspaceProbeMissWarn {
-		log.Printf("hub workspace probe miss hub=%s type=%s ws=%s consecutive_miss=%d", target.HubPublicID, target.HubType, target.WorkspaceID, miss)
-	}
-	return err
 }
 
 func (repository *CustomerRepository) loadHubWorkspaceCoverage(ctx context.Context, now time.Time) ([]hubWorkspaceCoverage, error) {
@@ -527,6 +533,142 @@ func (repository *CustomerRepository) logHubWorkspaceCoverage(ctx context.Contex
 			log.Printf("hub workspace probe overdue hub_type=%s alive_overdue=%d", row.HubType, row.AliveOverdue)
 		}
 	}
+}
+
+func (repository *CustomerRepository) hubAdaptersForTargets(ctx context.Context, targets []hubWorkspaceProbeTarget, newAdapter func(CustomerHubAdapterConfig) (*CustomerHubHTTPAdapter, error)) (map[string]*CustomerHubHTTPAdapter, error) {
+	adapters := make(map[string]*CustomerHubHTTPAdapter, 4)
+	for _, target := range targets {
+		if _, ok := adapters[target.HubID]; ok {
+			continue
+		}
+		config, err := repository.loadHubAdapterConfigByInternalID(ctx, target.HubID)
+		if err != nil {
+			return nil, err
+		}
+		adapter, err := newAdapter(config)
+		if err != nil {
+			return nil, err
+		}
+		adapters[target.HubID] = adapter
+	}
+	return adapters, nil
+}
+
+func appendProbePin(pins map[string][]ProbePin, seen map[string]map[string]struct{}, key, ref, workspaceID string) {
+	if ref == "" || len(pins[key]) >= 10 {
+		return
+	}
+	if seen[key] == nil {
+		seen[key] = map[string]struct{}{}
+	}
+	if _, ok := seen[key][ref]; ok {
+		return
+	}
+	seen[key][ref] = struct{}{}
+	pins[key] = append(pins[key], ProbePin{Ref: ref, WorkspaceID: workspaceID})
+}
+
+func (repository *CustomerRepository) loadHubWorkspaceProbePins(ctx context.Context, targets []hubWorkspaceProbeTarget, adapters map[string]*CustomerHubHTTPAdapter) map[string][]ProbePin {
+	pins := make(map[string][]ProbePin, len(targets))
+	seen := make(map[string]map[string]struct{}, len(targets))
+	cpaIDs := make([]string, 0, len(targets))
+	sub2Hubs := map[string]struct{}{}
+	sub2IDs := make([]string, 0, len(targets))
+	cpaKeys := map[string][]string{}
+	for _, target := range targets {
+		workspaceID := normalizeHubWorkspaceID(target.WorkspaceID)
+		switch strings.ToLower(target.HubType) {
+		case "cpa":
+			cpaIDs = append(cpaIDs, workspaceID)
+			cpaKeys[workspaceID] = append(cpaKeys[workspaceID], probeTargetKey(target.HubID, workspaceID))
+		case "sub2api":
+			sub2Hubs[target.HubID] = struct{}{}
+			sub2IDs = append(sub2IDs, workspaceID)
+		}
+	}
+	if len(cpaIDs) > 0 && repository != nil && repository.database != nil && repository.database.pool != nil {
+		rows, err := repository.database.pool.Query(ctx, `
+			SELECT lower(btrim(workspace_id)), lower(btrim(email))
+			FROM (
+				SELECT identity.workspace_external_id AS workspace_id, identity.canonical_email_normalized AS email
+				FROM supply_identities identity
+				WHERE lower(identity.workspace_external_id) = ANY($1::text[])
+				UNION
+				SELECT item.workspace_id_snapshot, item.email_snapshot
+				FROM supply_delivery_items item
+				WHERE lower(item.workspace_id_snapshot) = ANY($1::text[])
+				UNION
+				SELECT warranty.workspace_external_id, warranty.email_normalized
+				FROM customer_delivery_warranties warranty
+				WHERE lower(warranty.workspace_external_id) = ANY($1::text[])
+			) emails
+			WHERE email IS NOT NULL AND btrim(email) <> ''`, cpaIDs)
+		if err == nil {
+			for rows.Next() {
+				var workspaceID, email string
+				if rows.Scan(&workspaceID, &email) != nil {
+					continue
+				}
+				short := hubWorkspaceShortID(workspaceID)
+				if short == "" {
+					continue
+				}
+				for _, key := range cpaKeys[workspaceID] {
+					appendProbePin(pins, seen, key, email+"."+short+".json", workspaceID)
+				}
+			}
+			rows.Close()
+		}
+	}
+	for _, target := range targets {
+		if !strings.EqualFold(target.HubType, "cpa") {
+			continue
+		}
+		key := probeTargetKey(target.HubID, target.WorkspaceID)
+		if len(pins[key]) > 0 {
+			continue
+		}
+		if short := hubWorkspaceShortID(target.WorkspaceID); short != "" {
+			appendProbePin(pins, seen, key, "probe."+short+".json", normalizeHubWorkspaceID(target.WorkspaceID))
+		}
+	}
+	if len(sub2IDs) > 0 && repository != nil && repository.database != nil && repository.database.pool != nil {
+		hubIDs := make([]string, 0, len(sub2Hubs))
+		for hubID := range sub2Hubs {
+			hubIDs = append(hubIDs, hubID)
+		}
+		rows, err := repository.database.pool.Query(ctx, `
+			SELECT warranty.hub_id::text, lower(warranty.workspace_external_id), warranty.hub_account_id
+			FROM customer_delivery_warranties warranty
+			WHERE warranty.hub_id = ANY($1::uuid[])
+			  AND lower(warranty.workspace_external_id) = ANY($2::text[])
+			  AND COALESCE(warranty.hub_account_id, '') ~ '^[0-9]+$'`, hubIDs, sub2IDs)
+		if err == nil {
+			for rows.Next() {
+				var hubID, workspaceID, accountID string
+				if rows.Scan(&hubID, &workspaceID, &accountID) != nil {
+					continue
+				}
+				appendProbePin(pins, seen, probeTargetKey(hubID, workspaceID), strings.TrimSpace(accountID), workspaceID)
+			}
+			rows.Close()
+		}
+	}
+	for hubID := range sub2Hubs {
+		adapter := adapters[hubID]
+		if adapter == nil {
+			continue
+		}
+		accounts, err := adapter.ListSub2Accounts(ctx)
+		if err != nil {
+			continue
+		}
+		for _, account := range accounts {
+			workspaceID := normalizeHubWorkspaceID(account.WorkspaceID)
+			appendProbePin(pins, seen, probeTargetKey(hubID, workspaceID), strconv.FormatInt(account.ID, 10), workspaceID)
+		}
+	}
+	return pins
 }
 
 func (repository *CustomerRepository) loadHubAdapterConfigByInternalID(ctx context.Context, hubID string) (CustomerHubAdapterConfig, error) {

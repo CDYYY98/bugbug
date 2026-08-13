@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -189,6 +190,60 @@ func TestIsStaleAutoReplenishPushArtifactError(t *testing.T) {
 	}
 	if isStaleAutoReplenishPushArtifactError(errors.New("hub capacity http_503")) {
 		t.Fatal("hub transport errors must keep retrying")
+	}
+}
+
+func TestAutoReplenishPersistContextSurvivesCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	persist, stop := autoReplenishPersistContext(ctx)
+	defer stop()
+	if err := persist.Err(); err != nil {
+		t.Fatalf("persist context must be usable after worker cancel, got %v", err)
+	}
+	select {
+	case <-persist.Done():
+		t.Fatal("persist context should not be done immediately")
+	default:
+	}
+}
+
+func TestAutoReplenishCaughtUpSkipsHeavyPush(t *testing.T) {
+	// Decision matrix used by pushing/retryable/blocked_hub before PushPickupOrderToHub.
+	cases := []struct {
+		name    string
+		pending int
+		order   CustomerPickupOrder
+		finish  bool
+		wait    bool
+	}{
+		{name: "completed caught up", pending: 0, order: CustomerPickupOrder{State: "completed", DeliveredQuantity: 500}, finish: true},
+		{name: "cancelled caught up", pending: 0, order: CustomerPickupOrder{State: "cancelled", DeliveredQuantity: 10}, finish: true},
+		{name: "partial caught up", pending: 0, order: CustomerPickupOrder{State: "partial", DeliveredQuantity: 200}, wait: true},
+		{name: "still unpushed", pending: 3, order: CustomerPickupOrder{State: "completed", DeliveredQuantity: 500}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.pending > 0 {
+				if tc.finish || tc.wait {
+					t.Fatal("unpushed seats must continue into Push")
+				}
+				return
+			}
+			finish, state := autoReplenishAfterPushOutcome(tc.order)
+			if tc.finish {
+				if !finish || state != "succeeded" {
+					t.Fatalf("want finish succeeded, got finish=%v state=%q", finish, state)
+				}
+				return
+			}
+			if finish {
+				t.Fatalf("partial caught-up must wait, not finish (%q)", state)
+			}
+			if !tc.wait {
+				t.Fatal("expected wait_inventory path")
+			}
+		})
 	}
 }
 

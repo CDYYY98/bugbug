@@ -673,7 +673,37 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			run.InternalID, now.Add(waitFor), now, run.RunVersion)
 		return requireAutoReplenishRunLease(command, err)
 
-	case "pushing":
+	case "pushing", "retryable", "blocked_hub":
+		// Catch up / finish without re-entering a heavy Push when every delivered
+		// seat already has a succeeded import. Otherwise a slow Push + worker
+		// context deadline leaves the run stuck in pushing forever (retry cannot
+		// persist on a cancelled ctx), and retryable/blocked_hub previously
+		// fell through as a no-op.
+		order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID)
+		if orderErr != nil {
+			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(orderErr, "读取自动订单失败"), now)
+		}
+		if run.AutoPush {
+			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
+			if pendingErr != nil {
+				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
+			}
+			if pending == 0 {
+				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+					message := ""
+					if order.State == "cancelled" {
+						message = "订单保留期已结束，已推送已交付部分"
+					}
+					return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
+				}
+				command, err := repository.database.pool.Exec(ctx, `
+					UPDATE customer_auto_replenish_runs
+					SET state='waiting_inventory', next_attempt_at=$2, last_error='', updated_at=$3
+					WHERE id=$1 AND run_version=$4`,
+					run.InternalID, now.Add(15*time.Second), now, run.RunVersion)
+				return requireAutoReplenishRunLease(command, err)
+			}
+		}
 		result, err := repository.PushPickupOrderToHub(ctx, run.Principal, run.PickupOrderID, run.HubID, now, client)
 		if err != nil {
 			if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
@@ -683,10 +713,8 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			// is expired") must not retry forever and block the next schedule claim.
 			// Real hub/auth/network errors still retry even when the shelf order is done.
 			if isStaleAutoReplenishPushArtifactError(err) {
-				if order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID); orderErr == nil {
-					if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-						return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
-					}
+				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+					return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
 				}
 			}
 			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
@@ -824,15 +852,27 @@ func (repository *CustomerRepository) ensureAutoReplenishRunLease(ctx context.Co
 	return requireAutoReplenishRunLease(command, err)
 }
 
+func autoReplenishPersistContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	// Worker advance may already be cancelled (context deadline) when we still
+	// must persist retryable/finish transitions so the run does not stick in
+	// pushing with a dead lease.
+	if ctx == nil || ctx.Err() != nil {
+		return context.WithTimeout(context.Background(), 15*time.Second)
+	}
+	return context.WithTimeout(ctx, 15*time.Second)
+}
+
 func (repository *CustomerRepository) retryAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, message string, now time.Time) error {
 	_ = now
+	persistCtx, cancel := autoReplenishPersistContext(ctx)
+	defer cancel()
 	delay := autoReplenishRetryBase * time.Duration(1<<min(max(run.AttemptCount-1, 0), 5))
-	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := repository.database.pool.BeginTx(persistCtx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	command, err := tx.Exec(ctx, `
+	defer func() { _ = tx.Rollback(persistCtx) }()
+	command, err := tx.Exec(persistCtx, `
 		UPDATE customer_auto_replenish_runs
 		SET state='retryable', next_attempt_at=clock_timestamp()+$2::interval,
 		    last_error=$3, updated_at=clock_timestamp()
@@ -841,24 +881,26 @@ func (repository *CustomerRepository) retryAutoReplenishRun(ctx context.Context,
 	if err := requireAutoReplenishRunLease(command, err); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `
+	if _, err := tx.Exec(persistCtx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state='delivering', last_trigger_reason='retry_scheduled',
 		    last_error=$2, updated_at=clock_timestamp(), version=version+1
 		WHERE organization_id=$1`, run.Principal.OrganizationID, message); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return tx.Commit(persistCtx)
 }
 
 func (repository *CustomerRepository) blockAutoReplenishHub(ctx context.Context, run CustomerAutoReplenishRun, message string, now time.Time) error {
 	_ = now
-	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	persistCtx, cancel := autoReplenishPersistContext(ctx)
+	defer cancel()
+	tx, err := repository.database.pool.BeginTx(persistCtx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	command, err := tx.Exec(ctx, `
+	defer func() { _ = tx.Rollback(persistCtx) }()
+	command, err := tx.Exec(persistCtx, `
 		UPDATE customer_auto_replenish_runs
 		SET state='blocked_hub', next_attempt_at=clock_timestamp()+interval '1 minute',
 		    last_error=$2, updated_at=clock_timestamp()
@@ -867,18 +909,20 @@ func (repository *CustomerRepository) blockAutoReplenishHub(ctx context.Context,
 	if err := requireAutoReplenishRunLease(command, err); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `
+	if _, err := tx.Exec(persistCtx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state='blocked_hub', last_trigger_reason='hub_push_blocked',
 		    last_error=$2, updated_at=clock_timestamp(), version=version+1
 		WHERE organization_id=$1`, run.Principal.OrganizationID, message); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return tx.Commit(persistCtx)
 }
 
 func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, state, message string, now time.Time) error {
 	_ = now
+	persistCtx, cancel := autoReplenishPersistContext(ctx)
+	defer cancel()
 	policyState := "cooldown"
 	trigger := "run_" + state
 	switch state {
@@ -896,12 +940,12 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 		// Legacy terminal path: completed_at is set; do not enter manual_review latch.
 		policyState = "cooldown"
 	}
-	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := repository.database.pool.BeginTx(persistCtx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	command, err := tx.Exec(ctx, `
+	defer func() { _ = tx.Rollback(persistCtx) }()
+	command, err := tx.Exec(persistCtx, `
 		UPDATE customer_auto_replenish_runs
 		SET state=$2, next_attempt_at=NULL, last_error=$3,
 		    completed_at=CASE WHEN $2 = 'blocked_hub' THEN NULL ELSE clock_timestamp() END,
@@ -917,7 +961,7 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 	// is also excluded from claimDue until heal flips policy_state back.
 	// Uncertain is no longer a permanent org latch (retry path preferred; finish is legacy).
 	manualReview := state == "failed"
-	if _, err := tx.Exec(ctx, `
+	if _, err := tx.Exec(persistCtx, `
 		UPDATE customer_auto_replenish_settings
 		SET policy_state=$2, last_trigger_reason=$3, last_error=$4,
 		    last_execution_at=CASE WHEN $5 THEN clock_timestamp() ELSE last_execution_at END,
@@ -931,7 +975,7 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 		run.Principal.OrganizationID, policyState, trigger, message, state == "succeeded", manualReview); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return tx.Commit(persistCtx)
 }
 
 func (repository *CustomerRepository) setAutoReplenishPolicyStatus(ctx context.Context, organizationID, state, reason, message string, available *int, now time.Time) {

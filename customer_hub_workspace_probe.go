@@ -111,7 +111,7 @@ func (repository *CustomerRepository) upsertHubWorkspaceInventory(ctx context.Co
 		         THEN left(lower(btrim(source.workspace_id)), position('-' in lower(btrim(source.workspace_id)))-1)
 		         ELSE left(lower(btrim(source.workspace_id)), 8)
 		       END,
-		       'pending', $1, $1, $1
+		       'pending', $1::timestamptz, $1::timestamptz, $1::timestamptz
 		FROM customer_hub_connections hub
 		JOIN (
 			SELECT pickup.organization_id, item.workspace_id_snapshot AS workspace_id, NULL::uuid AS hub_id
@@ -198,10 +198,10 @@ func (repository *CustomerRepository) claimHubWorkspaceProbes(ctx context.Contex
 		JOIN customer_hub_connections hub ON hub.id = k.hub_connection_id
 		WHERE (
 		        k.state IN ('pending', 'alive')
-		        OR (k.state = 'probing' AND (k.probe_lease_until IS NULL OR k.probe_lease_until < $1))
+		        OR (k.state = 'probing' AND (k.probe_lease_until IS NULL OR k.probe_lease_until < $1::timestamptz))
 		      )
-		  AND k.next_probe_at <= $1
-		  AND (k.probe_lease_until IS NULL OR k.probe_lease_until < $1)
+		  AND k.next_probe_at <= $1::timestamptz
+		  AND (k.probe_lease_until IS NULL OR k.probe_lease_until < $1::timestamptz)
 		  AND NOT EXISTS (
 			SELECT 1 FROM chatgpt_workspace_kill g WHERE g.workspace_id = k.workspace_id
 		  )
@@ -230,9 +230,9 @@ func (repository *CustomerRepository) claimHubWorkspaceProbes(ctx context.Contex
 		if _, err := tx.Exec(ctx, `
 			UPDATE hub_workspace_kill
 			SET state='probing',
-			    probe_lease_until=$3,
+			    probe_lease_until=$3::timestamptz,
 			    probe_lease_owner=$4,
-			    updated_at=$1
+			    updated_at=$1::timestamptz
 			WHERE hub_connection_id=$2::uuid AND workspace_id=$5`,
 			now.UTC(), target.HubID, leaseUntil, owner, target.WorkspaceID); err != nil {
 			return nil, err
@@ -399,12 +399,12 @@ func (repository *CustomerRepository) finishHubWorkspaceProbeAlive(ctx context.C
 	_, err := repository.database.pool.Exec(ctx, `
 		UPDATE hub_workspace_kill
 		SET state='alive',
-		    last_probed_at=$1,
-		    next_probe_at=$1 + interval '60 seconds',
+		    last_probed_at=$1::timestamptz,
+		    next_probe_at=$1::timestamptz + interval '60 seconds',
 		    probe_lease_until=NULL,
 		    probe_lease_owner='',
 		    consecutive_miss=CASE WHEN $4 > 0 THEN consecutive_miss + $4 ELSE 0 END,
-		    updated_at=$1
+		    updated_at=$1::timestamptz
 		WHERE hub_connection_id=$2::uuid AND workspace_id=$3 AND state IN ('pending', 'probing', 'alive')`,
 		now.UTC(), target.HubID, target.WorkspaceID, missDelta)
 	return err
@@ -418,12 +418,12 @@ func (repository *CustomerRepository) finishHubWorkspaceProbeMiss(ctx context.Co
 	err := repository.database.pool.QueryRow(ctx, `
 		UPDATE hub_workspace_kill
 		SET state='pending',
-		    last_probed_at=$1,
-		    next_probe_at=$1 + interval '60 seconds',
+		    last_probed_at=$1::timestamptz,
+		    next_probe_at=$1::timestamptz + interval '60 seconds',
 		    probe_lease_until=NULL,
 		    probe_lease_owner='',
 		    consecutive_miss=consecutive_miss + $4,
-		    updated_at=$1
+		    updated_at=$1::timestamptz
 		WHERE hub_connection_id=$2::uuid AND workspace_id=$3 AND state IN ('pending', 'probing', 'alive')
 		RETURNING consecutive_miss`,
 		now.UTC(), target.HubID, target.WorkspaceID, missDelta).Scan(&miss)

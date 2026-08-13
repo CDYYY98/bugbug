@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 )
@@ -157,5 +158,19 @@ func TestWorkspaceDeadText(t *testing.T) {
 	}
 	if workspaceDeadText("unauthorized") || workspaceDeadText("rate limited") {
 		t.Fatal("401/429 must not be workspace dead")
+	}
+}
+
+func TestHubWorkspaceInventoryTimestampCast(t *testing.T) {
+	payload, err := os.ReadFile("customer_hub_workspace_probe.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	if !strings.Contains(source, "'pending', $1::timestamptz, $1::timestamptz, $1::timestamptz") {
+		t.Fatal("inventory upsert must cast next_probe_at/created_at/updated_at to timestamptz")
+	}
+	if !strings.Contains(source, "next_probe_at=$1::timestamptz + interval '60 seconds'") {
+		t.Fatal("probe finish must cast next_probe_at to timestamptz")
 	}
 }

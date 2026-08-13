@@ -109,6 +109,20 @@ func (repository *CustomerRepository) cpaWorkspacePushSkipReason(
 	if cpaWorkspaceIsKilled(workspaceID) {
 		return "cpa workspace payment required"
 	}
+	if adapter != nil && adapter.cpaWorkspaceDead(workspaceID) {
+		if repository != nil && strings.TrimSpace(adapter.config.InternalID) != "" {
+			err := repository.persistWorkspaceDead(ctx, KillHubWorkspaceInput{
+				HubID: adapter.config.InternalID, HubPublicID: adapter.config.HubID,
+				HubType: adapter.config.HubType, WorkspaceID: workspaceID,
+				Class: probeClassWorkspaceDead, Reason: hubWorkspaceKilledReason(adapter.config.HubType),
+				Now: time.Now().UTC(),
+			})
+			if err != nil {
+				return "cpa workspace deactivated on this hub; persistence failed"
+			}
+		}
+		return "cpa workspace deactivated on this hub"
+	}
 	if cpaWorkspaceOnCooldown(workspaceID) {
 		return "cpa workspace cooling after disabled readback"
 	}

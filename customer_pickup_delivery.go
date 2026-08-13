@@ -730,7 +730,7 @@ func (repository *CustomerRepository) applyCollapsedCPAPushSkip(
 		return skipClaim, nil
 	}
 	if strings.EqualFold(config.HubType, "cpa") {
-		_, _ = adapter.CPAWorkspaceDisabledStats(ctx, true)
+		_ = adapter.refreshCPADeadWorkspaces(ctx)
 	}
 	collapsed := map[string]struct{}{}
 	cancelReasons := map[string]string{}

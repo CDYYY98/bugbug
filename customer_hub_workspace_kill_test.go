@@ -229,6 +229,71 @@ func TestClaimHubWorkspaceProbeLeaseR6(t *testing.T) {
 	}
 }
 
+func TestKillHubWorkspaceUsesPersistedHubType(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	defer resetCustomerTestData(t, database)
+
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	t.Setenv("CODEXFLOW_MASTER_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+	repository := NewCustomerRepository(database)
+	principal, err := repository.CreateCustomer(ctx, CreateCustomerInput{
+		OrganizationName: "WS Authoritative Hub", Email: "ws-authoritative@example.test",
+		DisplayName: "Owner", Password: "correct-horse-battery-staple",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := true
+	hub, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
+		HubType: "sub2api", Label: "sub2", BaseURL: "https://sub2.example.test",
+		APIKey: "sub2-key", LivePushEnabled: &live,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hubID string
+	if err := database.pool.QueryRow(ctx, `SELECT id::text FROM customer_hub_connections WHERE public_id=$1`, hub.PublicID).Scan(&hubID); err != nil {
+		t.Fatal(err)
+	}
+	workspaceID := "8a6c1d2e-aaaa-4bbb-8ccc-111111111111"
+	if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
+		HubID: hubID, HubPublicID: "hub_wrong", HubType: "cpa",
+		WorkspaceID: workspaceID, Class: probeClassWorkspaceDead,
+		Reason: "ws_killed:cpa", Now: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var perHubType, globalHubType, reason string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT per_hub.hub_type, global.first_hub_type, global.reason
+		FROM hub_workspace_kill per_hub
+		JOIN chatgpt_workspace_kill global USING (workspace_id)
+		WHERE per_hub.hub_connection_id=$1::uuid AND per_hub.workspace_id=$2`,
+		hubID, workspaceID).Scan(&perHubType, &globalHubType, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if perHubType != "sub2api" || globalHubType != "sub2api" || reason != "ws_killed:sub2api" {
+		t.Fatalf("persisted hub metadata=%q/%q reason=%q", perHubType, globalHubType, reason)
+	}
+	if cpaWorkspaceIsKilled(workspaceID) {
+		t.Fatal("Sub2 kill must not enter CPA in-memory cache")
+	}
+}
+
 func TestHubWorkspaceThenOrderLockL1L5(t *testing.T) {
 	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {

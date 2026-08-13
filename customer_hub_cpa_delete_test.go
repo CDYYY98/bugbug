@@ -153,6 +153,27 @@ func TestCPAWorkspaceKilledStopsPush(t *testing.T) {
 	}
 }
 
+func TestCPADeadWorkspaceShortIsAdapterScoped(t *testing.T) {
+	dead := cpaDeadWorkspaceShortsFromList([]byte(`{"files":[
+		{"name":"a@x.com.28a86359.json","status_message":"deactivated_workspace"},
+		{"name":"b@x.com.d4b5a19d.json","status_message":""}
+	]}`))
+	adapterA := &CustomerHubHTTPAdapter{authDeadShort: dead}
+	adapterB := &CustomerHubHTTPAdapter{}
+	if !adapterA.cpaWorkspaceDead("28a86359-1111-4111-8111-111111111111") {
+		t.Fatal("deactivated list entry must be remembered by the source adapter")
+	}
+	if adapterA.cpaWorkspaceDead("d4b5a19d-aaaa-4bbb-8ccc-111111111111") {
+		t.Fatal("healthy list entry must not kill live workspace")
+	}
+	if adapterB.cpaWorkspaceDead("28a86359-2222-4222-8222-222222222222") {
+		t.Fatal("CPA filename short must not leak to another hub adapter")
+	}
+	if cpaWorkspaceIsKilled("28a86359-1111-4111-8111-111111111111") {
+		t.Fatal("CPA filename short must not enter the process-global full-id kill cache")
+	}
+}
+
 func TestEnsureCPAAuthFileEnabledMissingIsUncertain(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	filename := "missing@example.com.ab12cd34.json"

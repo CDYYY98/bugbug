@@ -1044,19 +1044,29 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 		if err != nil {
 			return nil, 0, fmt.Errorf("load pickup push operation: %w", err)
 		}
-		switch pickupPushGenerationCompatibility(
+		generation := pickupPushGenerationCompatibility(
 			state, existingDigest, digest, pickupPushLegacyRequestDigest(config, item),
-		) {
+		)
+		switch generation {
 		case pickupPushGenerationPreserveSucceeded:
 			skipped++
 			continue
 		case pickupPushGenerationFailClosed:
-			redacted, _ := json.Marshal(map[string]string{"reason": "request_digest_changed"})
-			if _, err := tx.Exec(ctx, `UPDATE supply_adapter_operations SET state='uncertain', result_redacted=$2, updated_at=$3 WHERE id=$1`, operationID, redacted, now.UTC()); err != nil {
-				return nil, 0, err
+			// Destination/payload generation changed. Succeeded stays preserved
+			// above. For reclaimable states, rewrite the digest and retry instead
+			// of fail-closing into permanent uncertain (CPA converter / credential
+			// refresh otherwise strands seats in request_digest_changed).
+			switch state {
+			case string(supplyOperationRetryable), string(supplyOperationUncertain), "queued", "cancelled":
+				// fall through to reclaim with the new digest
+			default:
+				redacted, _ := json.Marshal(map[string]string{"reason": "request_digest_changed"})
+				if _, err := tx.Exec(ctx, `UPDATE supply_adapter_operations SET state='uncertain', result_redacted=$2, updated_at=$3 WHERE id=$1`, operationID, redacted, now.UTC()); err != nil {
+					return nil, 0, err
+				}
+				skipped++
+				continue
 			}
-			skipped++
-			continue
 		}
 		reclaim := false
 		switch state {

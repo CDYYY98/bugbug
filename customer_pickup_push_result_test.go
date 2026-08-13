@@ -22,6 +22,24 @@ func TestUncertainPickupPushOpsAreReclaimable(t *testing.T) {
 	}
 }
 
+func TestDigestFailClosedStillReclaimsRetryableUncertain(t *testing.T) {
+	// Compatibility still reports fail-closed on destination/payload rotation,
+	// but claim must reclaim retryable/uncertain (rewrite digest) instead of
+	// stranding seats in request_digest_changed forever.
+	action := pickupPushGenerationCompatibility("uncertain", "old-digest", "new-digest", "legacy-miss")
+	if action != pickupPushGenerationFailClosed {
+		t.Fatalf("compatibility=%d, want fail-closed", action)
+	}
+	action = pickupPushGenerationCompatibility("retryable", "old-digest", "new-digest", "legacy-miss")
+	if action != pickupPushGenerationFailClosed {
+		t.Fatalf("retryable compatibility=%d, want fail-closed", action)
+	}
+	action = pickupPushGenerationCompatibility("succeeded", "old-digest", "new-digest", "legacy-miss")
+	if action != pickupPushGenerationPreserveSucceeded {
+		t.Fatalf("succeeded compatibility=%d, want preserve", action)
+	}
+}
+
 func TestClassifyPickupPushStateHistoricalUncertainDoesNotBlockPending(t *testing.T) {
 	state, _ := classifyPickupPushState(CustomerPickupPushResult{Total: 10, Succeeded: 3, Uncertain: 2})
 	if state != "retryable" {

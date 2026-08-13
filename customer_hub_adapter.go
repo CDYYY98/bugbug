@@ -453,8 +453,8 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	}
 	// Sub2API applies the requested name when creating an account, but its
 	// update_existing branch only replaces credentials. Explicitly rename an
-	// updated account so legacy email-based names cannot survive a credential
-	// refresh.
+	// updated account so the Hub display name stays aligned with email.shortID
+	// (same convention as CPA filenames, without the .json suffix).
 	if outcome.Updated > 0 {
 		if outcome.AccountID <= 0 {
 			return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 updated account response omitted account_id", ErrSupplyOperationUncertain)
@@ -1020,32 +1020,40 @@ func extractHubGroups(body []byte) []CustomerHubGroup {
 }
 
 func sub2ImportName(raw json.RawMessage, item SupplyDeliveryItem) string {
-	_ = raw
-	productName := sanitizeSub2ImportNameSegment(item.ProductName)
-	if productName == "" {
-		productName = "Sub2"
-	}
-	effectiveSeconds := item.EffectiveSeconds
-	if effectiveSeconds <= 0 && !item.ReferenceAt.IsZero() && item.ExpiresAt.After(item.ReferenceAt) {
-		effectiveSeconds = int(item.ExpiresAt.Sub(item.ReferenceAt) / time.Second)
-	}
-	remaining := formatSub2ImportRemaining(effectiveSeconds)
+	email := strings.TrimSpace(item.Email)
 	workspaceID := strings.TrimSpace(item.WorkspaceID)
-	discriminator := "wmissing"
-	if workspaceID != "" {
-		discriminator = "w" + sha256Hex([]byte(workspaceID))[:16]
+	var account struct {
+		Name        string `json:"name"`
+		Credentials struct {
+			Email string `json:"email"`
+		} `json:"credentials"`
 	}
-	return productName + "-" + remaining + "-" + discriminator
+	if err := json.Unmarshal(raw, &account); err == nil {
+		if value := strings.TrimSpace(account.Credentials.Email); value != "" {
+			email = value
+		} else if value := strings.TrimSpace(account.Name); value != "" && strings.Contains(value, "@") {
+			email = value
+		}
+	}
+	return hubEmailShortWorkspaceName(email, workspaceID, item.Ordinal)
 }
 
-func sanitizeSub2ImportNameSegment(value string) string {
-	value = strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
-	value = strings.NewReplacer("/", "-", "\\", "-", "\x00", "").Replace(value)
-	runes := []rune(value)
-	if len(runes) > 48 {
-		value = string(runes[:48])
+// hubEmailShortWorkspaceName builds "{email}.{workspaceShortID}" using the same
+// short-ID rule as CPA filenames (segment before the first '-'). Callers that
+// need a file suffix should append ".json" themselves.
+func hubEmailShortWorkspaceName(email, workspaceID string, ordinal int) string {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		email = fmt.Sprintf("item-%04d", ordinal)
 	}
-	return strings.Trim(value, " -")
+	shortID := strings.TrimSpace(workspaceID)
+	if index := strings.Index(shortID, "-"); index > 0 {
+		shortID = shortID[:index]
+	}
+	if shortID != "" {
+		return email + "." + shortID
+	}
+	return email
 }
 
 func formatSub2ImportRemaining(seconds int) string {
@@ -1098,17 +1106,11 @@ func cpaFilename(raw []byte, item SupplyDeliveryItem) string {
 	if email == "" {
 		email = strings.TrimSpace(item.Email)
 	}
-	if email == "" {
-		email = fmt.Sprintf("item-%04d", item.Ordinal)
+	workspaceID := strings.TrimSpace(file.AccountID)
+	if workspaceID == "" {
+		workspaceID = strings.TrimSpace(item.WorkspaceID)
 	}
-	shortID := strings.TrimSpace(file.AccountID)
-	if index := strings.Index(shortID, "-"); index > 0 {
-		shortID = shortID[:index]
-	}
-	if shortID != "" {
-		return email + "." + shortID + ".json"
-	}
-	return email + ".json"
+	return hubEmailShortWorkspaceName(email, workspaceID, item.Ordinal) + ".json"
 }
 
 func trimHubBody(body []byte, fallback string) string {

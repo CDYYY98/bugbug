@@ -1003,6 +1003,7 @@ func (adapter *CustomerHubHTTPAdapter) fetchCPAAuthFileIndex(ctx context.Context
 		return nil, nil, fmt.Errorf("cpa auth-files list http_%d", response.StatusCode)
 	}
 	names, disabled := cpaAuthFileIndexFromList(body)
+	learnCPADeadWorkspacesFromList(body)
 	return names, disabled, nil
 }
 
@@ -1105,6 +1106,49 @@ func cpaAuthFileIndexFromList(body []byte) (map[string]struct{}, map[string]bool
 	}
 	walk(decoded)
 	return names, disabled
+}
+
+func learnCPADeadWorkspacesFromList(body []byte) {
+	if len(body) == 0 {
+		return
+	}
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return
+	}
+	var walk func(any)
+	walk = func(node any) {
+		switch value := node.(type) {
+		case []any:
+			for _, item := range value {
+				walk(item)
+			}
+		case map[string]any:
+			var name string
+			for _, key := range []string{"name", "filename", "file_name"} {
+				candidate := normalizeCPAAuthFileName(stringFromAny(value[key]))
+				if strings.HasSuffix(candidate, ".json") {
+					name = candidate
+					break
+				}
+			}
+			msg := stringFromAny(value["status_message"])
+			if msg == "" {
+				msg = stringFromAny(value["statusMessage"])
+			}
+			if name != "" && workspaceDeadText(msg) {
+				if short := cpaWorkspaceShortFromFilename(name); short != "" {
+					markCPAWorkspaceKilled(short)
+				}
+			}
+			for _, key := range []string{"auth_files", "files", "data", "items"} {
+				if nested, ok := value[key]; ok {
+					walk(nested)
+				}
+			}
+		}
+	}
+	walk(decoded)
 }
 
 func cpaWorkspaceShortFromFilename(name string) string {

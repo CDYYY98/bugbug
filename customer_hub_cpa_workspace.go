@@ -20,10 +20,18 @@ var errCPAAuthFileStillDisabled = errors.New("cpa auth-file still disabled after
 var errCPAWorkspacePaymentRequired = errors.New("cpa workspace payment required")
 
 var (
-	cpaWorkspaceCooldownMu sync.Mutex
-	cpaWorkspaceCooldown   = map[string]time.Time{}
-	cpaWorkspaceKilled     = map[string]struct{}{}
+	cpaWorkspaceCooldownMu         sync.Mutex
+	cpaWorkspaceCooldown           = map[string]time.Time{}
+	cpaWorkspaceKilled             = map[string]struct{}{}
+	cpaWorkspaceKilledShort        = map[string]struct{}{}
+	persistCPAWorkspaceKilledFn    func(workspaceID string)
 )
+
+func setCPAWorkspaceKilledPersister(fn func(workspaceID string)) {
+	cpaWorkspaceCooldownMu.Lock()
+	persistCPAWorkspaceKilledFn = fn
+	cpaWorkspaceCooldownMu.Unlock()
+}
 
 func cpaWorkspaceShortID(workspaceID string) string {
 	workspaceID = strings.TrimSpace(strings.ToLower(workspaceID))
@@ -36,14 +44,29 @@ func cpaWorkspaceShortID(workspaceID string) string {
 	return workspaceID
 }
 
+func rememberCPAWorkspaceKilledMemory(workspaceID string) {
+	workspaceID = normalizeHubWorkspaceID(workspaceID)
+	if workspaceID == "" {
+		return
+	}
+	cpaWorkspaceKilled[workspaceID] = struct{}{}
+	if !strings.Contains(workspaceID, "-") {
+		cpaWorkspaceKilledShort[workspaceID] = struct{}{}
+	}
+}
+
 func markCPAWorkspaceKilled(workspaceID string) {
 	workspaceID = normalizeHubWorkspaceID(workspaceID)
 	if workspaceID == "" {
 		return
 	}
 	cpaWorkspaceCooldownMu.Lock()
-	cpaWorkspaceKilled[workspaceID] = struct{}{}
+	rememberCPAWorkspaceKilledMemory(workspaceID)
+	persist := persistCPAWorkspaceKilledFn
 	cpaWorkspaceCooldownMu.Unlock()
+	if persist != nil {
+		go persist(workspaceID)
+	}
 }
 
 func cpaWorkspaceKilledLocked(workspaceID string) bool {
@@ -51,7 +74,14 @@ func cpaWorkspaceKilledLocked(workspaceID string) bool {
 	if workspaceID == "" {
 		return false
 	}
-	_, ok := cpaWorkspaceKilled[workspaceID]
+	if _, ok := cpaWorkspaceKilled[workspaceID]; ok {
+		return true
+	}
+	short := cpaWorkspaceShortID(workspaceID)
+	if short == "" || short == workspaceID {
+		return false
+	}
+	_, ok := cpaWorkspaceKilledShort[short]
 	return ok
 }
 

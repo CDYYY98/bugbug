@@ -49,6 +49,15 @@ func hubWorkspacePushSkipReasonQuery(ctx context.Context, queryer hubWorkspaceSk
 		SELECT COALESCE(NULLIF(reason, ''), 'chatgpt workspace killed')
 		FROM chatgpt_workspace_kill
 		WHERE workspace_id=$1`, workspaceID).Scan(&globalReason)
+	if err != nil {
+		short := cpaWorkspaceShortID(workspaceID)
+		if short != "" && short != workspaceID {
+			err = queryer.QueryRow(ctx, `
+				SELECT COALESCE(NULLIF(reason, ''), 'chatgpt workspace killed')
+				FROM chatgpt_workspace_kill
+				WHERE workspace_id=$1`, short).Scan(&globalReason)
+		}
+	}
 	if err == nil && strings.TrimSpace(globalReason) != "" {
 		return globalReason
 	}

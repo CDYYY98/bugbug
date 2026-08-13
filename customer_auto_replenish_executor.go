@@ -295,6 +295,9 @@ func (repository *CustomerRepository) ProcessAutoReplenishRound(ctx context.Cont
 		// Sweeper must not stop claiming/advancing runs (fail-open).
 		processErrors = append(processErrors, fmt.Errorf("sweep stale hub import operations: %w", err))
 	}
+	if err := repository.healStaleAutoReplenishPushing(ctx, now); err != nil {
+		processErrors = append(processErrors, err)
+	}
 	if err := repository.healStaleAutoReplenishManualReview(ctx, now); err != nil {
 		processErrors = append(processErrors, err)
 	}
@@ -1363,6 +1366,27 @@ func (repository *CustomerRepository) sweepStaleHubImportOperations(ctx context.
 		return 0, fmt.Errorf("sweep stale hub import operations: %w", err)
 	}
 	return command.RowsAffected(), nil
+}
+
+func (repository *CustomerRepository) healStaleAutoReplenishPushing(ctx context.Context, now time.Time) error {
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return nil
+	}
+	lease := autoReplenishWorkerLease()
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=$1::timestamptz,
+		    last_error='pushing lease expired',
+		    updated_at=$1::timestamptz
+		WHERE state='pushing'
+		  AND completed_at IS NULL
+		  AND updated_at < $1::timestamptz - $2::interval
+		  AND (next_attempt_at IS NULL OR next_attempt_at > $1::timestamptz)`,
+		now.UTC(), lease.String())
+	if err != nil {
+		return fmt.Errorf("heal stale auto-replenish pushing: %w", err)
+	}
+	return nil
 }
 
 func (repository *CustomerRepository) healStaleAutoReplenishManualReview(ctx context.Context, now time.Time) error {

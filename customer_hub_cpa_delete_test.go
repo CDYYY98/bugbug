@@ -141,6 +141,8 @@ func TestCPAWorkspaceKilledStopsPush(t *testing.T) {
 	t.Cleanup(func() {
 		cpaWorkspaceCooldownMu.Lock()
 		delete(cpaWorkspaceKilled, "f5b4fccd-0f36-419f-82f3-8acc4d95adfd")
+		delete(cpaWorkspaceKilled, "f5b4fccd")
+		delete(cpaWorkspaceKilledShort, "f5b4fccd")
 		cpaWorkspaceCooldownMu.Unlock()
 	})
 	markCPAWorkspaceKilled("f5b4fccd-0f36-419f-82f3-8acc4d95adfd")
@@ -150,6 +152,38 @@ func TestCPAWorkspaceKilledStopsPush(t *testing.T) {
 	got := (&CustomerRepository{}).cpaWorkspacePushSkipReason(t.Context(), nil, "", "f5b4fccd-0f36-419f-82f3-8acc4d95adfd")
 	if got != "cpa workspace payment required" {
 		t.Fatalf("skip=%q", got)
+	}
+}
+
+func TestCPAFilenameShortKillStopsPush(t *testing.T) {
+	t.Cleanup(func() {
+		cpaWorkspaceCooldownMu.Lock()
+		delete(cpaWorkspaceKilled, "28a86359")
+		delete(cpaWorkspaceKilledShort, "28a86359")
+		cpaWorkspaceCooldownMu.Unlock()
+	})
+	markCPAWorkspaceKilled("28a86359")
+	if !cpaWorkspaceIsKilled("28a86359-aaaa-4bbb-8ccc-111111111111") {
+		t.Fatal("CPA filename short must stop later push of full UUID")
+	}
+}
+
+func TestLearnCPADeadWorkspacesFromList(t *testing.T) {
+	t.Cleanup(func() {
+		cpaWorkspaceCooldownMu.Lock()
+		delete(cpaWorkspaceKilled, "28a86359")
+		delete(cpaWorkspaceKilledShort, "28a86359")
+		cpaWorkspaceCooldownMu.Unlock()
+	})
+	learnCPADeadWorkspacesFromList([]byte(`{"files":[
+		{"name":"a@x.com.28a86359.json","status_message":"deactivated_workspace"},
+		{"name":"b@x.com.d4b5a19d.json","status_message":""}
+	]}`))
+	if !cpaWorkspaceIsKilled("28a86359-1111-4111-8111-111111111111") {
+		t.Fatal("list deactivated_workspace must mark that short killed")
+	}
+	if cpaWorkspaceIsKilled("d4b5a19d-aaaa-4bbb-8ccc-111111111111") {
+		t.Fatal("healthy list entry must not kill live workspace")
 	}
 }
 

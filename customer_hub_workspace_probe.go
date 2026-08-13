@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,11 +19,57 @@ import (
 const (
 	hubWorkspaceProbeAttempts     = 10
 	hubWorkspaceProbeLease        = 45 * time.Second
-	hubWorkspaceProbeInterval     = time.Minute
-	hubWorkspaceProbeConcurrency  = 20
+	hubWorkspaceProbeInterval     = 15 * time.Second
+	hubWorkspaceProbeConcurrency  = 80
+	hubWorkspaceProbeHTTPSlots    = 100
 	hubWorkspaceProbeMissWarn     = 5
 	hubWorkspaceProbeOverdueAfter = 90 * time.Second
 )
+
+var hubWorkspaceProbeHTTP = make(chan struct{}, hubWorkspaceProbeHTTPSlots)
+
+func hubWorkspaceProbeRoundLimit() int {
+	value := strings.TrimSpace(os.Getenv("CODEXFLOW_HUB_WORKSPACE_PROBE_CONCURRENCY"))
+	if value == "" {
+		return hubWorkspaceProbeConcurrency
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 1 {
+		return hubWorkspaceProbeConcurrency
+	}
+	if n > 200 {
+		return 200
+	}
+	return n
+}
+
+func acquireHubWorkspaceProbeHTTP(ctx context.Context) func() {
+	select {
+	case hubWorkspaceProbeHTTP <- struct{}{}:
+		return func() { <-hubWorkspaceProbeHTTP }
+	case <-ctx.Done():
+		return func() {}
+	}
+}
+
+func runClaimedHubWorkspaceProbes(targets []hubWorkspaceProbeTarget, probe func(hubWorkspaceProbeTarget)) int {
+	if len(targets) == 0 {
+		return 0
+	}
+	var wg sync.WaitGroup
+	var processed atomic.Int64
+	for _, target := range targets {
+		target := target
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probe(target)
+			processed.Add(1)
+		}()
+	}
+	wg.Wait()
+	return int(processed.Load())
+}
 
 type hubWorkspaceProbeTarget struct {
 	HubID       string
@@ -80,7 +127,7 @@ func (repository *CustomerRepository) processHubWorkspaceProbeRound(ctx context.
 		return 0, err
 	}
 	repository.logHubWorkspaceCoverage(ctx, now)
-	targets, err := repository.claimHubWorkspaceProbes(ctx, now, hubWorkspaceProbeConcurrency)
+	targets, err := repository.claimHubWorkspaceProbes(ctx, now, hubWorkspaceProbeRoundLimit())
 	if err != nil {
 		return 0, err
 	}
@@ -89,13 +136,11 @@ func (repository *CustomerRepository) processHubWorkspaceProbeRound(ctx context.
 			return NewCustomerHubHTTPAdapter(config, nil)
 		}
 	}
-	processed := 0
-	for _, target := range targets {
+	processed := runClaimedHubWorkspaceProbes(targets, func(target hubWorkspaceProbeTarget) {
 		if err := repository.probeOneHubWorkspace(ctx, target, now, newAdapter); err != nil {
 			log.Printf("hub workspace probe hub=%s type=%s ws=%s: %v", target.HubPublicID, target.HubType, hubWorkspaceShortID(target.WorkspaceID), err)
 		}
-		processed++
-	}
+	})
 	return processed, nil
 }
 
@@ -288,6 +333,11 @@ func (repository *CustomerRepository) probeOneHubWorkspace(ctx context.Context, 
 			if dead.Load() {
 				return
 			}
+			release := acquireHubWorkspaceProbeHTTP(probeCtx)
+			defer release()
+			if dead.Load() || probeCtx.Err() != nil {
+				return
+			}
 			hit := module.ProbeAttempt(probeCtx, adapter, pin, target.WorkspaceID, attempt)
 			hit.HubID = target.HubID
 			hit.HubType = target.HubType
@@ -311,21 +361,29 @@ func (repository *CustomerRepository) probeOneHubWorkspace(ctx context.Context, 
 }
 
 func (repository *CustomerRepository) insertHubWorkspaceProbeHits(ctx context.Context, probeID string, target hubWorkspaceProbeTarget, hits []ProbeHit, now time.Time) error {
+	args := make([]any, 0, len(hits)*11)
+	var values []string
 	for _, hit := range hits {
 		if hit.Class == "" && hit.HTTPStatus == 0 && hit.PinRef == "" {
 			continue
 		}
-		if _, err := repository.database.pool.Exec(ctx, `
-			INSERT INTO hub_workspace_probe_hit (
-				probe_id, hub_connection_id, hub_type, workspace_id, attempt,
-				http_status, class, pinned, pin_ref, latency_ms, created_at
-			) VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-			probeID, target.HubID, target.HubType, target.WorkspaceID, hit.Attempt,
-			hit.HTTPStatus, string(hit.Class), hit.Pinned, hit.PinRef, hit.LatencyMS, now.UTC()); err != nil {
-			return err
-		}
+		n := len(args) + 1
+		values = append(values, fmt.Sprintf(
+			"($%d,$%d::uuid,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d::timestamptz)",
+			n, n+1, n+2, n+3, n+4, n+5, n+6, n+7, n+8, n+9, n+10,
+		))
+		args = append(args, probeID, target.HubID, target.HubType, target.WorkspaceID, hit.Attempt,
+			hit.HTTPStatus, string(hit.Class), hit.Pinned, hit.PinRef, hit.LatencyMS, now.UTC())
 	}
-	return nil
+	if len(values) == 0 {
+		return nil
+	}
+	_, err := repository.database.pool.Exec(ctx, `
+		INSERT INTO hub_workspace_probe_hit (
+			probe_id, hub_connection_id, hub_type, workspace_id, attempt,
+			http_status, class, pinned, pin_ref, latency_ms, created_at
+		) VALUES `+strings.Join(values, ","), args...)
+	return err
 }
 
 func decideHubWorkspaceProbeOutcome(hits []ProbeHit) (class ProbeClass, pinnedDead bool, pinnedAlive bool, hubAuth bool) {

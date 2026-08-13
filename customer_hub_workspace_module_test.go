@@ -4,7 +4,9 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestHubWorkspaceModuleRegistryR20(t *testing.T) {
@@ -172,5 +174,48 @@ func TestHubWorkspaceInventoryTimestampCast(t *testing.T) {
 	}
 	if !strings.Contains(source, "next_probe_at=$1::timestamptz + interval '60 seconds'") {
 		t.Fatal("probe finish must cast next_probe_at to timestamptz")
+	}
+}
+
+func TestHubWorkspaceProbeRoundLimit(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_WORKSPACE_PROBE_CONCURRENCY", "")
+	if hubWorkspaceProbeRoundLimit() != 80 {
+		t.Fatalf("default limit=%d", hubWorkspaceProbeRoundLimit())
+	}
+	t.Setenv("CODEXFLOW_HUB_WORKSPACE_PROBE_CONCURRENCY", "12")
+	if hubWorkspaceProbeRoundLimit() != 12 {
+		t.Fatalf("env limit=%d", hubWorkspaceProbeRoundLimit())
+	}
+	t.Setenv("CODEXFLOW_HUB_WORKSPACE_PROBE_CONCURRENCY", "999")
+	if hubWorkspaceProbeRoundLimit() != 200 {
+		t.Fatalf("cap limit=%d", hubWorkspaceProbeRoundLimit())
+	}
+}
+
+func TestHubWorkspaceRunClaimedProbesParallel(t *testing.T) {
+	var current atomic.Int64
+	var max atomic.Int64
+	targets := make([]hubWorkspaceProbeTarget, 8)
+	started := time.Now()
+	got := runClaimedHubWorkspaceProbes(targets, func(hubWorkspaceProbeTarget) {
+		n := current.Add(1)
+		for {
+			old := max.Load()
+			if n <= old || max.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		current.Add(-1)
+	})
+	elapsed := time.Since(started)
+	if got != 8 {
+		t.Fatalf("processed=%d", got)
+	}
+	if max.Load() < 4 {
+		t.Fatalf("want parallel in-flight, max=%d", max.Load())
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("serial-ish elapsed=%s", elapsed)
 	}
 }

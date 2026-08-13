@@ -13,7 +13,7 @@ func (s *Server) runHubWorkspaceProbeWorker() {
 	ticker := time.NewTicker(hubWorkspaceProbeInterval)
 	defer ticker.Stop()
 	run := func() {
-		ctx, cancel := context.WithTimeout(s.workerContext, 50*time.Second)
+		ctx, cancel := context.WithTimeout(s.workerContext, 55*time.Second)
 		processed, err := s.customers.ProcessHubWorkspaceProbeRound(ctx, time.Now().UTC())
 		cancel()
 		if err != nil {

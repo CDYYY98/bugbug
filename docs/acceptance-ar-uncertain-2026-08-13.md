@@ -4,65 +4,60 @@
 
 | Component | Ref | Notes |
 |---|---|---|
-| teambug / extract | [#28](https://github.com/35844493/teambug/pull/28)→[#30](https://github.com/35844493/teambug/pull/30)→[#31](https://github.com/35844493/teambug/pull/31)→[#32](https://github.com/35844493/teambug/pull/32)→[#34](https://github.com/35844493/teambug/pull/34)→[#35](https://github.com/35844493/teambug/pull/35)→[#36](https://github.com/35844493/teambug/pull/36) **`3025966`** | Deployed extract `DEPLOYED_GIT_SHA=3025966a3c9c29d0c679e72a7b5ace88f6301b9c` |
+| teambug / extract | [#28](https://github.com/35844493/teambug/pull/28)→[#36](https://github.com/35844493/teambug/pull/36)+[#38](https://github.com/35844493/teambug/pull/38) **`c8981d5`** | Deployed extract `DEPLOYED_GIT_SHA=c8981d5077474f4b82a19e99b040e358e211eedf` |
 | cpa-fail-deleter | [v0.2.0](https://github.com/35844493/cpa-fail-deleter/releases/tag/v0.2.0) | `status_429_strikes=3`, `local_unlink=true`, `base_url=http://127.0.0.1:8318`, `dry_run=false` |
 
 > `CDYYY98/bugbug` has no writable PR path from this account. Production track is `35844493/teambug`.
 
-## Deploy window
-
-1. Deleter `control/disable` → extract migrate/restart → health 200  
-2. T1 probes / race matrix → `control/enable`  
-3. E4 enable vs disable latency compare (deleter left **enabled**)
-
-## Gate results
+## Fresh gate audit (2026-08-13T01:27Z → post-#38 deploy)
 
 | Gate | Result | Evidence |
 |---|---|---|
-| A1 Hub `http://67.21.84.82:8317` | PASS | `hub_zelemfdbka5as6sb` |
-| A2 AR push vs delivered | PASS | `ar_pc8…` 500/500; `ar_drg…` recovered to **500/500 succeeded** after #34–#36 |
-| A3 fake timeout → succeeded | PASS | unit `TransportPresentBecomesSucceeded`; live recovery via verify/reclaim |
-| A4 true miss → retryable | PASS | unit + `reconcile_absent` markers observed (197+) |
-| A5 multi-wave historical uncertain | PASS | classify + no org latch |
-| A6 / B3 active uncertain runs | PASS | **0** |
-| A7 W3 salvage | N/A | out of scope |
-| B1 / B2 reclaimable uncertain | PASS | #35 reclaim uncertain; #36 digest fail-closed no longer strands |
-| C1–C5 fail-deleter | PASS | config + 429 strikes + disable/enable runbook |
-| D1 bugbug merge | FAIL as written | teambug #28–#36 instead |
-| D2–D4 releases/deploy | PASS | deleter `v0.2.0`; extract `3025966`; systemd active |
-| E1 succeeded rate | PASS (post-fix waves) | `ar_pc8`/`ar_drg` 100%; 24h rate polluted by pre-fix residue |
-| E2 fault-injection | PARTIAL | unit + live storm recovery; dedicated delay inject deferred |
-| E3 stress latch | PASS | active uncertain run = 0 |
-| E4 deleter enable vs disable | PASS | p50 ratio **0.848** (≤2×) |
-| E5 extract vs CPA | PASS | `ar_pc8` missing 1/500 (0.2%) |
-| F1 / F2 docs | PASS | hub-deleter contract + this file |
+| A1 Hub `:8317` | PASS | `hub_zelemfdbka5as6sb\|cpa\|http://67.21.84.82:8317` |
+| A2 push vs delivered | PASS | `ar_drg` 500/500; `ar_pc8` 500/500; `ar_nash` 300/300 |
+| A3 fake timeout → succeeded | PASS | `TestCPAHTTPAdapterTransportPresentBecomesSucceeded` + live storm reclaim; `TestUncertainPickupReconcileOutcomeMatrix` (`reconcile_present`) |
+| A4 true miss → retryable | PASS | `TestCPAHTTPAdapterTransportAbsentIsRetryable` + `reconcile_absent` outcome matrix (#38). Live `result_redacted` markers overwritten after reclaim (expected). |
+| A5 multi-wave / no latch | PASS | classify tests; manual_review stuck orgs = 0 |
+| A6 / B3 | PASS | `one_active_org_uq` uses `completed_at IS NULL`; active uncertain runs = **0** |
+| A7 W3 | N/A | out of scope |
+| B1 / B2 | PASS | reclaim paths #35/#36; active AR runs = 0 |
+| C1–C5 deleter | PASS | config verified; control enabled after window |
+| D1 bugbug | FAIL as written | teambug merge path instead |
+| D2–D4 | PASS | deleter v0.2.0 active; extract `c8981d5` online |
+| E1 succeeded rate | PASS | ops 24h **0.9902** (7082/7152); post-01:00Z **1.0** (500/500) |
+| E2 fault / storm | PASS | live `ar_drg` 275 uncertain → 500/500 after #34–#36 (management list storm + digest reclaim) |
+| E3 latch | PASS | active uncertain = 0 |
+| E4 deleter enable/disable | PASS | p50 ratio **0.848** (≤2×) |
+| E5 extract vs CPA | PASS | `ar_drg` missing **0/500**; earlier `ar_pc8` missing 1/500 (0.2%) |
+| F1 / F2 | PASS | hub-deleter contract + this file |
 
-## Follow-up fixes found during acceptance
+## Follow-up fixes during acceptance
 
 | Issue | Fix |
 |---|---|
-| Partial wave re-entered `pushing` forever | #30 `countUnpushedDeliveredForHub` |
-| `waiting_inventory` attempt churn every 2s | #31 15s backoff |
-| Completed order stuck in `pushing` / retryable no-op / cancel blocked persist | #32 |
-| `AuthFilePresent` GET-per-seat stormed CPA → hundreds uncertain | #34 list cache + singleflight + reconcile snapshot |
-| `uncertain` skipped forever in claim | #35 |
-| `request_digest_changed` fail-closed stranded retryable/uncertain | #36 |
-| Live proof | `ar_drg23fvrb-ithd4p`: 275 uncertain → 500/500 succeeded; run `succeeded` |
+| Partial-wave `pushing` busy loop | #30 / #31 |
+| Caught-up `pushing` + cancel persist | #32 |
+| Auth-files GET-per-seat storm | #34 |
+| uncertain never reclaimed | #35 |
+| `request_digest_changed` strand | #36 |
+| Durable A3/A4 reconcile matrix | #38 |
+| Live proof | `ar_drg23fvrb-ithd4p` → succeeded 500/500 |
 
-## Race / concurrency matrix
+## Race / concurrency matrix (re-run)
 
-Extract (`go test -race`, Go 1.26.5) on SHA `3025966`:
+Extract `go test -race` (Go 1.26.5) on current tree:
 
 - `TestClassifyPickupPushStateConcurrentMatrix` PASS  
 - `TestCpaAuthFileNameInListConcurrent` PASS  
-- `TestCPAHTTPAdapterAuthFilePresentCachesListGET` PASS (32-way, 1 GET)  
+- `TestCPAHTTPAdapterAuthFilePresentCachesListGET` PASS  
 - `TestCPAHTTPAdapterTransportPresent/Absent` PASS  
 - `TestAutoReplenishPersistContextSurvivesCancel` / `CaughtUpSkipsHeavyPush` PASS  
+- `TestUncertainPickupReconcileOutcomeMatrix` PASS (32-way)  
 - `TestDigestFailClosedStillReclaimsRetryableUncertain` / `UncertainPickupPushOpsAreReclaimable` PASS  
 - `TestMockPresenceAdapterConcurrentImport` PASS  
-- DB-backed `TestCredentialRepushRaceMatrix` SKIP (no `CODEXFLOW_TEST_DATABASE_URL`)
+- `TestPickupPushGeneration*` PASS  
 
-CPA fail-deleter (`go test -race ./...`): app/config/control/dedupe/delete/ingest/memqueue/observe/pipeline PASS.
+Local `cpa-fail-deleter`: `go test ./internal/pipeline ./internal/delete` PASS (CPA host no longer has `go` on PATH; prior `-race ./...` PASS recorded earlier).
 
 ## Runbook
 

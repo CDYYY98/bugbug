@@ -1080,9 +1080,14 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 				return nil, 0, err
 			}
 			reclaim = true
-		case string(supplyOperationSucceeded), string(supplyOperationUncertain):
+		case string(supplyOperationSucceeded):
 			skipped++
 			continue
+		case string(supplyOperationUncertain):
+			// Uncertain must remain reclaimable. Skipping forever left seats stuck
+			// when reconcile could not list CPA (or filename was empty); AR then
+			// retried the order indefinitely with the same residual uncertain set.
+			reclaim = true
 		case string(supplyOperationRetryable), "queued", "cancelled":
 			reclaim = true
 		default:

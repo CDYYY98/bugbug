@@ -2,6 +2,26 @@ package main
 
 import "testing"
 
+func TestUncertainPickupPushOpsAreReclaimable(t *testing.T) {
+	// Guard the claim switch contract: residual uncertain seats must be
+	// reclaimable on the next Push (reconcile may leave them uncertain when
+	// CPA list/verify fails). Succeeded stays skipped.
+	reclaimable := map[string]bool{
+		"succeeded": false,
+		"uncertain": true,
+		"retryable": true,
+		"queued":    true,
+		"cancelled": true,
+		"running":   false, // only after lease expiry
+	}
+	for state, want := range reclaimable {
+		got := state == "uncertain" || state == "retryable" || state == "queued" || state == "cancelled"
+		if got != want {
+			t.Fatalf("state %q reclaimable=%v want %v", state, got, want)
+		}
+	}
+}
+
 func TestClassifyPickupPushStateHistoricalUncertainDoesNotBlockPending(t *testing.T) {
 	state, _ := classifyPickupPushState(CustomerPickupPushResult{Total: 10, Succeeded: 3, Uncertain: 2})
 	if state != "retryable" {

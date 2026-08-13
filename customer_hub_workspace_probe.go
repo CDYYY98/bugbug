@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -120,55 +121,330 @@ func (repository *CustomerRepository) processHubWorkspaceProbeRound(ctx context.
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if err := repository.upsertHubWorkspaceInventory(ctx, now); err != nil {
+	if err := repository.upsertChatGPTWorkspaceProbeInventory(ctx, now); err != nil {
 		return 0, err
 	}
 	if err := repository.followChatGPTWorkspaceKills(ctx, now); err != nil {
 		return 0, err
 	}
-	repository.logHubWorkspaceCoverage(ctx, now)
-	targets, err := repository.claimHubWorkspaceProbes(ctx, now, hubWorkspaceProbeRoundLimit())
+	workspaces, err := repository.claimChatGPTWorkspaceProbes(ctx, now, hubWorkspaceProbeRoundLimit())
 	if err != nil {
 		return 0, err
 	}
-	if len(targets) == 0 {
+	if len(workspaces) == 0 {
 		return 0, nil
 	}
-	if newAdapter == nil {
-		newAdapter = func(config CustomerHubAdapterConfig) (*CustomerHubHTTPAdapter, error) {
-			return NewCustomerHubHTTPAdapter(config, nil)
-		}
-	}
-	adapters, err := repository.hubAdaptersForTargets(ctx, targets, newAdapter)
+	accounts, err := repository.loadRootWorkspaceProbeAccounts(ctx, workspaces)
 	if err != nil {
 		return 0, err
 	}
-	pins := repository.loadHubWorkspaceProbePins(ctx, targets, adapters)
-	results := make([]hubWorkspaceProbeResult, len(targets))
+	results := make([]hubWorkspaceProbeResult, len(workspaces))
 	var wg sync.WaitGroup
-	for i, target := range targets {
-		i, target := i, target
+	for i, workspaceID := range workspaces {
+		i, workspaceID := i, workspaceID
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = executeHubWorkspaceProbeHTTP(ctx, target, adapters[target.HubID], pins[probeTargetKey(target.HubID, target.WorkspaceID)])
+			results[i] = repository.executeRootWorkspaceProbe(ctx, workspaceID, accounts[workspaceID])
 		}()
 	}
 	wg.Wait()
 	for i := range results {
 		if results[i].Dead && !hubWorkspaceProbeKillEnabled() {
-			log.Printf("hub workspace probe dry-log kill hub=%s type=%s ws=%s probe=%s",
-				results[i].Target.HubPublicID, results[i].Target.HubType, results[i].Target.WorkspaceID, results[i].ProbeID)
+			log.Printf("hub workspace probe dry-log kill ws=%s probe=%s", results[i].Target.WorkspaceID, results[i].ProbeID)
 			results[i].Dead = false
 			results[i].Alive = true
 			results[i].Miss = 0
 		}
 	}
-	if err := repository.persistHubWorkspaceProbeRound(ctx, results, now); err != nil {
+	if err := repository.persistChatGPTWorkspaceProbeRound(ctx, results, now); err != nil {
 		return 0, err
 	}
-	repository.applyHubWorkspaceProbeKills(ctx, results, adapters, now)
+	repository.applyRootWorkspaceKills(ctx, results, now)
+	_ = newAdapter
 	return len(results), nil
+}
+
+func (repository *CustomerRepository) upsertChatGPTWorkspaceProbeInventory(ctx context.Context, now time.Time) error {
+	_, err := repository.database.pool.Exec(ctx, `
+		INSERT INTO chatgpt_workspace_probe (workspace_id, state, next_probe_at, created_at, updated_at)
+		SELECT DISTINCT lower(btrim(identity.workspace_external_id)), 'pending', $1::timestamptz, $1::timestamptz, $1::timestamptz
+		FROM supply_identities identity
+		WHERE identity.status <> 'retired'
+		  AND COALESCE(btrim(identity.workspace_external_id), '') <> ''
+		  AND COALESCE(btrim(identity.canonical_email_normalized), '') <> ''
+		  AND NOT EXISTS (
+			SELECT 1 FROM chatgpt_workspace_kill killed
+			WHERE killed.workspace_id = lower(btrim(identity.workspace_external_id))
+		  )
+		ON CONFLICT (workspace_id) DO NOTHING`, now.UTC())
+	return err
+}
+
+func (repository *CustomerRepository) claimChatGPTWorkspaceProbes(ctx context.Context, now time.Time, limit int) ([]string, error) {
+	if limit < 1 {
+		limit = hubWorkspaceProbeConcurrency
+	}
+	owner := hubWorkspaceProbeOwner()
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT workspace_id
+		FROM chatgpt_workspace_probe
+		WHERE (
+		        state IN ('pending', 'alive')
+		        OR (state = 'probing' AND (probe_lease_until IS NULL OR probe_lease_until < $1::timestamptz))
+		      )
+		  AND next_probe_at <= $1::timestamptz
+		  AND (probe_lease_until IS NULL OR probe_lease_until < $1::timestamptz)
+		  AND NOT EXISTS (
+			SELECT 1 FROM chatgpt_workspace_kill g WHERE g.workspace_id = chatgpt_workspace_probe.workspace_id
+		  )
+		ORDER BY last_probed_at NULLS FIRST, next_probe_at, workspace_id
+		LIMIT $2
+		FOR UPDATE SKIP LOCKED`, now.UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	workspaces := make([]string, 0, limit)
+	for rows.Next() {
+		var workspaceID string
+		if err := rows.Scan(&workspaceID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		workspaces = append(workspaces, workspaceID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(workspaces) == 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE chatgpt_workspace_probe
+		SET state='probing',
+		    probe_lease_until=$1::timestamptz,
+		    probe_lease_owner=$2,
+		    updated_at=$3::timestamptz
+		WHERE workspace_id = ANY($4::text[])`,
+		now.UTC().Add(hubWorkspaceProbeLease), owner, now.UTC(), workspaces); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return workspaces, nil
+}
+
+func (repository *CustomerRepository) loadRootWorkspaceProbeAccounts(ctx context.Context, workspaces []string) (map[string][]centralSupplyAccount, error) {
+	out := make(map[string][]centralSupplyAccount, len(workspaces))
+	if len(workspaces) == 0 {
+		return out, nil
+	}
+	rows, err := repository.database.pool.Query(ctx, `
+		SELECT workspace_id, email, secret_ref
+		FROM (
+			SELECT lower(btrim(identity.workspace_external_id)) AS workspace_id,
+			       lower(btrim(identity.canonical_email_normalized)) AS email,
+			       COALESCE(revision.secret_ref, '') AS secret_ref,
+			       row_number() OVER (
+			           PARTITION BY lower(btrim(identity.workspace_external_id))
+			           ORDER BY identity.updated_at DESC NULLS LAST, identity.id
+			       ) AS rank
+			FROM supply_identities identity
+			LEFT JOIN LATERAL (
+				SELECT credential.secret_ref
+				FROM supply_credential_revisions credential
+				WHERE credential.identity_id = identity.id
+				  AND credential.kind = 'session'
+				  AND credential.revoked_at IS NULL
+				ORDER BY credential.observed_at DESC, credential.created_at DESC
+				LIMIT 1
+			) revision ON TRUE
+			WHERE lower(btrim(identity.workspace_external_id)) = ANY($1::text[])
+			  AND identity.status <> 'retired'
+			  AND COALESCE(btrim(identity.canonical_email_normalized), '') <> ''
+		) ranked
+		WHERE rank <= 10`, workspaces)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var account centralSupplyAccount
+		if err := rows.Scan(&account.WorkspaceID, &account.Email, &account.SecretRef); err != nil {
+			return nil, err
+		}
+		out[account.WorkspaceID] = append(out[account.WorkspaceID], account)
+	}
+	return out, rows.Err()
+}
+
+func (repository *CustomerRepository) executeRootWorkspaceProbe(ctx context.Context, workspaceID string, accounts []centralSupplyAccount) hubWorkspaceProbeResult {
+	result := hubWorkspaceProbeResult{
+		Target: hubWorkspaceProbeTarget{WorkspaceID: workspaceID},
+		Miss:   1,
+	}
+	probeID, err := newSupplyID()
+	if err != nil {
+		return result
+	}
+	result.ProbeID = probeID
+	if repository.store == nil {
+		return result
+	}
+	usable := accounts[:0]
+	for _, account := range accounts {
+		if strings.TrimSpace(account.SecretRef) != "" {
+			usable = append(usable, account)
+		}
+	}
+	accounts = usable
+	if len(accounts) == 0 {
+		return result
+	}
+	refs := make([]string, len(accounts))
+	for i, account := range accounts {
+		refs[i] = account.SecretRef
+	}
+	secrets, err := repository.store.AuthorizedSub2AccountResultsBySecretRefs(ctx, refs)
+	if err != nil || len(secrets) != len(accounts) {
+		return result
+	}
+	baseURL := strings.TrimSpace(os.Getenv("CODEXFLOW_CHATGPT_BASE_URL"))
+	if baseURL == "" {
+		baseURL = "https://chatgpt.com"
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	hits := make([]ProbeHit, len(accounts))
+	var dead atomic.Bool
+	var alive atomic.Bool
+	var wg sync.WaitGroup
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for i, account := range accounts {
+		i, account := i, account
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if dead.Load() || probeCtx.Err() != nil {
+				return
+			}
+			hit := ProbeHit{WorkspaceID: workspaceID, Attempt: i, PinRef: account.Email, Class: probeClassTimeout}
+			if secrets[i].Err != nil || secrets[i].Secret.Account == nil {
+				hit.Class = probeClassUnpinned
+				hits[i] = hit
+				return
+			}
+			accessToken, tokenErr := sub2AccountCredentialString(secrets[i].Secret.Account, "access_token")
+			if tokenErr != nil || accessToken == "" {
+				hit.Class = probeClassUnpinned
+				hits[i] = hit
+				return
+			}
+			tokenWS, wsErr := workspaceIDFromSupplyToken(accessToken)
+			hit.Pinned = wsErr == nil && normalizeHubWorkspaceID(tokenWS) == normalizeHubWorkspaceID(workspaceID)
+			if !hit.Pinned {
+				hit.Class = probeClassUnpinned
+				hits[i] = hit
+				return
+			}
+			probe := probeCentralSupplyAccount(probeCtx, client, baseURL, workspaceID, accessToken)
+			hit.HTTPStatus = probe.StatusCode
+			hit.Note = probe.Message
+			if probe.StatusCode == http.StatusPaymentRequired || workspaceDeadText(probe.Message) {
+				hit.Class = probeClassWorkspaceDead
+				dead.Store(true)
+				cancel()
+			} else if probe.Healthy {
+				hit.Class = probeClassOK
+				alive.Store(true)
+			} else if probe.StatusCode == http.StatusUnauthorized {
+				hit.Class = probeClassAccountDead
+			} else if probe.StatusCode == http.StatusTooManyRequests {
+				hit.Class = probeClassRateLimit
+			} else if probe.StatusCode == 0 {
+				hit.Class = probeClassTimeout
+			} else {
+				hit.Class = probeClassOther
+			}
+			hits[i] = hit
+		}()
+	}
+	wg.Wait()
+	result.Hits = hits
+	result.Dead = dead.Load()
+	result.Alive = alive.Load() && !result.Dead
+	if result.Alive || result.Dead {
+		result.Miss = 0
+	}
+	return result
+}
+
+func (repository *CustomerRepository) persistChatGPTWorkspaceProbeRound(ctx context.Context, results []hubWorkspaceProbeResult, now time.Time) error {
+	workspaceIDs := make([]string, 0, len(results))
+	states := make([]string, 0, len(results))
+	misses := make([]int32, 0, len(results))
+	for _, result := range results {
+		if result.Target.WorkspaceID == "" {
+			continue
+		}
+		state := "pending"
+		miss := result.Miss
+		if result.Dead {
+			state = "killed"
+			miss = 0
+		} else if result.Alive {
+			state = "alive"
+			miss = 0
+		}
+		workspaceIDs = append(workspaceIDs, result.Target.WorkspaceID)
+		states = append(states, state)
+		misses = append(misses, int32(miss))
+	}
+	if len(workspaceIDs) == 0 {
+		return nil
+	}
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE chatgpt_workspace_probe p
+		SET state = v.state,
+		    last_probed_at = $1::timestamptz,
+		    next_probe_at = $1::timestamptz + interval '60 seconds',
+		    probe_lease_until = NULL,
+		    probe_lease_owner = '',
+		    consecutive_miss = CASE WHEN v.state = 'alive' OR v.state = 'killed' THEN 0 ELSE p.consecutive_miss + v.miss END,
+		    updated_at = $1::timestamptz
+		FROM unnest($2::text[], $3::text[], $4::int[]) AS v(workspace_id, state, miss)
+		WHERE p.workspace_id = v.workspace_id`,
+		now.UTC(), workspaceIDs, states, misses)
+	return err
+}
+
+func (repository *CustomerRepository) applyRootWorkspaceKills(ctx context.Context, results []hubWorkspaceProbeResult, now time.Time) {
+	for _, result := range results {
+		if !result.Dead || result.Target.WorkspaceID == "" {
+			continue
+		}
+		if _, err := repository.database.pool.Exec(ctx, `
+			INSERT INTO chatgpt_workspace_kill (workspace_id, first_hub_type, reason, probe_id, killed_at)
+			VALUES ($1, 'root', $2, $3, $4)
+			ON CONFLICT (workspace_id) DO NOTHING`,
+			result.Target.WorkspaceID, hubWorkspaceKilledReason("chatgpt"), result.ProbeID, now.UTC()); err != nil {
+			log.Printf("hub workspace probe persist chatgpt kill ws=%s: %v", result.Target.WorkspaceID, err)
+			continue
+		}
+	}
+	if err := repository.followChatGPTWorkspaceKills(ctx, now); err != nil {
+		log.Printf("hub workspace probe follow kills: %v", err)
+	}
 }
 
 func (repository *CustomerRepository) upsertHubWorkspaceInventory(ctx context.Context, now time.Time) error {
@@ -214,12 +490,33 @@ func (repository *CustomerRepository) upsertHubWorkspaceInventory(ctx context.Co
 
 func (repository *CustomerRepository) followChatGPTWorkspaceKills(ctx context.Context, now time.Time) error {
 	rows, err := repository.database.pool.Query(ctx, `
-		SELECT k.hub_connection_id::text, hub.public_id, k.hub_type, k.workspace_id
-		FROM hub_workspace_kill k
-		JOIN chatgpt_workspace_kill g ON g.workspace_id = k.workspace_id
-		JOIN customer_hub_connections hub ON hub.id = k.hub_connection_id
-		WHERE k.state IN ('pending', 'probing', 'alive')
-		ORDER BY hub.public_id, k.workspace_short`)
+		SELECT DISTINCT hub.id::text, hub.public_id, hub.hub_type, g.workspace_id
+		FROM chatgpt_workspace_kill g
+		JOIN customer_hub_connections hub
+		  ON hub.live_push_enabled = TRUE
+		 AND hub.hub_type IN ('sub2api', 'cpa')
+		WHERE NOT EXISTS (
+			SELECT 1 FROM hub_workspace_kill k
+			WHERE k.hub_connection_id = hub.id
+			  AND k.workspace_id = g.workspace_id
+			  AND k.state = 'killed'
+		)
+		AND (
+			EXISTS (
+				SELECT 1 FROM customer_delivery_warranties warranty
+				WHERE warranty.organization_id = hub.organization_id
+				  AND lower(warranty.workspace_external_id) = g.workspace_id
+			)
+			OR EXISTS (
+				SELECT 1
+				FROM supply_delivery_items item
+				JOIN supply_delivery_batches batch ON batch.id = item.batch_id
+				JOIN customer_pickup_orders pickup ON pickup.id = batch.commerce_order_id
+				WHERE pickup.organization_id = hub.organization_id
+				  AND lower(item.workspace_id_snapshot) = g.workspace_id
+			)
+		)
+		ORDER BY hub.public_id, g.workspace_id`)
 	if err != nil {
 		return err
 	}

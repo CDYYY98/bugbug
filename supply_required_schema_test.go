@@ -20,6 +20,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"036_cpa_delete_policy_flags.sql",
 		"037_hub_workspace_probe.sql",
 		"038_hub_workspace_probe_states.sql",
+		"039_chatgpt_workspace_probe.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

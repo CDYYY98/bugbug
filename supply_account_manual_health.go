@@ -707,6 +707,9 @@ func classifyCentralProbeSSE(body []byte) (healthy bool, statusCode int, message
 			if strings.Contains(lower, "401") || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "authentication") {
 				return false, http.StatusUnauthorized, "central account SSE reported unauthorized"
 			}
+			if strings.Contains(lower, "402") || strings.Contains(lower, "payment_required") || strings.Contains(lower, "payment required") || strings.Contains(lower, "deactivated_workspace") {
+				return false, http.StatusPaymentRequired, "central account SSE reported payment required"
+			}
 			if strings.Contains(lower, "429") || strings.Contains(lower, "rate_limit") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") {
 				return false, http.StatusTooManyRequests, "central account SSE reported rate limited"
 			}

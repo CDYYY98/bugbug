@@ -175,6 +175,12 @@ func TestHubWorkspaceInventoryTimestampCast(t *testing.T) {
 	if !strings.Contains(source, "next_probe_at = $1::timestamptz + interval '60 seconds'") {
 		t.Fatal("probe finish must cast next_probe_at to timestamptz")
 	}
+	if !strings.Contains(source, "INSERT INTO chatgpt_workspace_probe") || !strings.Contains(source, "FROM supply_identities identity") {
+		t.Fatal("root probe inventory must come from supply_identities, not customer hubs")
+	}
+	if strings.Contains(source, "executeHubWorkspaceProbeHTTP(ctx, target, adapters") {
+		t.Fatal("worker must not probe through customer hub adapters")
+	}
 }
 
 func TestHubWorkspaceProbeRoundLimit(t *testing.T) {

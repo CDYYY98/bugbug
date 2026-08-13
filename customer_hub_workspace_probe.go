@@ -357,7 +357,8 @@ func (repository *CustomerRepository) executeRootWorkspaceProbe(ctx context.Cont
 				hits[i] = hit
 				return
 			}
-			probe := probeCentralSupplyAccount(probeCtx, client, baseURL, workspaceID, accessToken)
+			// Light GET /backend-api/wham/usage only. Never POST /codex/responses.
+			probe := probeCentralSupplyUsage(probeCtx, client, baseURL, workspaceID, accessToken)
 			hit.HTTPStatus = probe.StatusCode
 			hit.Note = probe.Message
 			if probe.StatusCode == http.StatusPaymentRequired || workspaceDeadText(probe.Message) {

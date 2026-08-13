@@ -181,6 +181,12 @@ func TestHubWorkspaceInventoryTimestampCast(t *testing.T) {
 	if strings.Contains(source, "executeHubWorkspaceProbeHTTP(ctx, target, adapters") {
 		t.Fatal("worker must not probe through customer hub adapters")
 	}
+	if !strings.Contains(source, "probeCentralSupplyUsage(") {
+		t.Fatal("root probe must use GET /backend-api/wham/usage")
+	}
+	if strings.Contains(source, "probeCentralSupplyAccount(") {
+		t.Fatal("root probe must not POST /backend-api/codex/responses")
+	}
 }
 
 func TestHubWorkspaceProbeRoundLimit(t *testing.T) {

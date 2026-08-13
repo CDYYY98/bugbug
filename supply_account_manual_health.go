@@ -684,6 +684,67 @@ func probeCentralSupplyAccount(ctx context.Context, client *http.Client, baseURL
 	return result
 }
 
+// probeCentralSupplyUsage is the workspace-kill probe: GET /backend-api/wham/usage.
+// 200 means the workspace is reachable (quota-blocked is still alive). Only 402 /
+// payment_required / deactivated_workspace kill. 401/429/timeout do not kill.
+func probeCentralSupplyUsage(ctx context.Context, client *http.Client, baseURL, workspaceID, accessToken string) centralAccountProbeResult {
+	result := centralAccountProbeResult{}
+	parsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		result.Message = "central usage probe base URL is invalid"
+		return result
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/backend-api/wham/usage"
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		result.Message = safeWarrantyError(err.Error())
+		return result
+	}
+	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
+	if workspaceID = strings.TrimSpace(workspaceID); workspaceID != "" {
+		request.Header.Set("ChatGPT-Account-ID", workspaceID)
+	}
+	request.Header.Set("OpenAI-Beta", "codex-1")
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Originator", "Codex Desktop")
+	request.Header.Set("User-Agent", "codex-cli/0.91.0")
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+	safeClient := *client
+	safeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := safeClient.Do(request)
+	if err != nil {
+		result.Message = "central usage probe request failed"
+		return result
+	}
+	defer response.Body.Close()
+	result.StatusCode = response.StatusCode
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	if readErr != nil {
+		result.Message = "central usage probe response could not be read"
+		return result
+	}
+	text := strings.TrimSpace(string(body))
+	if response.StatusCode == http.StatusPaymentRequired || workspaceDeadText(text) {
+		result.StatusCode = http.StatusPaymentRequired
+		result.Message = "payment required"
+		return result
+	}
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		result.Healthy = true
+		return result
+	}
+	if text == "" {
+		result.Message = fmt.Sprintf("central usage probe http_%d", response.StatusCode)
+		return result
+	}
+	result.Message = fmt.Sprintf("central usage probe http_%d", response.StatusCode)
+	return result
+}
+
 func classifyCentralProbeSSE(body []byte) (healthy bool, statusCode int, message string) {
 	sawSuccess := false
 	for _, line := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n") {

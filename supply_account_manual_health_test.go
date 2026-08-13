@@ -233,6 +233,62 @@ func TestMissingRequestedWorkspacesRejectsPartialTypo(t *testing.T) {
 	}
 }
 
+func TestProbeCentralSupplyUsageUsesWhamGET(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/backend-api/wham/usage" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer access-token" {
+			t.Fatalf("authorization = %q", got)
+		}
+		if got := r.Header.Get("ChatGPT-Account-ID"); got != "workspace-test" {
+			t.Fatalf("workspace header = %q", got)
+		}
+		if got := r.Header.Get("OpenAI-Beta"); got != "codex-1" {
+			t.Fatalf("OpenAI-Beta = %q", got)
+		}
+		if got := r.Header.Get("Originator"); got != "Codex Desktop" {
+			t.Fatalf("Originator = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"rate_limit":{"allowed":false,"limit_reached":true}}`))
+	}))
+	defer server.Close()
+
+	result := probeCentralSupplyUsage(t.Context(), server.Client(), server.URL, "workspace-test", "access-token")
+	if !result.Healthy || result.StatusCode != http.StatusOK {
+		t.Fatalf("quota-blocked 200 must stay alive: %#v", result)
+	}
+}
+
+func TestProbeCentralSupplyUsageClassifiesStatus(t *testing.T) {
+	cases := []struct {
+		status  int
+		body    string
+		healthy bool
+		want    int
+	}{
+		{http.StatusPaymentRequired, `{"error":{"code":"payment_required"}}`, false, http.StatusPaymentRequired},
+		{http.StatusOK, `{"error":"deactivated_workspace"}`, false, http.StatusPaymentRequired},
+		{http.StatusUnauthorized, `{"error":"unauthorized"}`, false, http.StatusUnauthorized},
+		{http.StatusTooManyRequests, `{"error":"rate_limit"}`, false, http.StatusTooManyRequests},
+	}
+	for _, tc := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/backend-api/wham/usage" {
+				t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+			}
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		result := probeCentralSupplyUsage(t.Context(), server.Client(), server.URL, "workspace-test", "access-token")
+		server.Close()
+		if result.Healthy != tc.healthy || result.StatusCode != tc.want {
+			t.Fatalf("status %d body %q => %#v", tc.status, tc.body, result)
+		}
+	}
+}
+
 func TestProbeCentralSupplyAccountUsesCodexResponsesSSE(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/backend-api/codex/responses" {

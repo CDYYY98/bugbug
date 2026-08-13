@@ -1140,6 +1140,19 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 	if !ok || checker == nil || len(delivery.Items) == 0 {
 		return nil
 	}
+	// Prefer one list snapshot for the whole order. Per-name AuthFilePresent used
+	// to GET /auth-files hundreds of times and cancel the AR worker context.
+	var nameSet map[string]struct{}
+	if setChecker, ok := adapter.(interface {
+		CPAAuthFileNameSet(context.Context) (map[string]struct{}, error)
+	}); ok {
+		names, err := setChecker.CPAAuthFileNameSet(ctx)
+		if err != nil {
+			// Keep uncertain seats when the hub cannot be listed; do not fail the push.
+			return nil
+		}
+		nameSet = names
+	}
 	for _, item := range delivery.Items {
 		key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
 		var operationID, state, externalReference string
@@ -1164,10 +1177,16 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 		if filename == "" {
 			continue
 		}
-		present, verifyErr := checker.AuthFilePresent(ctx, filename)
-		if verifyErr != nil {
-			// Keep uncertain only when the hub cannot be verified.
-			continue
+		var present bool
+		if nameSet != nil {
+			_, present = nameSet[normalizeCPAAuthFileName(filename)]
+		} else {
+			var verifyErr error
+			present, verifyErr = checker.AuthFilePresent(ctx, filename)
+			if verifyErr != nil {
+				// Keep uncertain only when the hub cannot be verified.
+				continue
+			}
 		}
 		nextState := string(supplyOperationRetryable)
 		redacted := map[string]string{"reason": "reconcile_absent"}

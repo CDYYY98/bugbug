@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -476,6 +479,53 @@ func TestCPAHTTPAdapterTransportPresentBecomesSucceeded(t *testing.T) {
 	}
 	if strings.TrimSpace(receipt.ExternalReference) == "" {
 		t.Fatal("expected external reference")
+	}
+}
+
+func TestCPAHTTPAdapterAuthFilePresentCachesListGET(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	var gets atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath {
+			gets.Add(1)
+			_, _ = w.Write([]byte(`{"files":[{"name":"a.json"},{"name":"b.json"}]}`))
+			return
+		}
+		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := adapter.AuthFilePresent(context.Background(), "a.json")
+			if err != nil || !ok {
+				t.Errorf("present a: %v %v", ok, err)
+			}
+			ok, err = adapter.AuthFilePresent(context.Background(), "missing.json")
+			if err != nil || ok {
+				t.Errorf("absent missing: %v %v", ok, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := gets.Load(); got != 1 {
+		t.Fatalf("auth-files GET count=%d, want 1 (cached)", got)
+	}
+	names, err := adapter.CPAAuthFileNameSet(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := names["b.json"]; !ok {
+		t.Fatal("expected b.json in name set")
+	}
+	if got := gets.Load(); got != 1 {
+		t.Fatalf("name set should hit cache, GET count=%d", got)
 	}
 }
 

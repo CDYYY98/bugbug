@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,6 +25,7 @@ const (
 	sub2HealthPath            = "/api/v1/admin/accounts"
 	cpaAuthFilesPath       = "/v0/management/auth-files"
 	cpaAuthFilesStatusPath = "/v0/management/auth-files/status"
+	cpaAuthNamesCacheTTL   = 15 * time.Second
 )
 
 type CustomerHubAdapterConfig struct {
@@ -62,6 +64,20 @@ type CustomerHubProbeResult struct {
 type CustomerHubHTTPAdapter struct {
 	config CustomerHubAdapterConfig
 	client *http.Client
+
+	// Short-lived CPA auth-files list cache. AuthFilePresent used to GET the
+	// full management list per name; during multi-hundred reconcile/import that
+	// storms CPA and cancels the AR worker ctx (uncertain latch amplifier).
+	authNamesMu        sync.Mutex
+	authNames          map[string]struct{}
+	authNamesFetchedAt time.Time
+	authNamesInflight  *cpaAuthNamesFlight
+}
+
+type cpaAuthNamesFlight struct {
+	done  chan struct{}
+	names map[string]struct{}
+	err   error
 }
 
 func NewCustomerHubHTTPAdapter(config CustomerHubAdapterConfig, client *http.Client) (*CustomerHubHTTPAdapter, error) {
@@ -687,7 +703,8 @@ func (adapter *CustomerHubHTTPAdapter) importCPA(ctx context.Context, operation 
 	request.Header.Set("Idempotency-Key", operation.IdempotencyKey)
 	response, _, err := adapter.do(request)
 	if err != nil {
-		present, verifyErr := adapter.AuthFilePresent(ctx, filename)
+		// Force-refresh: the POST may have landed even though the response was lost.
+		present, verifyErr := adapter.authFilePresent(ctx, filename, true)
 		if verifyErr != nil {
 			return SupplyImportReceipt{}, fmt.Errorf("%w: cpa import transport and verify failed", ErrSupplyOperationUncertain)
 		}
@@ -700,6 +717,7 @@ func (adapter *CustomerHubHTTPAdapter) importCPA(ctx context.Context, operation 
 	if err := adapter.enableCPAAuthFile(ctx, filename); err != nil {
 		return SupplyImportReceipt{}, err
 	}
+	adapter.rememberCPAAuthFile(filename)
 	return SupplyImportReceipt{ExternalReference: filename}, nil
 }
 
@@ -730,7 +748,7 @@ func (adapter *CustomerHubHTTPAdapter) enableCPAAuthFile(ctx context.Context, na
 	}
 	response, responseBody, err := adapter.do(request)
 	if err != nil {
-		present, verifyErr := adapter.AuthFilePresent(ctx, name)
+		present, verifyErr := adapter.authFilePresent(ctx, name, true)
 		if verifyErr != nil {
 			return fmt.Errorf("%w: cpa enable transport and verify failed", ErrSupplyOperationUncertain)
 		}
@@ -740,7 +758,7 @@ func (adapter *CustomerHubHTTPAdapter) enableCPAAuthFile(ctx context.Context, na
 		return fmt.Errorf("cpa enable transport failed and auth-file absent")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		present, verifyErr := adapter.AuthFilePresent(ctx, name)
+		present, verifyErr := adapter.authFilePresent(ctx, name, true)
 		if verifyErr == nil && present {
 			return nil
 		}
@@ -753,60 +771,156 @@ func (adapter *CustomerHubHTTPAdapter) enableCPAAuthFile(ctx context.Context, na
 }
 
 // AuthFilePresent reports whether CPA lists an auth-file with the given name.
+// Uses a short-lived in-adapter list cache so reconcile/import storms do not
+// issue one management GET per seat.
 func (adapter *CustomerHubHTTPAdapter) AuthFilePresent(ctx context.Context, name string) (bool, error) {
-	name = strings.TrimSpace(name)
+	return adapter.authFilePresent(ctx, name, false)
+}
+
+// CPAAuthFileNameSet returns the normalized CPA auth-file name set (cached).
+func (adapter *CustomerHubHTTPAdapter) CPAAuthFileNameSet(ctx context.Context) (map[string]struct{}, error) {
+	return adapter.loadCPAAuthFileNameSet(ctx, false)
+}
+
+func (adapter *CustomerHubHTTPAdapter) authFilePresent(ctx context.Context, name string, forceRefresh bool) (bool, error) {
+	name = normalizeCPAAuthFileName(name)
 	if adapter == nil || name == "" {
 		return false, fmt.Errorf("cpa auth-file name is required")
 	}
-	request, err := adapter.newJSONRequest(ctx, http.MethodGet, cpaAuthFilesPath, nil)
+	names, err := adapter.loadCPAAuthFileNameSet(ctx, forceRefresh)
 	if err != nil {
 		return false, err
+	}
+	_, ok := names[name]
+	return ok, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) rememberCPAAuthFile(name string) {
+	name = normalizeCPAAuthFileName(name)
+	if adapter == nil || name == "" {
+		return
+	}
+	adapter.authNamesMu.Lock()
+	defer adapter.authNamesMu.Unlock()
+	if adapter.authNames == nil {
+		adapter.authNames = map[string]struct{}{}
+	}
+	adapter.authNames[name] = struct{}{}
+	if adapter.authNamesFetchedAt.IsZero() {
+		adapter.authNamesFetchedAt = time.Now()
+	}
+}
+
+func (adapter *CustomerHubHTTPAdapter) loadCPAAuthFileNameSet(ctx context.Context, force bool) (map[string]struct{}, error) {
+	if adapter == nil {
+		return nil, fmt.Errorf("cpa adapter is nil")
+	}
+	for {
+		adapter.authNamesMu.Lock()
+		if force {
+			adapter.authNames = nil
+			adapter.authNamesFetchedAt = time.Time{}
+		}
+		if adapter.authNames != nil && time.Since(adapter.authNamesFetchedAt) < cpaAuthNamesCacheTTL {
+			names := adapter.authNames
+			adapter.authNamesMu.Unlock()
+			return names, nil
+		}
+		if adapter.authNamesInflight != nil {
+			flight := adapter.authNamesInflight
+			adapter.authNamesMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-flight.done:
+				if force && (flight.err != nil || flight.names == nil) {
+					continue
+				}
+				return flight.names, flight.err
+			}
+		}
+		flight := &cpaAuthNamesFlight{done: make(chan struct{})}
+		adapter.authNamesInflight = flight
+		adapter.authNamesMu.Unlock()
+
+		names, err := adapter.fetchCPAAuthFileNameSet(ctx)
+
+		adapter.authNamesMu.Lock()
+		flight.names, flight.err = names, err
+		if err == nil {
+			adapter.authNames = names
+			adapter.authNamesFetchedAt = time.Now()
+		}
+		adapter.authNamesInflight = nil
+		close(flight.done)
+		adapter.authNamesMu.Unlock()
+		return names, err
+	}
+}
+
+func (adapter *CustomerHubHTTPAdapter) fetchCPAAuthFileNameSet(ctx context.Context) (map[string]struct{}, error) {
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, cpaAuthFilesPath, nil)
+	if err != nil {
+		return nil, err
 	}
 	response, body, err := adapter.do(request)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return false, fmt.Errorf("cpa auth-files list http_%d", response.StatusCode)
+		return nil, fmt.Errorf("cpa auth-files list http_%d", response.StatusCode)
 	}
-	return cpaAuthFileNameInList(body, name), nil
+	return cpaAuthFileNamesFromList(body), nil
 }
 
-func cpaAuthFileNameInList(body []byte, want string) bool {
-	want = strings.TrimSpace(want)
-	if want == "" || len(body) == 0 {
-		return false
+func normalizeCPAAuthFileName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func cpaAuthFileNamesFromList(body []byte) map[string]struct{} {
+	out := map[string]struct{}{}
+	if len(body) == 0 {
+		return out
 	}
 	var decoded any
 	if err := json.Unmarshal(body, &decoded); err != nil {
-		return false
+		return out
 	}
-	var walk func(any) bool
-	walk = func(node any) bool {
+	var walk func(any)
+	walk = func(node any) {
 		switch value := node.(type) {
 		case []any:
 			for _, item := range value {
-				if walk(item) {
-					return true
-				}
+				walk(item)
 			}
 		case map[string]any:
 			for _, key := range []string{"name", "filename", "file_name", "path", "id"} {
-				if strings.EqualFold(strings.TrimSpace(stringFromAny(value[key])), want) {
-					return true
+				if name := normalizeCPAAuthFileName(stringFromAny(value[key])); name != "" {
+					out[name] = struct{}{}
 				}
 			}
 			for _, key := range []string{"auth_files", "files", "data", "items"} {
-				if nested, ok := value[key]; ok && walk(nested) {
-					return true
+				if nested, ok := value[key]; ok {
+					walk(nested)
 				}
 			}
 		case string:
-			return strings.EqualFold(strings.TrimSpace(value), want)
+			if name := normalizeCPAAuthFileName(value); name != "" {
+				out[name] = struct{}{}
+			}
 		}
+	}
+	walk(decoded)
+	return out
+}
+
+func cpaAuthFileNameInList(body []byte, want string) bool {
+	want = normalizeCPAAuthFileName(want)
+	if want == "" || len(body) == 0 {
 		return false
 	}
-	return walk(decoded)
+	_, ok := cpaAuthFileNamesFromList(body)[want]
+	return ok
 }
 
 func (adapter *CustomerHubHTTPAdapter) newJSONRequest(ctx context.Context, method, pathname string, payload any) (*http.Request, error) {

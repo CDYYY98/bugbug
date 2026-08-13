@@ -1014,6 +1014,15 @@ func extractHubGroups(body []byte) []CustomerHubGroup {
 			if name == "" {
 				name = stringFromAny(object["title"])
 			}
+			if name == "" {
+				name = stringFromAny(object["label"])
+			}
+			if name == "" {
+				name = stringFromAny(object["group_name"])
+			}
+			if name == "" {
+				name = stringFromAny(object["display_name"])
+			}
 			if id != 0 || name != "" {
 				groups = append(groups, CustomerHubGroup{ID: id, Name: name})
 			}

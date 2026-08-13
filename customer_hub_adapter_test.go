@@ -38,9 +38,9 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		if payload["concurrency"].(float64) != 77 || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
 			t.Fatalf("unexpected payload flags: %#v", payload)
 		}
-		wantName := "Team Sub2 一小时-1小时-w" + sha256Hex([]byte("workspace-first"))[:16]
-		if payload["name"] != wantName || strings.Contains(strings.ToLower(payload["name"].(string)), "first@example.com") {
-			t.Fatalf("unexpected privacy-safe account name: got=%v want=%q", payload["name"], wantName)
+		wantName := "first@example.com.workspace"
+		if payload["name"] != wantName {
+			t.Fatalf("unexpected account name: got=%v want=%q", payload["name"], wantName)
 		}
 		groups := payload["group_ids"].([]any)
 		if len(groups) != 2 || int(groups[0].(float64)) != 7 || int(groups[1].(float64)) != 8 {
@@ -100,7 +100,7 @@ func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 2, 1, 0, 0, 0, time.UTC)
 	item := sub2AdapterFixtureItem(t, "order-sub2-update", "item-update", "identity-update", "legacy@example.com", "workspace-update", 1, now)
-	wantName := "Team Sub2 一小时-1小时-w" + sha256Hex([]byte("workspace-update"))[:16]
+	wantName := "legacy@example.com.workspace"
 	calls := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -112,7 +112,7 @@ func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Fatal(err)
 			}
-			if payload["name"] != wantName || strings.Contains(strings.ToLower(payload["name"].(string)), "legacy@example.com") {
+			if payload["name"] != wantName {
 				t.Fatalf("updated account name = %v, want %q", payload["name"], wantName)
 			}
 			_, _ = w.Write([]byte(`{"data":{"id":321,"name":"ok"}}`))
@@ -210,23 +210,26 @@ func TestFlattenSub2AccountForImportRejectsCanonicalWorkspaceMismatch(t *testing
 	}
 }
 
-func TestSub2ImportNameUsesProductRemainingTimeAndWorkspaceDiscriminator(t *testing.T) {
+func TestSub2ImportNameMatchesCPAEmailShortWorkspaceFormat(t *testing.T) {
 	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
-	first := sub2AdapterFixtureItem(t, "order-name", "item-one", "identity-one", "shared@example.com", "workspace-one", 1, now)
-	second := sub2AdapterFixtureItem(t, "order-name", "item-two", "identity-two", "shared@example.com", "workspace-two", 2, now)
-	first.ExpiresAt = now.Add(2 * time.Hour)
-	second.ExpiresAt = first.ExpiresAt
-	first.EffectiveSeconds = 50*60 + 45
-	second.EffectiveSeconds = first.EffectiveSeconds
+	first := sub2AdapterFixtureItem(t, "order-name", "item-one", "identity-one", "shared@example.com", "aaa11111-bbbb-cccc-dddd-eeeeeeeeeeee", 1, now)
+	second := sub2AdapterFixtureItem(t, "order-name", "item-two", "identity-two", "shared@example.com", "ffff2222-bbbb-cccc-dddd-eeeeeeeeeeee", 2, now)
 	firstName := sub2ImportName(first.Sub2Account, first)
 	secondName := sub2ImportName(second.Sub2Account, second)
-	if firstName == secondName {
-		t.Fatalf("different workspaces produced the same name %q", firstName)
+	if firstName != "shared@example.com.aaa11111" {
+		t.Fatalf("first name = %q", firstName)
 	}
-	for _, name := range []string{firstName, secondName} {
-		if !strings.HasPrefix(name, "Team Sub2 一小时-50分钟45秒-w") || strings.Contains(strings.ToLower(name), "shared@example.com") {
-			t.Fatalf("unexpected import name %q", name)
-		}
+	if secondName != "shared@example.com.ffff2222" {
+		t.Fatalf("second name = %q", secondName)
+	}
+	if firstName == secondName {
+		t.Fatalf("different workspace prefixes produced the same name %q", firstName)
+	}
+	if got := hubEmailShortWorkspaceName(second.Email, second.WorkspaceID, second.Ordinal); got != secondName {
+		t.Fatalf("shared helper mismatch: %q vs %q", got, secondName)
+	}
+	if got := strings.TrimSuffix(cpaFilename([]byte(`{"email":"shared@example.com","account_id":"ffff2222-bbbb-cccc-dddd-eeeeeeeeeeee"}`), second), ".json"); got != secondName {
+		t.Fatalf("CPA filename stem = %q want %q", got, secondName)
 	}
 }
 

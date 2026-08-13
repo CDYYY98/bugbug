@@ -386,6 +386,10 @@ func TestCPAHTTPAdapterImportMatchesObservedContract(t *testing.T) {
 			patchName = payload.Name
 			patchDisabled = payload.Disabled
 			_, _ = w.Write([]byte(`{"disabled":false,"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			raw, _ := validateCPAAuthFile(item)
+			name := cpaFilename(raw, item)
+			_, _ = w.Write([]byte(`{"files":[{"name":"` + name + `","disabled":false}]}`))
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
@@ -439,6 +443,36 @@ func TestCPAHTTPAdapterEnableFailureIsUncertain(t *testing.T) {
 	}
 	if !errors.Is(err, ErrSupplyOperationUncertain) {
 		t.Fatalf("want uncertain enable failure, got %v", err)
+	}
+}
+
+func TestCPAHTTPAdapterOmittedReadbackAfterImportStillSucceeds(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
+	item := supplyFixtureItem("order-cpa", "item-omitted", "identity-omitted", "omitted@example.com", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == cpaAuthFilesPath:
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
+			_, _ = w.Write([]byte(`{"disabled":false}`))
+		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			_, _ = w.Write([]byte(`{"files":[]}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-cpa", DeliveryItemID: item.ID, IdempotencyKey: "idem-omitted", Item: item})
+	if err != nil {
+		t.Fatalf("omitted readback after POST must still succeed, got %v", err)
+	}
+	if receipt.ExternalReference == "" {
+		t.Fatal("expected filename receipt")
 	}
 }
 

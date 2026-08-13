@@ -25,6 +25,14 @@ func TestClassifyPickupPushStateRunningIsRetryableNotUncertain(t *testing.T) {
 	if state != "succeeded" {
 		t.Fatalf("all succeeded state=%q", state)
 	}
+	state, _ = classifyPickupPushState(CustomerPickupPushResult{Total: 10, Succeeded: 4, Cancelled: 6})
+	if state != "succeeded" {
+		t.Fatalf("succeeded+cancelled must complete the order, got %q", state)
+	}
+	state, _ = classifyPickupPushState(CustomerPickupPushResult{Total: 8, Cancelled: 8})
+	if state != "succeeded" {
+		t.Fatalf("all cancelled collapsed skip must complete, got %q", state)
+	}
 }
 
 type blockingSupplyAdapter struct {

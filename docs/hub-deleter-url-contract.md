@@ -24,7 +24,21 @@ curl -sS -X POST http://127.0.0.1:9109/control/enable
 curl -sS http://127.0.0.1:9108/debug/status
 ```
 
-3. Deleter 配置核验：`base_url: http://127.0.0.1:8318`、`local_unlink: true`、`dry_run: false`、`status_429_strikes: 3`（单次 429 不删）。
+3. Deleter 配置核验：`base_url: http://127.0.0.1:8318`、`local_unlink: true`、`dry_run: false`、`status_429_strikes: 3`（单次 429 不删）、`fanout_402_workspace: true`（402 同 wsShort 扇出，TokenSHA 从各文件现读）。
+
+extract 批量 DELETE（TTL / 塌 WS 补刀，走 Hub **8317**，不要订 usage）：
+
+```http
+DELETE /v0/management/auth-files
+Authorization: Bearer <CPA管理Key>
+Content-Type: application/json
+
+{"names":["email.短id.json","email2.短id.json"]}
+```
+
+每批 names 20–50。401 只覆盖同名文件，不 DELETE。
+
+4. 名称解析：usage 事件通常只有 `auth_index` + `source(email)`；deleter 必须能用 **source/email** 或管理面 `auth_index` map 反查文件名（本地 json 可能没有 `auth_index` 字段）。健康时 `subscribe_resolve_miss_total` 不应与 messages 同比狂涨；`/debug/status.problems` 不应长期出现 `auth_resolve_broken`。不删除 **400**。
 
 ## 验收要点（与 AR uncertain 修复配套）
 

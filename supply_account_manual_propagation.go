@@ -217,6 +217,11 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 			}
 			continue
 		}
+		if reason := repository.hubWorkspacePushSkipReason(ctx, target.Config.InternalID, target.Config.HubType, target.WorkspaceID); reason != "" {
+			result.Skipped++
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "failed", target.HubAccountID, 0, reason, clock())
+			continue
+		}
 		adapter, err := NewCustomerHubHTTPAdapter(target.Config, client)
 		if err != nil {
 			result.Failed++

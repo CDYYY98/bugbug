@@ -64,6 +64,8 @@ type CustomerAutoReplenishSettings struct {
 	PreferFreshQueue             bool `json:"prefer_fresh_queue"`
 	FreshWindowMinutes           int  `json:"fresh_window_minutes"`
 	AutoRepushOnCredentialUpdate bool `json:"auto_repush_on_credential_update"`
+	DeleteCPAOnTTL               bool `json:"delete_cpa_on_ttl"`
+	DeleteCPAWsOn402             bool `json:"delete_cpa_ws_on_402"`
 	// TriggerMode is the exclusive UX mode: "schedule" or "watermark".
 	// Legacy rows that still have both bools enabled report "both".
 	TriggerMode string `json:"trigger_mode"`
@@ -96,6 +98,8 @@ func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSe
 		PreferFreshQueue:             true,
 		FreshWindowMinutes:           20,
 		AutoRepushOnCredentialUpdate: true,
+		DeleteCPAOnTTL:               true,
+		DeleteCPAWsOn402:             true,
 		TriggerMode:                  autoReplenishTriggerSchedule,
 		ExecutionNote:                "策略可保存并回读；当前不会自动创建订单或访问外部 Hub。",
 	}

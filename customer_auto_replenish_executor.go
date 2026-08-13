@@ -14,10 +14,39 @@ import (
 )
 
 const (
-	autoReplenishWorkerLease = 30 * time.Second
-	autoReplenishRetryBase   = 10 * time.Second
-	autoReplenishBatchLimit  = 50
+	// Defaults sized for multi-seat CPA import waves. The old 30s worker
+	// lease/tick cancelled in-flight Hub POSTs (context canceled → 502).
+	defaultAutoReplenishWorkerLease   = 5 * time.Minute
+	defaultAutoReplenishWorkerTick    = 5 * time.Minute
+	defaultAutoReplenishPushTimeout   = 5 * time.Minute
+	autoReplenishRetryBase            = 10 * time.Second
+	autoReplenishBatchLimit           = 50
+	autoReplenishMaxPushWavesPerClaim = 8
 )
+
+func autoReplenishWorkerLease() time.Duration {
+	return clampDuration(
+		supplyEnvDurationDefault("CODEXFLOW_AR_WORKER_LEASE", defaultAutoReplenishWorkerLease),
+		30*time.Second,
+		30*time.Minute,
+	)
+}
+
+func autoReplenishWorkerTick() time.Duration {
+	return clampDuration(
+		supplyEnvDurationDefault("CODEXFLOW_AR_WORKER_TICK", defaultAutoReplenishWorkerTick),
+		30*time.Second,
+		30*time.Minute,
+	)
+}
+
+func autoReplenishPushTimeout() time.Duration {
+	return clampDuration(
+		supplyEnvDurationDefault("CODEXFLOW_AR_PUSH_TIMEOUT", defaultAutoReplenishPushTimeout),
+		30*time.Second,
+		30*time.Minute,
+	)
+}
 
 var ErrAutoReplenishLeaseLost = errors.New("auto-replenish run lease lost")
 
@@ -572,7 +601,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 			    updated_at=clock_timestamp(), run_version=run_version+1
 			WHERE id=$1
 			RETURNING run_version`,
-			runs[index].InternalID, runs[index].State, autoReplenishWorkerLease.String(),
+			runs[index].InternalID, runs[index].State, autoReplenishWorkerLease().String(),
 		).Scan(&runs[index].RunVersion); err != nil {
 			return nil, err
 		}
@@ -704,61 +733,90 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 				return requireAutoReplenishRunLease(command, err)
 			}
 		}
-		result, err := repository.PushPickupOrderToHub(ctx, run.Principal, run.PickupOrderID, run.HubID, now, client)
-		if err != nil {
-			if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
-				return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
-			}
-			// Stale push artifacts on an already-complete order (e.g. "delivery item
-			// is expired") must not retry forever and block the next schedule claim.
-			// Real hub/auth/network errors still retry even when the shelf order is done.
-			if isStaleAutoReplenishPushArtifactError(err) {
-				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-					return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
+		// Detach Hub import from the worker tick ctx. A short parent deadline
+		// used to cancel every in-flight auth-files POST mid-wave.
+		var result CustomerPickupPushResult
+		for wave := 0; wave < autoReplenishMaxPushWavesPerClaim; wave++ {
+			pushCtx, pushCancel := context.WithTimeout(context.Background(), autoReplenishPushTimeout())
+			var err error
+			result, err = repository.PushPickupOrderToHub(pushCtx, run.Principal, run.PickupOrderID, run.HubID, now, client)
+			pushCancel()
+			if err != nil {
+				if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
+					return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
 				}
+				// Stale push artifacts on an already-complete order (e.g. "delivery item
+				// is expired") must not retry forever and block the next schedule claim.
+				// Real hub/auth/network errors still retry even when the shelf order is done.
+				if isStaleAutoReplenishPushArtifactError(err) {
+					if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+						return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
+					}
+				}
+				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
 			}
-			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
+			keepGoing := result.State == "succeeded" || (result.State == "retryable" && result.Succeeded > 0)
+			if !keepGoing {
+				break
+			}
+			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
+			if pendingErr != nil {
+				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
+			}
+			if pending == 0 {
+				break
+			}
 		}
 		switch result.State {
 		case "succeeded":
-			order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID)
-			if orderErr != nil {
-				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(orderErr, "推送后读取订单失败"), now)
-			}
-			if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-				message := ""
-				if finishState == "cancelled" {
-					message = "订单保留期已结束，已推送已交付部分"
-				}
-				return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
-			}
-			// Partial wave pushed: keep waiting for more inventory (有多少推多少).
-			command, err := repository.database.pool.Exec(ctx, `
-				UPDATE customer_auto_replenish_runs
-				SET state='waiting_inventory', next_attempt_at=$2, last_error='', updated_at=$3
-				WHERE id=$1 AND run_version=$4`,
-				run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
-			if err := requireAutoReplenishRunLease(command, err); err != nil {
-				return err
-			}
-			_, _ = repository.database.pool.Exec(ctx, `
-				UPDATE customer_auto_replenish_settings
-				SET policy_state='delivering', last_trigger_reason='partial_hub_push',
-				    last_error='', updated_at=$2, version=version+1
-				WHERE organization_id=$1`, run.Principal.OrganizationID, now)
-			return nil
+			return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
 		case "uncertain":
 			// Residual unverifiable seats must not latch the organization forever.
 			// Keep reclaimable so reconcile/retry can clear absences; do not finish
 			// as terminal uncertain (B2: no permanent manual_review latch).
 			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分结果待核实，将自动重试", now)
 		case "retryable":
+			if result.Succeeded > 0 {
+				return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
+			}
 			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分项目可重试", now)
 		default:
 			// in_progress / not_started / unexpected: short retry, never latch manual_review
 			return repository.retryAutoReplenishRun(ctx, run, "Hub 推送尚未完成", now)
 		}
 	}
+	return nil
+}
+
+func (repository *CustomerRepository) continueAutoReplenishAfterPartialPush(ctx context.Context, run CustomerAutoReplenishRun, now time.Time) error {
+	order, orderErr := repository.PickupOrder(ctx, run.Principal, run.PickupOrderID)
+	if orderErr != nil {
+		return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(orderErr, "推送后读取订单失败"), now)
+	}
+	if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+		message := ""
+		if finishState == "cancelled" {
+			message = "订单保留期已结束，已推送已交付部分"
+		}
+		return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
+	}
+	// Partial wave pushed: keep waiting for more inventory (有多少推多少).
+	// Reset attempt_count so leftover seats do not inherit exponential backoff
+	// from earlier retryable classifications.
+	command, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET state='waiting_inventory', next_attempt_at=$2, last_error='',
+		    attempt_count=0, updated_at=$3
+		WHERE id=$1 AND run_version=$4`,
+		run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+	if err := requireAutoReplenishRunLease(command, err); err != nil {
+		return err
+	}
+	_, _ = repository.database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET policy_state='delivering', last_trigger_reason='partial_hub_push',
+		    last_error='', updated_at=$2, version=version+1
+		WHERE organization_id=$1`, run.Principal.OrganizationID, now)
 	return nil
 }
 
@@ -779,7 +837,8 @@ func autoReplenishShouldEnterPush(order CustomerPickupOrder, autoPush bool) bool
 }
 
 // countUnpushedDeliveredForHub counts delivered seats on the pickup order that
-// do not yet have a succeeded hub import for the configured hub.
+// do not yet have a succeeded or cancelled hub import for the configured hub.
+// Cancelled covers collapsed-WS skips so AR does not latch one_active_org_uq.
 func (repository *CustomerRepository) countUnpushedDeliveredForHub(ctx context.Context, principal CustomerPrincipal, orderPublicID, hubPublicID string) (int, error) {
 	orderPublicID = strings.TrimSpace(orderPublicID)
 	hubPublicID = strings.TrimSpace(hubPublicID)
@@ -801,7 +860,7 @@ func (repository *CustomerRepository) countUnpushedDeliveredForHub(ctx context.C
 			WHERE operation.hub_id = hub.id
 			  AND operation.delivery_item_id = item.id
 			  AND operation.operation = 'import'
-			  AND operation.state = 'succeeded'
+			  AND operation.state IN ('succeeded', 'cancelled')
 		  )`,
 		principal.OrganizationID, orderPublicID, hubPublicID).Scan(&pending)
 	if err != nil {
@@ -848,7 +907,7 @@ func (repository *CustomerRepository) ensureAutoReplenishRunLease(ctx context.Co
 		    updated_at=clock_timestamp()
 		WHERE id=$1 AND run_version=$2 AND state=$3
 		  AND next_attempt_at > clock_timestamp()`,
-		run.InternalID, run.RunVersion, run.State, autoReplenishWorkerLease.String())
+		run.InternalID, run.RunVersion, run.State, autoReplenishWorkerLease().String())
 	return requireAutoReplenishRunLease(command, err)
 }
 
@@ -1012,7 +1071,8 @@ func (repository *CustomerRepository) sweepStaleHubImportOperations(ctx context.
 		    updated_at=$2::timestamptz
 		WHERE state='running'
 		  AND operation='import'
-		  AND updated_at < $2::timestamptz - ($3::int * interval '1 second')`,
+		  AND updated_at < $2::timestamptz - ($3::int * interval '1 second')
+		  AND COALESCE(result_redacted->>'reason', '') NOT LIKE 'ws_killed:%'`,
 		redacted, now.UTC(), secs)
 	if err != nil {
 		return 0, fmt.Errorf("sweep stale hub import operations: %w", err)

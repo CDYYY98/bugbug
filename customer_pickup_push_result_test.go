@@ -51,11 +51,11 @@ func TestUncertainPickupPushOpsAreReclaimable(t *testing.T) {
 		"uncertain": true,
 		"retryable": true,
 		"queued":    true,
-		"cancelled": true,
+		"cancelled": false,
 		"running":   false, // only after lease expiry
 	}
 	for state, want := range reclaimable {
-		got := state == "uncertain" || state == "retryable" || state == "queued" || state == "cancelled"
+		got := state == "uncertain" || state == "retryable" || state == "queued"
 		if got != want {
 			t.Fatalf("state %q reclaimable=%v want %v", state, got, want)
 		}
@@ -74,9 +74,9 @@ func TestDigestFailClosedStillReclaimsRetryableUncertain(t *testing.T) {
 	if action != pickupPushGenerationFailClosed {
 		t.Fatalf("retryable compatibility=%d, want fail-closed", action)
 	}
-	action = pickupPushGenerationCompatibility("succeeded", "old-digest", "new-digest", "legacy-miss")
+	action = pickupPushGenerationCompatibility("cancelled", "old-digest", "new-digest", "legacy-miss")
 	if action != pickupPushGenerationPreserveSucceeded {
-		t.Fatalf("succeeded compatibility=%d, want preserve", action)
+		t.Fatalf("cancelled compatibility=%d, want preserve", action)
 	}
 }
 
@@ -84,6 +84,16 @@ func TestClassifyPickupPushStateHistoricalUncertainDoesNotBlockPending(t *testin
 	state, _ := classifyPickupPushState(CustomerPickupPushResult{Total: 10, Succeeded: 3, Uncertain: 2})
 	if state != "retryable" {
 		t.Fatalf("state=%q want retryable when pending seats remain", state)
+	}
+}
+
+func TestClassifyPickupPushStatePendingOnlyIsSucceeded(t *testing.T) {
+	state, message := classifyPickupPushState(CustomerPickupPushResult{Total: 500, Succeeded: 134})
+	if state != "succeeded" {
+		t.Fatalf("state=%q want succeeded for claim-limit leftover with no failures", state)
+	}
+	if message == "账号已全部推送入池" {
+		t.Fatalf("partial wave must not claim the order is fully pushed")
 	}
 }
 

@@ -40,6 +40,12 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`execution_mode:mode`,
 		`live_push:true`,
 		`active=!!s.enabled&&s.execution_mode==='live'`,
+		`name="delete_cpa_on_ttl"`,
+		`name="delete_cpa_ws_on_402"`,
+		`delete_cpa_on_ttl:form.delete_cpa_on_ttl`,
+		`delete_cpa_ws_on_402:form.delete_cpa_ws_on_402`,
+		`席位 TTL 到期后从 CPA 删除对应文件`,
+		`工作区出现 402/停用时删除该工作区在 CPA 上的全部席位`,
 	}
 	for _, fragment := range required {
 		if !strings.Contains(page, fragment) {

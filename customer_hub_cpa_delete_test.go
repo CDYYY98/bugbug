@@ -1,0 +1,259 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestDeleteCPAAuthFilesBatchesNames(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	var batches [][]string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != cpaAuthFilesPath {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer cpa-secret" {
+			t.Fatalf("missing bearer")
+		}
+		if r.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("content-type=%s", r.Header.Get("Content-Type"))
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload struct {
+			Names []string `json:"names"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(payload.Names); n < 1 || n > 50 {
+			t.Fatalf("batch size %d want 1-50", n)
+		}
+		batches = append(batches, append([]string(nil), payload.Names...))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, 45)
+	for i := 0; i < 45; i++ {
+		names = append(names, "seat"+strconv.Itoa(i)+".deadbeef.json")
+	}
+	if _, err := adapter.DeleteCPAAuthFiles(t.Context(), names); err != nil {
+		t.Fatal(err)
+	}
+	if len(batches) != 2 {
+		t.Fatalf("batches=%d want 2", len(batches))
+	}
+	if len(batches[0]) != cpaAuthFilesDeleteBatchSize || len(batches[1]) != 5 {
+		t.Fatalf("sizes=%d,%d", len(batches[0]), len(batches[1]))
+	}
+}
+
+func TestEnsureCPAAuthFileEnabledStillDisabledIsRetryable(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	filename := "still@example.com.ab12cd34.json"
+	patches := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			_, _ = w.Write([]byte(`{"files":[{"name":"` + filename + `","disabled":true}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
+			patches++
+			_, _ = w.Write([]byte(`{"disabled":true}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = adapter.ensureCPAAuthFileEnabled(t.Context(), filename)
+	if !errors.Is(err, errCPAAuthFileStillDisabled) {
+		t.Fatalf("err=%v", err)
+	}
+	if patches != 1 {
+		t.Fatalf("patches=%d want 1 re-PATCH", patches)
+	}
+}
+
+func TestCPAWorkspaceCollapsedFromStats(t *testing.T) {
+	if cpaWorkspaceCollapsedFromStats(29, 29) {
+		t.Fatal("below min count")
+	}
+	if cpaWorkspaceCollapsedFromStats(30, 100) {
+		t.Fatal("below ratio")
+	}
+	if !cpaWorkspaceCollapsedFromStats(40, 100) {
+		t.Fatal("want collapsed")
+	}
+}
+
+func TestCpaTTLDeleteBlockedByNewerFingerprint(t *testing.T) {
+	if cpaTTLDeleteBlockedByNewerFingerprint("", "abc") {
+		t.Fatal("empty warranty fp must not block")
+	}
+	if cpaTTLDeleteBlockedByNewerFingerprint("abc", "") {
+		t.Fatal("empty identity fp must not block")
+	}
+	if cpaTTLDeleteBlockedByNewerFingerprint("abc", "ABC") {
+		t.Fatal("same fp case-insensitive must not block")
+	}
+	if !cpaTTLDeleteBlockedByNewerFingerprint("oldfp", "newfp") {
+		t.Fatal("newer identity fp must block TTL delete")
+	}
+}
+
+func TestCpaAccountHealthSkipReason(t *testing.T) {
+	if got := cpaAccountHealthSkipReason("healthy", 0, 0, ""); got != "" {
+		t.Fatalf("healthy=%q", got)
+	}
+	if got := cpaAccountHealthSkipReason("unauthorized", 2, 401, ""); got != "" {
+		t.Fatalf("below consecutive=%q", got)
+	}
+	if got := cpaAccountHealthSkipReason("unauthorized", 3, 401, ""); !strings.Contains(got, "unauthorized") {
+		t.Fatalf("unauthorized=%q", got)
+	}
+	if got := cpaAccountHealthSkipReason("healthy", 0, 402, ""); !strings.Contains(got, "payment required") {
+		t.Fatalf("402=%q", got)
+	}
+	if got := cpaAccountHealthSkipReason("transient", 0, 0, "workspace_collapsed_deactivated"); !strings.Contains(got, "collapsed") {
+		t.Fatalf("collapsed=%q", got)
+	}
+	if !cpaWorkspaceSkipShouldComplementDelete("supply account health payment required") {
+		t.Fatal("402 skip should complement-delete")
+	}
+}
+
+func TestCPAWorkspaceKilledStopsPush(t *testing.T) {
+	t.Cleanup(func() {
+		cpaWorkspaceCooldownMu.Lock()
+		delete(cpaWorkspaceKilled, "f5b4fccd-0f36-419f-82f3-8acc4d95adfd")
+		cpaWorkspaceCooldownMu.Unlock()
+	})
+	markCPAWorkspaceKilled("f5b4fccd-0f36-419f-82f3-8acc4d95adfd")
+	if !cpaWorkspaceIsKilled("f5b4fccd-0f36-419f-82f3-8acc4d95adfd") {
+		t.Fatal("full workspace id should match killed short")
+	}
+	got := (&CustomerRepository{}).cpaWorkspacePushSkipReason(t.Context(), nil, "", "f5b4fccd-0f36-419f-82f3-8acc4d95adfd")
+	if got != "cpa workspace payment required" {
+		t.Fatalf("skip=%q", got)
+	}
+}
+
+func TestEnsureCPAAuthFileEnabledMissingIsUncertain(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	filename := "missing@example.com.ab12cd34.json"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath {
+			_, _ = w.Write([]byte(`{"files":[]}`))
+			return
+		}
+		t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = adapter.ensureCPAAuthFileEnabled(t.Context(), filename)
+	if !errors.Is(err, ErrSupplyOperationUncertain) {
+		t.Fatalf("err=%v want uncertain", err)
+	}
+}
+
+func TestDeleteCPAAuthFilesPartialBatchDropsSucceededCache(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	batches := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != cpaAuthFilesPath {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		batches++
+		if batches == 1 {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_, _ = w.Write([]byte(`timeout`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, 45)
+	for i := 0; i < 45; i++ {
+		names = append(names, "seat"+strconv.Itoa(i)+".deadbeef.json")
+	}
+	adapter.rememberCPAAuthFile(names[0])
+	adapter.rememberCPAAuthFile(names[40])
+	deleted, err := adapter.DeleteCPAAuthFiles(t.Context(), names)
+	if err == nil {
+		t.Fatal("want second-batch error")
+	}
+	if len(deleted) != cpaAuthFilesDeleteBatchSize {
+		t.Fatalf("deleted=%d want %d", len(deleted), cpaAuthFilesDeleteBatchSize)
+	}
+	if _, ok := adapter.authNames[normalizeCPAAuthFileName(names[0])]; ok {
+		t.Fatal("first batch should drop from cache")
+	}
+	if _, ok := adapter.authNames[normalizeCPAAuthFileName(names[40])]; !ok {
+		t.Fatal("failed batch should remain in cache")
+	}
+}
+
+func TestCpaWorkspaceShortIDMatchesFilename(t *testing.T) {
+	cases := []struct {
+		workspace string
+		email     string
+		wantShort string
+		wantFile  string
+	}{
+		{"857b84f8-da4a-400e-b5da-4c6b50461a5a", "a@b.com", "857b84f8", "a@b.com.857b84f8.json"},
+		{"workspace-one", "a@b.com", "workspace", "a@b.com.workspace.json"},
+		{"abcdefghijklmnop", "a@b.com", "abcdefghijklmnop", "a@b.com.abcdefghijklmnop.json"},
+	}
+	for _, tc := range cases {
+		if got := cpaWorkspaceShortID(tc.workspace); got != tc.wantShort {
+			t.Fatalf("short(%s)=%q want %q", tc.workspace, got, tc.wantShort)
+		}
+		gotFile := cpaFilename([]byte(`{"email":"`+tc.email+`","account_id":"`+tc.workspace+`"}`), SupplyDeliveryItem{})
+		if gotFile != tc.wantFile {
+			t.Fatalf("filename(%s)=%q want %q", tc.workspace, gotFile, tc.wantFile)
+		}
+		if got := cpaWorkspaceShortFromFilename(gotFile); got != tc.wantShort {
+			t.Fatalf("fromFilename(%s)=%q want %q", gotFile, got, tc.wantShort)
+		}
+	}
+}
+
+func TestUniqueCPAAuthFileNames(t *testing.T) {
+	got := uniqueCPAAuthFileNames([]string{" A.JSON ", "a.json", "", "b.json"})
+	if len(got) != 2 || got[0] != "a.json" || got[1] != "b.json" {
+		t.Fatalf("got=%v", got)
+	}
+}
+
+func TestRememberCPAAuthFileClearsDisabledCache(t *testing.T) {
+	adapter := &CustomerHubHTTPAdapter{
+		authNames:    map[string]struct{}{},
+		authDisabled: map[string]bool{"seat.ab12cd34.json": true},
+	}
+	adapter.rememberCPAAuthFile("seat.ab12cd34.json")
+	if adapter.authDisabled["seat.ab12cd34.json"] {
+		t.Fatal("remembered import must not stay cached disabled")
+	}
+}

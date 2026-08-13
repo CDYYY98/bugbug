@@ -56,6 +56,8 @@ type customerSettingsRequest struct {
 	PreferFreshQueue             *bool   `json:"prefer_fresh_queue"`
 	FreshWindowMinutes           *int    `json:"fresh_window_minutes"`
 	AutoRepushOnCredentialUpdate *bool   `json:"auto_repush_on_credential_update"`
+	DeleteCPAOnTTL               *bool   `json:"delete_cpa_on_ttl"`
+	DeleteCPAWsOn402             *bool   `json:"delete_cpa_ws_on_402"`
 	TriggerMode                  *string `json:"trigger_mode"`
 }
 
@@ -976,6 +978,12 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.AutoRepushOnCredentialUpdate != nil {
 		current.AutoRepushOnCredentialUpdate = *request.AutoRepushOnCredentialUpdate
+	}
+	if request.DeleteCPAOnTTL != nil {
+		current.DeleteCPAOnTTL = *request.DeleteCPAOnTTL
+	}
+	if request.DeleteCPAWsOn402 != nil {
+		current.DeleteCPAWsOn402 = *request.DeleteCPAWsOn402
 	}
 	if request.TriggerMode != nil {
 		current.TriggerMode = *request.TriggerMode

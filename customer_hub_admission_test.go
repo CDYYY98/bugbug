@@ -9,6 +9,21 @@ import (
 	"time"
 )
 
+func TestHubPushClaimLimitDefaultsToWaveSize(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", "")
+	if got := hubPushClaimLimit(); got != 40 {
+		t.Fatalf("claim limit = %d, want 40", got)
+	}
+	t.Setenv("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", "0")
+	if got := hubPushClaimLimit(); got != 0 {
+		t.Fatalf("claim limit disable = %d, want 0", got)
+	}
+	t.Setenv("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", "12")
+	if got := hubPushClaimLimit(); got != 12 {
+		t.Fatalf("claim limit override = %d, want 12", got)
+	}
+}
+
 func TestHubPushInFlightSlotsClampsToPerHubWeight(t *testing.T) {
 	t.Setenv("CODEXFLOW_HUB_ACTIVE_WEIGHT", "16")
 	t.Setenv("CODEXFLOW_HUB_GLOBAL_ACTIVE_WEIGHT", "64")

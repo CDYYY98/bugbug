@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -36,6 +37,7 @@ type CustomerPickupPushResult struct {
 	Retryable int    `json:"retryable"`
 	Uncertain int    `json:"uncertain"`
 	Running   int    `json:"running"`
+	Cancelled int    `json:"cancelled"`
 	Skipped   int    `json:"skipped"`
 	Message   string `json:"message"`
 }
@@ -646,13 +648,29 @@ func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, 
 	// Reclaim stranded running before this order's claim, even when AR worker is idle.
 	// Sweep errors must not block a live push.
 	_, _ = repository.sweepStaleHubImportOperations(ctx, now.UTC())
-	var result CustomerPickupPushResult
-	err = repository.withPickupPushOrderLock(ctx, publicID, func(lockCtx context.Context) error {
-		var pushErr error
-		result, pushErr = repository.pushPickupOrderWithAdapter(lockCtx, principal, publicID, config, adapter, now)
-		return pushErr
+	peek, peekErr := repository.loadPickupSub2Delivery(ctx, principal, publicID, true, true)
+	if peekErr != nil {
+		return CustomerPickupPushResult{}, peekErr
+	}
+	workspaces := make([]string, 0, len(peek.Items))
+	for _, item := range peek.Items {
+		if ws := strings.TrimSpace(item.WorkspaceID); ws != "" {
+			workspaces = append(workspaces, ws)
+		}
+	}
+	var session *pickupPushSession
+	err = repository.withHubWorkspaceThenOrderLock(ctx, config.HubID, workspaces, publicID, func(lockCtx context.Context) error {
+		var prepErr error
+		session, prepErr = repository.preparePickupPushSession(lockCtx, principal, publicID, config, adapter, now)
+		return prepErr
 	})
-	return result, err
+	if err != nil {
+		return CustomerPickupPushResult{}, err
+	}
+	if session == nil {
+		return CustomerPickupPushResult{}, nil
+	}
+	return repository.executePickupPushSession(ctx, principal, config, adapter, now, session)
 }
 
 func (repository *CustomerRepository) withPickupPushOrderLock(ctx context.Context, orderPublicID string, fn func(context.Context) error) error {
@@ -666,7 +684,11 @@ func (repository *CustomerRepository) withPickupPushOrderLock(ctx context.Contex
 	if err != nil {
 		return fmt.Errorf("acquire pickup push lock connection: %w", err)
 	}
-	lockKey := "pickup_push:" + strings.TrimSpace(orderPublicID)
+	lockKey := pickupPushLockName(orderPublicID)
+	if err := recordHubLockAcquire(ctx, lockKey); err != nil {
+		conn.Release()
+		return err
+	}
 	unlocked := false
 	defer func() {
 		if !unlocked {
@@ -676,6 +698,7 @@ func (repository *CustomerRepository) withPickupPushOrderLock(ctx context.Contex
 		conn.Release()
 	}()
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, lockKey); err != nil {
+		recordHubLockRelease(ctx, lockKey)
 		return fmt.Errorf("pickup push advisory lock: %w", err)
 	}
 	defer func() {
@@ -684,6 +707,7 @@ func (repository *CustomerRepository) withPickupPushOrderLock(ctx context.Contex
 		if _, unlockErr := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockKey); unlockErr == nil {
 			unlocked = true
 		}
+		recordHubLockRelease(ctx, lockKey)
 	}()
 	return fn(ctx)
 }
@@ -693,18 +717,156 @@ type pickupPushClaim struct {
 	Item        SupplyDeliveryItem
 }
 
+func (repository *CustomerRepository) applyCollapsedCPAPushSkip(
+	ctx context.Context,
+	organizationID string,
+	adapter *CustomerHubHTTPAdapter,
+	delivery *pickupSub2Delivery,
+	config CustomerHubAdapterConfig,
+	now time.Time,
+) (skipClaim map[string]struct{}, err error) {
+	skipClaim = map[string]struct{}{}
+	if adapter == nil || delivery == nil || len(delivery.Items) == 0 {
+		return skipClaim, nil
+	}
+	if strings.EqualFold(config.HubType, "cpa") {
+		_, _ = adapter.CPAWorkspaceDisabledStats(ctx, true)
+	}
+	collapsed := map[string]struct{}{}
+	cancelReasons := map[string]string{}
+	for _, item := range delivery.Items {
+		reason := repository.hubWorkspacePushSkipReason(ctx, config.InternalID, config.HubType, item.WorkspaceID)
+		if reason != "" {
+			cancelReasons[item.ID] = reason
+			if strings.EqualFold(config.HubType, "cpa") && cpaWorkspaceSkipShouldComplementDelete(reason) {
+				if workspaceID := strings.TrimSpace(item.WorkspaceID); workspaceID != "" {
+					collapsed[workspaceID] = struct{}{}
+				}
+			}
+			continue
+		}
+		if strings.EqualFold(config.HubType, "cpa") {
+			reason = repository.cpaWorkspacePushSkipReason(ctx, adapter, organizationID, item.WorkspaceID)
+		}
+		if reason == "" {
+			continue
+		}
+		if cpaWorkspaceSkipShouldComplementDelete(reason) {
+			workspaceID := strings.TrimSpace(item.WorkspaceID)
+			if workspaceID != "" {
+				collapsed[workspaceID] = struct{}{}
+			}
+			cancelReasons[item.ID] = reason
+			continue
+		}
+		skipClaim[item.ID] = struct{}{}
+	}
+	for workspaceID := range collapsed {
+		if n, delErr := repository.deleteCollapsedCPAWorkspaceFiles(ctx, adapter, organizationID, workspaceID, nil); delErr != nil {
+			log.Printf("cpa collapsed ws complement delete org=%s ws=%s: %v", organizationID, workspaceID, delErr)
+		} else if n > 0 {
+			log.Printf("cpa collapsed ws complement delete org=%s ws=%s n=%d", organizationID, workspaceID, n)
+		}
+	}
+	if err := repository.markCollapsedPickupPushCancelled(ctx, *delivery, config, cancelReasons, now); err != nil {
+		return skipClaim, err
+	}
+	return skipClaim, nil
+}
+
+func (repository *CustomerRepository) markCollapsedPickupPushCancelled(
+	ctx context.Context,
+	delivery pickupSub2Delivery,
+	config CustomerHubAdapterConfig,
+	itemReasons map[string]string,
+	now time.Time,
+) error {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || len(itemReasons) == 0 {
+		return nil
+	}
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, item := range delivery.Items {
+		reason, ok := itemReasons[item.ID]
+		if !ok {
+			continue
+		}
+		key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
+		digest := pickupPushRequestDigest(config, item)
+		redacted, _ := json.Marshal(map[string]string{"reason": reason})
+		var operationID, state string
+		err := tx.QueryRow(ctx, `
+			SELECT id, state
+			FROM supply_adapter_operations
+			WHERE hub_id = $1 AND operation = 'import' AND idempotency_key = $2
+			FOR UPDATE`, config.InternalID, key).Scan(&operationID, &state)
+		if errors.Is(err, pgx.ErrNoRows) {
+			operationID, err = newSupplyID()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO supply_adapter_operations(
+					id, hub_id, delivery_item_id, operation, idempotency_key, request_digest,
+					state, attempt, result_redacted, created_at, updated_at
+				) VALUES ($1,$2,$3,'import',$4,$5,'cancelled',0,$6,$7,$7)`,
+				operationID, config.InternalID, item.ID, key, digest, redacted, now.UTC()); err != nil {
+				return fmt.Errorf("insert collapsed pickup skip: %w", err)
+			}
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("load collapsed pickup skip: %w", err)
+		}
+		switch state {
+		case string(supplyOperationSucceeded), "running":
+			continue
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE supply_adapter_operations
+			SET state='cancelled', request_digest=$2, result_redacted=$3, updated_at=$4
+			WHERE id=$1 AND state NOT IN ('succeeded','running')`,
+			operationID, digest, redacted, now.UTC()); err != nil {
+			return fmt.Errorf("cancel collapsed pickup skip: %w", err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+type pickupPushSession struct {
+	delivery         pickupSub2Delivery
+	claims           []pickupPushClaim
+	skipped          int
+	claimedIDs       []string
+	operationIDs     map[string]string
+	concurrency      int
+	accountConc      int
+	releaseAdmission func()
+}
+
 func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Context, principal CustomerPrincipal, publicID string, config CustomerHubAdapterConfig, adapter SupplyImportAdapter, now time.Time) (CustomerPickupPushResult, error) {
+	session, err := repository.preparePickupPushSession(ctx, principal, publicID, config, adapter, now)
+	if err != nil {
+		return CustomerPickupPushResult{}, err
+	}
+	return repository.executePickupPushSession(ctx, principal, config, adapter, now, session)
+}
+
+func (repository *CustomerRepository) preparePickupPushSession(ctx context.Context, principal CustomerPrincipal, publicID string, config CustomerHubAdapterConfig, adapter SupplyImportAdapter, now time.Time) (*pickupPushSession, error) {
 	if strings.TrimSpace(config.InternalID) == "" || strings.TrimSpace(config.HubID) == "" || adapter == nil {
-		return CustomerPickupPushResult{}, ErrCustomerHub
+		return nil, ErrCustomerHub
 	}
 	delivery, err := repository.loadPickupSub2Delivery(ctx, principal, publicID, true, true)
 	if err != nil {
-		return CustomerPickupPushResult{}, err
+		return nil, err
 	}
 	// Conversion must be deterministic across retries. Using the immutable take
 	// timestamp keeps CPA last_refresh and the persisted request digest stable.
 	if err := preparePickupDeliveryForHub(&delivery, config.HubType, delivery.TakenAt); err != nil {
-		return CustomerPickupPushResult{}, err
+		return nil, err
 	}
 	// Shelf TTL gates selling, not post-purchase hub import. Already-taken seats
 	// must still push to CPA after the commercial 1h pin elapses.
@@ -717,7 +879,15 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 	// RunSupplyImportBatch repeats this check, but doing it here prevents an
 	// expired or malformed allocation set from being stranded in running state.
 	if _, err := validateSupplyDeliveryItems(delivery.PublicOrderID, delivery.Items, now.UTC()); err != nil {
-		return CustomerPickupPushResult{}, err
+		return nil, err
+	}
+	var skipClaim map[string]struct{}
+	if httpAdapter, ok := adapter.(*CustomerHubHTTPAdapter); ok {
+		var skipErr error
+		skipClaim, skipErr = repository.applyCollapsedCPAPushSkip(ctx, principal.OrganizationID, httpAdapter, &delivery, config, now)
+		if skipErr != nil {
+			return nil, skipErr
+		}
 	}
 	// Admit by in-flight concurrency (not order size) so one 300-item push
 	// cannot monopolize the process-wide Hub gate for other tenants/hubs.
@@ -729,15 +899,16 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 	concurrency := hubPushInFlightSlots(min(accountConc, len(delivery.Items)))
 	releaseAdmission, err := acquireHubDelivery(ctx, config.InternalID, concurrency)
 	if err != nil {
-		return CustomerPickupPushResult{}, fmt.Errorf("hub delivery admission: %w", err)
+		return nil, fmt.Errorf("hub delivery admission: %w", err)
 	}
-	defer releaseAdmission()
 	if err := repository.reconcileUncertainPickupPushOperations(ctx, delivery, config, adapter, now); err != nil {
-		return CustomerPickupPushResult{}, err
+		releaseAdmission()
+		return nil, err
 	}
-	claims, skipped, err := repository.claimPickupPushOperations(ctx, delivery, config, now)
+	claims, skipped, err := repository.claimPickupPushOperations(ctx, delivery, config, now, skipClaim)
 	if err != nil {
-		return CustomerPickupPushResult{}, err
+		releaseAdmission()
+		return nil, err
 	}
 	claimedIDs := make([]string, 0, len(claims))
 	operationIDs := make(map[string]string, len(claims))
@@ -745,6 +916,26 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 		claimedIDs = append(claimedIDs, claim.OperationID)
 		operationIDs[claim.Item.ID] = claim.OperationID
 	}
+	return &pickupPushSession{
+		delivery: delivery, claims: claims, skipped: skipped,
+		claimedIDs: claimedIDs, operationIDs: operationIDs,
+		concurrency: concurrency, accountConc: accountConc,
+		releaseAdmission: releaseAdmission,
+	}, nil
+}
+
+func (repository *CustomerRepository) executePickupPushSession(ctx context.Context, principal CustomerPrincipal, config CustomerHubAdapterConfig, adapter SupplyImportAdapter, now time.Time, session *pickupPushSession) (CustomerPickupPushResult, error) {
+	if session == nil {
+		return CustomerPickupPushResult{}, nil
+	}
+	if session.releaseAdmission != nil {
+		defer session.releaseAdmission()
+	}
+	delivery := session.delivery
+	claims := session.claims
+	skipped := session.skipped
+	claimedIDs := session.claimedIDs
+	operationIDs := session.operationIDs
 	settled := make(map[string]bool, len(claimedIDs))
 	knownResults := make(map[string]SupplyAdapterOperationResult, len(claimedIDs))
 	var settleOnce sync.Once
@@ -759,9 +950,9 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 		for _, claim := range claims {
 			items = append(items, claim.Item)
 		}
-		workers := hubPushInFlightSlots(min(accountConc, len(items)))
-		if workers > concurrency {
-			workers = concurrency
+		workers := hubPushInFlightSlots(min(session.accountConc, len(items)))
+		if workers > session.concurrency {
+			workers = session.concurrency
 		}
 		stopHeartbeat := repository.startPickupPushRunningHeartbeat(claimedIDs)
 		defer stopHeartbeat()
@@ -782,6 +973,33 @@ func (repository *CustomerRepository) pushPickupOrderWithAdapter(ctx context.Con
 				continue
 			}
 			knownResults[operationID] = result
+			if errors.Is(result.Err, errCPAAuthFileStillDisabled) {
+				for _, claim := range claims {
+					if claim.Item.ID == result.DeliveryItemID {
+						markCPAWorkspaceCooldown(claim.Item.WorkspaceID)
+						break
+					}
+				}
+			}
+			if errors.Is(result.Err, errCPAWorkspacePaymentRequired) {
+				for _, claim := range claims {
+					if claim.Item.ID == result.DeliveryItemID {
+						_ = repository.persistWorkspaceDead(ctx, KillHubWorkspaceInput{
+							HubID: config.InternalID, HubPublicID: config.HubID, HubType: config.HubType,
+							WorkspaceID: claim.Item.WorkspaceID, Class: probeClassWorkspaceDead,
+							Reason: hubWorkspaceKilledReason(config.HubType), Now: now,
+						})
+						if httpAdapter, ok := adapter.(*CustomerHubHTTPAdapter); ok {
+							if n, delErr := repository.deleteCollapsedCPAWorkspaceFiles(ctx, httpAdapter, principal.OrganizationID, claim.Item.WorkspaceID, nil); delErr != nil {
+								log.Printf("cpa 402 ws complement delete org=%s ws=%s: %v", principal.OrganizationID, claim.Item.WorkspaceID, delErr)
+							} else if n > 0 {
+								log.Printf("cpa 402 ws complement delete org=%s ws=%s n=%d", principal.OrganizationID, claim.Item.WorkspaceID, n)
+							}
+						}
+						break
+					}
+				}
+			}
 			if hook := finishPickupPushOperationTestHook; hook != nil {
 				if hookErr := hook(operationID); hookErr != nil {
 					continue
@@ -970,7 +1188,7 @@ func pickupPushGenerationCompatibility(state, existingDigest, requestDigest, leg
 	if existingDigest == requestDigest || existingDigest == legacyDigest {
 		return pickupPushGenerationCompatible
 	}
-	if state == string(supplyOperationSucceeded) {
+	if state == string(supplyOperationSucceeded) || state == "cancelled" {
 		return pickupPushGenerationPreserveSucceeded
 	}
 	return pickupPushGenerationFailClosed
@@ -1006,15 +1224,54 @@ func preparePickupDeliveryForHub(delivery *pickupSub2Delivery, hubType string, n
 	}
 }
 
-func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Context, delivery pickupSub2Delivery, config CustomerHubAdapterConfig, now time.Time) ([]pickupPushClaim, int, error) {
+func hubPushClaimLimit() int {
+	// Cap seats claimed per PushPickupOrderToHub call so AR can wave-push
+	// asynchronously instead of leasing hundreds under one import batch.
+	// 0 disables the cap (claim every reclaimable seat).
+	return clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", 40), 0, 512)
+}
+
+func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Context, delivery pickupSub2Delivery, config CustomerHubAdapterConfig, now time.Time, skipItemIDs map[string]struct{}) ([]pickupPushClaim, int, error) {
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	claimLimit := hubPushClaimLimit()
 	claims := make([]pickupPushClaim, 0, len(delivery.Items))
 	skipped := 0
 	for _, item := range delivery.Items {
+		if _, skip := skipItemIDs[item.ID]; skip {
+			skipped++
+			continue
+		}
+		if reason := hubWorkspacePushSkipReasonQuery(ctx, tx, config.InternalID, config.HubType, item.WorkspaceID); reason != "" {
+			key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
+			digest := pickupPushRequestDigest(config, item)
+			redacted, _ := json.Marshal(map[string]string{"reason": reason})
+			operationID, idErr := newSupplyID()
+			if idErr != nil {
+				return nil, 0, idErr
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO supply_adapter_operations(
+					id, hub_id, delivery_item_id, operation, idempotency_key, request_digest,
+					state, attempt, result_redacted, created_at, updated_at
+				) VALUES ($1,$2,$3,'import',$4,$5,'cancelled',0,$6,$7,$7)
+				ON CONFLICT (hub_id, operation, idempotency_key) DO UPDATE SET
+					state='cancelled',
+					result_redacted=EXCLUDED.result_redacted,
+					updated_at=EXCLUDED.updated_at
+				WHERE supply_adapter_operations.state NOT IN ('succeeded', 'cancelled')`,
+				operationID, config.InternalID, item.ID, key, digest, redacted, now.UTC()); err != nil {
+				return nil, 0, fmt.Errorf("cancel killed pickup claim: %w", err)
+			}
+			skipped++
+			continue
+		}
+		if claimLimit > 0 && len(claims) >= claimLimit {
+			break
+		}
 		key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
 		digest := pickupPushRequestDigest(config, item)
 		var operationID, state, existingDigest string
@@ -1057,7 +1314,7 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			// of fail-closing into permanent uncertain (CPA converter / credential
 			// refresh otherwise strands seats in request_digest_changed).
 			switch state {
-			case string(supplyOperationRetryable), string(supplyOperationUncertain), "queued", "cancelled":
+			case string(supplyOperationRetryable), string(supplyOperationUncertain), "queued":
 				// fall through to reclaim with the new digest
 			default:
 				redacted, _ := json.Marshal(map[string]string{"reason": "request_digest_changed"})
@@ -1090,7 +1347,7 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 				return nil, 0, err
 			}
 			reclaim = true
-		case string(supplyOperationSucceeded):
+		case string(supplyOperationSucceeded), "cancelled":
 			skipped++
 			continue
 		case string(supplyOperationUncertain):
@@ -1098,7 +1355,7 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			// when reconcile could not list CPA (or filename was empty); AR then
 			// retried the order indefinitely with the same residual uncertain set.
 			reclaim = true
-		case string(supplyOperationRetryable), "queued", "cancelled":
+		case string(supplyOperationRetryable), "queued":
 			reclaim = true
 		default:
 			skipped++
@@ -1238,7 +1495,8 @@ func (repository *CustomerRepository) pickupPushResult(ctx context.Context, deli
 			count(*) FILTER (WHERE operation.state = 'succeeded'),
 			count(*) FILTER (WHERE operation.state = 'retryable'),
 			count(*) FILTER (WHERE operation.state = 'uncertain'),
-			count(*) FILTER (WHERE operation.state IN ('running','queued'))
+			count(*) FILTER (WHERE operation.state IN ('running','queued')),
+			count(*) FILTER (WHERE operation.state = 'cancelled')
 		FROM supply_adapter_operations operation
 		JOIN supply_delivery_items item ON item.id = operation.delivery_item_id
 		JOIN supply_delivery_batches batch ON batch.id = item.batch_id
@@ -1247,7 +1505,7 @@ func (repository *CustomerRepository) pickupPushResult(ctx context.Context, deli
 		  AND batch.commerce_order_id = $2
 		  AND operation.idempotency_key = ANY($3::text[])`,
 		config.InternalID, delivery.InternalOrderID, currentKeys).Scan(
-		&result.Succeeded, &result.Retryable, &result.Uncertain, &result.Running,
+		&result.Succeeded, &result.Retryable, &result.Uncertain, &result.Running, &result.Cancelled,
 	)
 	if err != nil {
 		return CustomerPickupPushResult{}, err
@@ -1258,19 +1516,28 @@ func (repository *CustomerRepository) pickupPushResult(ctx context.Context, deli
 }
 
 func classifyPickupPushState(result CustomerPickupPushResult) (state, message string) {
-	pending := result.Total - result.Succeeded - result.Retryable - result.Uncertain - result.Running
+	done := result.Succeeded + result.Cancelled
+	pending := result.Total - done - result.Retryable - result.Uncertain - result.Running
 	if pending < 0 {
 		pending = 0
 	}
 	switch {
-	case result.Succeeded == result.Total && result.Total > 0:
+	case done == result.Total && result.Total > 0:
 		return "succeeded", "账号已全部推送入池"
-	case result.Retryable > 0 || pending > 0:
+	case result.Retryable > 0 || result.Running > 0:
+		if result.Running > 0 && result.Retryable == 0 {
+			// Running is in-flight, not a terminal unknown outcome.
+			return "retryable", "部分账号推送进行中，将自动继续"
+		}
+		return "retryable", "部分账号待推送或可重试"
+	case pending > 0 && result.Uncertain > 0:
 		// Historical uncertain must not block later waves / unpushed seats.
 		return "retryable", "部分账号待推送或可重试"
-	case result.Running > 0:
-		// Running is in-flight, not a terminal unknown outcome.
-		return "retryable", "部分账号推送进行中，将自动继续"
+	case pending > 0:
+		// Claim-limit leftover is not a failed import. Treat the finished wave
+		// as succeeded so AR continues on the 2s cadence instead of exponential
+		// retry backoff (which otherwise stalls hundreds of unpushed seats).
+		return "succeeded", "本波已推送，仍有待推送账号"
 	case result.Uncertain > 0:
 		return "uncertain", "部分账号结果待核实，将自动重试验证"
 	default:

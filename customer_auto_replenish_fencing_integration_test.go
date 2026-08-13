@@ -18,7 +18,7 @@ func TestAutoReplenishReclaimAdvancesRunVersion(t *testing.T) {
 
 	first := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second))
 	expireAutoReplenishFencingLease(t, database, first.InternalID)
-	second := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second+autoReplenishWorkerLease))
+	second := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second+autoReplenishWorkerLease()))
 	if first.RunVersion != 1 || second.RunVersion != 2 {
 		t.Fatalf("claim versions first=%d second=%d, want 1/2", first.RunVersion, second.RunVersion)
 	}
@@ -64,10 +64,10 @@ func TestStaleAutoReplenishLeaseCannotUpdateRunOrSettings(t *testing.T) {
 
 			stale := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second))
 			expireAutoReplenishFencingLease(t, database, stale.InternalID)
-			current := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second+autoReplenishWorkerLease))
+			current := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second+autoReplenishWorkerLease()))
 			before := readAutoReplenishFencingState(t, database, principal.OrganizationID, current.InternalID)
 
-			err := transition.run(ctx, repository, stale, now.Add(time.Second+autoReplenishWorkerLease))
+			err := transition.run(ctx, repository, stale, now.Add(time.Second+autoReplenishWorkerLease()))
 			if !errors.Is(err, ErrAutoReplenishLeaseLost) {
 				t.Fatalf("stale transition error=%v, want ErrAutoReplenishLeaseLost", err)
 			}
@@ -90,10 +90,10 @@ func TestStaleAutoReplenishOrderingLeaseCannotPublishOrderToRunOrSettings(t *tes
 
 	stale := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second))
 	expireAutoReplenishFencingLease(t, database, stale.InternalID)
-	current := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second+autoReplenishWorkerLease))
+	current := claimSingleAutoReplenishFencingRun(t, repository, now.Add(time.Second+autoReplenishWorkerLease()))
 	before := readAutoReplenishFencingState(t, database, principal.OrganizationID, current.InternalID)
 
-	err := repository.advanceAutoReplenishRun(ctx, stale, now.Add(time.Second+autoReplenishWorkerLease), hub.Client())
+	err := repository.advanceAutoReplenishRun(ctx, stale, now.Add(time.Second+autoReplenishWorkerLease()), hub.Client())
 	if !errors.Is(err, ErrAutoReplenishLeaseLost) {
 		t.Fatalf("stale ordering transition error=%v, want ErrAutoReplenishLeaseLost", err)
 	}

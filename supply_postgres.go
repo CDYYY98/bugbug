@@ -32,6 +32,9 @@ var requiredSupplyMigrations = []string{
 	"032_parallel_delivery.sql",
 	"033_auto_replenish_run_fencing.sql",
 	"034_customer_hub_credential_repush.sql",
+	"036_cpa_delete_policy_flags.sql",
+	"037_hub_workspace_probe.sql",
+	"038_hub_workspace_probe_states.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -291,6 +294,14 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		{
 			label: "supply_delivery_batches due index",
 			query: `SELECT to_regclass('supply_delivery_batches_due_idx') IS NOT NULL`,
+		},
+		{
+			label: "hub_workspace_kill",
+			query: `SELECT to_regclass('hub_workspace_kill') IS NOT NULL`,
+		},
+		{
+			label: "chatgpt_workspace_kill",
+			query: `SELECT to_regclass('chatgpt_workspace_kill') IS NOT NULL`,
 		},
 		{
 			label: "supply_delivery_batches parallel state constraint",

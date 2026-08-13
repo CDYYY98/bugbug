@@ -206,6 +206,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 			server.startWorker(server.runDeliveryWarrantyWorker)
 		}
 		server.startWorker(server.runCredentialRepushWorker)
+		server.startWorker(server.runHubWorkspaceProbeWorker)
 		server.startWorker(func() {
 			customers.RunSupplyIngestWorkers(workerContext)
 			<-workerContext.Done()

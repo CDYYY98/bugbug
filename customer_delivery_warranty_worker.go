@@ -27,13 +27,18 @@ func (repository *CustomerRepository) ProcessDeliveryWarrantyRound(ctx context.C
 		return 0, errors.New("delivery warranty worker requires the credential store")
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = &http.Client{Timeout: credentialRepushHTTPClientTO}
 	}
 	if refresher == nil {
 		refresher = NewCodexRefreshClient(client)
 	}
 	if _, err := repository.syncDeliveryWarranties(ctx, now); err != nil {
 		return 0, err
+	}
+	if expired, deleted, err := repository.expireAndDeleteCPAAuthFiles(ctx, now, client); err != nil {
+		return 0, err
+	} else if deleted > 0 {
+		log.Printf("delivery warranty CPA ttl delete: expired=%d deleted=%d", expired, deleted)
 	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_delivery_warranty_repairs repair
@@ -365,7 +370,7 @@ func (s *Server) runDeliveryWarrantyWorker() {
 		return
 	}
 	run := func() {
-		ctx, cancel := context.WithTimeout(s.workerContext, 50*time.Second)
+		ctx, cancel := context.WithTimeout(s.workerContext, defaultCredentialRepushRoundTO)
 		defer cancel()
 		processed, err := s.customers.ProcessDeliveryWarrantyRound(ctx, time.Now().UTC(), nil, nil)
 		if err != nil {

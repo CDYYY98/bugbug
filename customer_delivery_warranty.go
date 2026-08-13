@@ -150,12 +150,8 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 	if limit < 1 || limit > deliveryWarrantyBatchLimit {
 		limit = deliveryWarrantyBatchLimit
 	}
-	if _, err := repository.database.pool.Exec(ctx, `
-		UPDATE customer_delivery_warranties
-		SET state='expired', lease_until=NULL, updated_at=$1, version=version+1
-		WHERE warranty_expires_at <= $1 AND state <> 'expired'`, now.UTC()); err != nil {
-		return nil, fmt.Errorf("expire delivery warranties: %w", err)
-	}
+	// Expiry + optional CPA TTL delete runs in expireAndDeleteCPAAuthFiles
+	// (ProcessDeliveryWarrantyRound) before this loader.
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT warranty.id, warranty.delivery_item_id, warranty.hub_id,
 		       warranty.organization_id, COALESCE(warranty.hub_account_id, ''),
@@ -178,6 +174,16 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 		  AND (warranty.lease_until IS NULL OR warranty.lease_until <= $1)
 		  AND hub.hub_type = 'sub2api'
 		  AND hub.live_push_enabled = TRUE
+		  AND NOT EXISTS (
+			SELECT 1 FROM chatgpt_workspace_kill killed
+			WHERE killed.workspace_id = lower(warranty.workspace_external_id)
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM hub_workspace_kill killed
+			WHERE killed.hub_connection_id = warranty.hub_id
+			  AND killed.workspace_id = lower(warranty.workspace_external_id)
+			  AND killed.state = 'killed'
+		  )
 		ORDER BY warranty.next_check_at, warranty.hub_id, warranty.id
 		LIMIT $2`, now.UTC(), limit)
 	if err != nil {

@@ -27,7 +27,9 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		       COALESCE(settings.last_order_public_id, ''), settings.last_execution_at,
 		       settings.next_evaluation_at, settings.last_error,
 		       COALESCE(settings.prefer_fresh_queue, TRUE), COALESCE(settings.fresh_window_minutes, 20),
-		       COALESCE(settings.auto_repush_on_credential_update, TRUE)
+		       COALESCE(settings.auto_repush_on_credential_update, TRUE),
+		       COALESCE(settings.delete_cpa_on_ttl, TRUE),
+		       COALESCE(settings.delete_cpa_ws_on_402, TRUE)
 		FROM customer_auto_replenish_settings settings
 		LEFT JOIN customer_hub_connections hub ON hub.id = settings.hub_connection_id
 		WHERE settings.organization_id = $1`, principal.OrganizationID).Scan(
@@ -42,6 +44,7 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		&settings.LastExecutionAt, &settings.NextEvaluationAt, &settings.LastError,
 		&settings.PreferFreshQueue, &settings.FreshWindowMinutes,
 		&settings.AutoRepushOnCredentialUpdate,
+		&settings.DeleteCPAOnTTL, &settings.DeleteCPAWsOn402,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
@@ -100,10 +103,11 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			policy_state, last_trigger_reason, last_evaluated_at, updated_at, version,
 			execution_mode, hub_connection_id, auto_push_enabled, target_watermark,
 			cooldown_minutes, max_budget_fen, next_evaluation_at, last_error,
-			prefer_fresh_queue, fresh_window_minutes, auto_repush_on_credential_update
+			prefer_fresh_queue, fresh_window_minutes, auto_repush_on_credential_update,
+			delete_cpa_on_ttl, delete_cpa_ws_on_402
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,1,
-			$16,$17,$18,$19,$20,$21,$22,'',$23,$24,$25
+			$16,$17,$18,$19,$20,$21,$22,'',$23,$24,$25,$26,$27
 		)
 		ON CONFLICT (organization_id) DO UPDATE SET
 			enabled = EXCLUDED.enabled,
@@ -130,6 +134,8 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			prefer_fresh_queue = EXCLUDED.prefer_fresh_queue,
 			fresh_window_minutes = EXCLUDED.fresh_window_minutes,
 			auto_repush_on_credential_update = EXCLUDED.auto_repush_on_credential_update,
+			delete_cpa_on_ttl = EXCLUDED.delete_cpa_on_ttl,
+			delete_cpa_ws_on_402 = EXCLUDED.delete_cpa_ws_on_402,
 			updated_at = EXCLUDED.updated_at,
 			version = customer_auto_replenish_settings.version + 1`,
 		principal.OrganizationID, settings.Enabled, settings.ProductCode,
@@ -143,6 +149,7 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 		settings.MaxBudgetFen, settings.NextEvaluationAt,
 		settings.PreferFreshQueue, settings.FreshWindowMinutes,
 		settings.AutoRepushOnCredentialUpdate,
+		settings.DeleteCPAOnTTL, settings.DeleteCPAWsOn402,
 	); err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("save auto replenish settings: %w", err)
 	}
@@ -173,6 +180,8 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	settings.PreferFreshQueue = input.PreferFreshQueue
 	settings.FreshWindowMinutes = input.FreshWindowMinutes
 	settings.AutoRepushOnCredentialUpdate = input.AutoRepushOnCredentialUpdate
+	settings.DeleteCPAOnTTL = input.DeleteCPAOnTTL
+	settings.DeleteCPAWsOn402 = input.DeleteCPAWsOn402
 	settings.TriggerMode = input.TriggerMode
 	triggerMode := resolveAutoReplenishTriggerMode(settings)
 	applyAutoReplenishTriggerMode(&settings, triggerMode)

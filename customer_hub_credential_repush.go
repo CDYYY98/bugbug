@@ -18,14 +18,32 @@ import (
 )
 
 const (
-	credentialRepushLease         = 90 * time.Second
-	credentialRepushRoundTimeout  = 120 * time.Second
-	credentialRepushMaxAttempts   = 8
-	credentialRepushDefaultConc   = 32
-	credentialRepushDefaultVerify = 10
-	credentialRepushClaimLimit    = 200
-	credentialRepushVerifyLimit   = 40
+	credentialRepushLease          = 90 * time.Second
+	defaultCredentialRepushRoundTO = 5 * time.Minute
+	defaultCredentialRepushJobTO   = 90 * time.Second
+	credentialRepushMaxAttempts    = 8
+	credentialRepushDefaultConc    = 32
+	credentialRepushDefaultVerify  = 10
+	credentialRepushClaimLimit     = 200
+	credentialRepushVerifyLimit    = 40
+	credentialRepushHTTPClientTO   = 60 * time.Second
 )
+
+func credentialRepushRoundTimeout() time.Duration {
+	return clampDuration(
+		supplyEnvDurationDefault("CODEXFLOW_HUB_CREDENTIAL_REPUSH_ROUND_TIMEOUT", defaultCredentialRepushRoundTO),
+		30*time.Second,
+		15*time.Minute,
+	)
+}
+
+func credentialRepushJobTimeout() time.Duration {
+	return clampDuration(
+		supplyEnvDurationDefault("CODEXFLOW_HUB_CREDENTIAL_REPUSH_JOB_TIMEOUT", defaultCredentialRepushJobTO),
+		15*time.Second,
+		5*time.Minute,
+	)
+}
 
 type credentialRepushJob struct {
 	ID             string
@@ -210,9 +228,12 @@ func (repository *CustomerRepository) ProcessCredentialRepushRound(ctx context.C
 		return 0, err
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = &http.Client{Timeout: credentialRepushHTTPClientTO}
 	}
 	if err := repository.deferIneligibleCredentialRepushJobs(ctx, now); err != nil {
+		return 0, err
+	}
+	if err := repository.skipStaleCredentialRepushJobs(ctx, now); err != nil {
 		return 0, err
 	}
 	applied, err := repository.processCredentialRepushApplies(ctx, now, client)
@@ -292,6 +313,41 @@ func (repository *CustomerRepository) deferIneligibleCredentialRepushJobs(ctx co
 	return nil
 }
 
+// skipStaleCredentialRepushJobs marks open jobs skipped when the warranty has
+// expired or identity.current_fingerprint no longer matches the job. Claim
+// JOIN already excludes these rows, so without a sweep they sit in
+// queued/retryable forever.
+func (repository *CustomerRepository) skipStaleCredentialRepushJobs(ctx context.Context, now time.Time) error {
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_hub_credential_repush job
+		SET state='skipped',
+		    verify_state='none',
+		    last_error='stale warranty or superseded fingerprint',
+		    lease_until=NULL,
+		    completed_at=$1,
+		    updated_at=$1
+		WHERE job.state IN ('queued', 'retryable', 'deferred', 'applying')
+		  AND (job.state <> 'applying' OR job.lease_until IS NULL OR job.lease_until <= $1)
+		  AND (
+		        NOT EXISTS (
+		            SELECT 1
+		            FROM customer_delivery_warranties warranty
+		            WHERE warranty.id = job.warranty_id
+		              AND warranty.warranty_expires_at > $1
+		        )
+		        OR NOT EXISTS (
+		            SELECT 1
+		            FROM supply_identities identity
+		            WHERE identity.id = job.identity_id
+		              AND identity.current_fingerprint IS NOT DISTINCT FROM job.fingerprint
+		        )
+		  )`, now.UTC())
+	if err != nil {
+		return fmt.Errorf("skip stale credential repush jobs: %w", err)
+	}
+	return nil
+}
+
 func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Context, now time.Time, limit int) ([]credentialRepushJob, error) {
 	if limit < 1 {
 		limit = credentialRepushClaimLimit
@@ -361,6 +417,16 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		  AND settings.execution_mode = 'live'
 		  AND settings.hub_connection_id = job.hub_id
 		  AND identity.current_fingerprint = job.fingerprint
+		  AND NOT EXISTS (
+			SELECT 1 FROM chatgpt_workspace_kill killed
+			WHERE killed.workspace_id = lower(warranty.workspace_external_id)
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM hub_workspace_kill killed
+			WHERE killed.hub_connection_id = job.hub_id
+			  AND killed.workspace_id = lower(warranty.workspace_external_id)
+			  AND killed.state = 'killed'
+		  )
 		ORDER BY job.next_attempt_at, job.created_at
 		LIMIT $2
 		FOR UPDATE OF job SKIP LOCKED`, now, limit)
@@ -627,6 +693,10 @@ func (repository *CustomerRepository) applyCredentialRepushJob(
 	now time.Time,
 ) {
 	hubAccountID := strconv.FormatInt(accountID, 10)
+	if reason := repository.hubWorkspacePushSkipReason(ctx, job.Config.InternalID, job.Config.HubType, job.WorkspaceID); reason != "" {
+		_ = repository.finishCredentialRepush(ctx, job, "skipped", "none", hubAccountID, reason, now, now)
+		return
+	}
 	if job.AttemptCount >= credentialRepushMaxAttempts {
 		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", hubAccountID, "max attempts exceeded", now, now)
 		return
@@ -659,7 +729,9 @@ func (repository *CustomerRepository) applyCredentialRepushJob(
 		return
 	}
 	idempotencyKey := "credential-repush:" + job.DeliveryItemID + ":" + job.Fingerprint
-	if err := adapter.ApplySub2OAuthCredentials(ctx, accountID, credentialJSON, idempotencyKey); err != nil {
+	jobCtx, jobCancel := context.WithTimeout(context.Background(), credentialRepushJobTimeout())
+	defer jobCancel()
+	if err := adapter.ApplySub2OAuthCredentials(jobCtx, accountID, credentialJSON, idempotencyKey); err != nil {
 		if isSub2AccountNotFound(err) {
 			log.Printf("credential repush sub2 id=%d gone; re-import hub=%s email=%s ws=%s", accountID, job.Config.HubID, job.Email, job.WorkspaceID)
 			repository.importCredentialRepushSub2(ctx, adapter, job, credentialJSON, now)
@@ -823,8 +895,25 @@ func (repository *CustomerRepository) applyCredentialRepushCPAJob(
 		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", hubAccountID, "CPA auth-file name missing", now, now)
 		return
 	}
+	if reason := repository.hubWorkspacePushSkipReason(ctx, job.Config.InternalID, job.Config.HubType, job.WorkspaceID); reason != "" {
+		_ = repository.finishCredentialRepush(ctx, job, "skipped", "none", filename, reason, now, now)
+		return
+	}
+	if reason := repository.cpaWorkspacePushSkipReason(ctx, adapter, job.OrganizationID, job.WorkspaceID); reason != "" {
+		if cpaWorkspaceSkipShouldComplementDelete(reason) {
+			if n, delErr := repository.deleteCollapsedCPAWorkspaceFiles(ctx, adapter, job.OrganizationID, job.WorkspaceID, nil); delErr != nil {
+				reason = reason + "; complement delete: " + delErr.Error()
+			} else if n > 0 {
+				reason = fmt.Sprintf("%s; complement deleted %d", reason, n)
+			}
+		}
+		_ = repository.finishCredentialRepush(ctx, job, "skipped", "none", filename, reason, now, now)
+		return
+	}
 	idempotencyKey := "credential-repush-cpa:" + job.DeliveryItemID + ":" + job.Fingerprint
-	if _, err := adapter.Import(ctx, SupplyImportOperation{
+	jobCtx, jobCancel := context.WithTimeout(context.Background(), credentialRepushJobTimeout())
+	defer jobCancel()
+	if _, err := adapter.Import(jobCtx, SupplyImportOperation{
 		OrderID:        "credential-repush",
 		DeliveryItemID: job.DeliveryItemID,
 		IdempotencyKey: idempotencyKey,
@@ -833,6 +922,24 @@ func (repository *CustomerRepository) applyCredentialRepushCPAJob(
 		state := "retryable"
 		if errors.Is(err, ErrSupplyOperationUncertain) {
 			state = "retryable"
+		}
+		if errors.Is(err, errCPAAuthFileStillDisabled) {
+			markCPAWorkspaceCooldown(job.WorkspaceID)
+		}
+		if errors.Is(err, errCPAWorkspacePaymentRequired) {
+			_ = repository.persistWorkspaceDead(ctx, KillHubWorkspaceInput{
+				HubID: job.Config.InternalID, HubPublicID: job.Config.HubID, HubType: job.Config.HubType,
+				WorkspaceID: job.WorkspaceID, Class: probeClassWorkspaceDead,
+				Reason: hubWorkspaceKilledReason(job.Config.HubType), Now: now,
+			})
+			reason := err.Error()
+			if n, delErr := repository.deleteCollapsedCPAWorkspaceFiles(ctx, adapter, job.OrganizationID, job.WorkspaceID, nil); delErr != nil {
+				reason = reason + "; complement delete: " + delErr.Error()
+			} else if n > 0 {
+				reason = fmt.Sprintf("%s; complement deleted %d", reason, n)
+			}
+			_ = repository.finishCredentialRepush(ctx, job, "skipped", "none", filename, reason, now, now)
+			return
 		}
 		_ = repository.finishCredentialRepush(ctx, job, state, "none", filename, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 		return
@@ -955,7 +1062,8 @@ func (repository *CustomerRepository) finishCredentialRepush(
 			    lease_until=NULL,
 			    updated_at=$7,
 			    completed_at=$7
-			WHERE id=$1::uuid`,
+			WHERE id=$1::uuid
+			  AND state='applying'`,
 			job.ID, state, verifyState, hubAccountID, message, nextAttempt.UTC(), now.UTC())
 		return err
 	}
@@ -969,7 +1077,8 @@ func (repository *CustomerRepository) finishCredentialRepush(
 		    lease_until=NULL,
 		    updated_at=$7,
 		    completed_at=NULL
-		WHERE id=$1::uuid`,
+		WHERE id=$1::uuid
+		  AND state='applying'`,
 		job.ID, state, verifyState, hubAccountID, message, nextAttempt.UTC(), now.UTC())
 	return err
 }

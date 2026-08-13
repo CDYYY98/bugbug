@@ -18,7 +18,7 @@ func (s *Server) runCredentialRepushWorker() {
 			return
 		case <-ticker.C:
 		}
-		ctx, cancel := context.WithTimeout(s.workerContext, credentialRepushRoundTimeout)
+		ctx, cancel := context.WithTimeout(s.workerContext, credentialRepushRoundTimeout())
 		processed, err := s.customers.ProcessCredentialRepushRound(ctx, time.Now().UTC(), nil)
 		cancel()
 		if err != nil {

@@ -21,7 +21,7 @@ func (s *Server) runShadowAutoReplenishWorker() {
 			return
 		case <-ticker.C:
 		}
-		ctx, cancel := context.WithTimeout(s.workerContext, 30*time.Second)
+		ctx, cancel := context.WithTimeout(s.workerContext, autoReplenishWorkerTick())
 		now := time.Now().UTC()
 		if _, err := s.customers.ProcessAutoReplenishRound(ctx, now, 50, nil); err != nil {
 			log.Printf("live auto-replenish execute: %v", err)

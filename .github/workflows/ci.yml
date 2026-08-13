@@ -17,6 +17,8 @@ jobs:
           cache: true
       - name: Unit and short tests
         run: go test -count=1 -timeout 20m -short ./...
+      - name: Workspace kill race matrix
+        run: go test -race -count=1 -timeout 15m -run 'TestHubWorkspace|TestDecideHubWorkspace|TestCPAProbePinned|TestSub2WorkspaceClassify|TestHotPathNoLonger|TestSweepSkipsKilled|TestCPAWorkspaceKilled|TestSortHubWorkspace|TestCpaAccountHealth|TestHubWorkspaceProbeFlags'
       - name: Build linux binary
         env:
           CGO_ENABLED: "0"

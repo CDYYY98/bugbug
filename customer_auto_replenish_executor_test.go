@@ -247,6 +247,25 @@ func TestAutoReplenishCaughtUpSkipsHeavyPush(t *testing.T) {
 	}
 }
 
+func TestAutoReplenishWorkerLeaseDefaultsAllowLongPush(t *testing.T) {
+	t.Setenv("CODEXFLOW_AR_WORKER_LEASE", "")
+	t.Setenv("CODEXFLOW_AR_WORKER_TICK", "")
+	t.Setenv("CODEXFLOW_AR_PUSH_TIMEOUT", "")
+	if got := autoReplenishWorkerLease(); got < 2*time.Minute {
+		t.Fatalf("worker lease = %s, want >= 2m so Hub waves are not cancelled", got)
+	}
+	if got := autoReplenishWorkerTick(); got < 2*time.Minute {
+		t.Fatalf("worker tick = %s, want >= 2m", got)
+	}
+	if got := autoReplenishPushTimeout(); got < 2*time.Minute {
+		t.Fatalf("push timeout = %s, want >= 2m", got)
+	}
+	t.Setenv("CODEXFLOW_AR_WORKER_LEASE", "45s")
+	if got := autoReplenishWorkerLease(); got != 45*time.Second {
+		t.Fatalf("lease override = %s, want 45s", got)
+	}
+}
+
 func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
 	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "partial", DeliveredQuantity: 10, OutstandingQuantity: 90}); finish || state != "" {
 		t.Fatalf("partial after push = finish=%v state=%q, want keep open", finish, state)

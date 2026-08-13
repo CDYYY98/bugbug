@@ -64,6 +64,15 @@ const sellableUnitPredicate = `
 				credential.secret_ref LIKE 'redis:sub2:workspace:%'
 				OR credential.secret_ref LIKE 'redis:sub2:v1:%'
 			)
+	)
+	AND NOT EXISTS (
+		SELECT 1 FROM chatgpt_workspace_kill killed
+		WHERE killed.workspace_id = lower(identity.workspace_external_id)
+	)
+	AND NOT EXISTS (
+		SELECT 1 FROM hub_workspace_kill killed
+		WHERE killed.workspace_id = lower(identity.workspace_external_id)
+		  AND killed.state = 'killed'
 	)`
 
 func withDeadlinePlaceholder(sql string, argIndex int) string {

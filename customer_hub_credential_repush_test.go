@@ -1,7 +1,12 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -88,5 +93,59 @@ func TestCredentialRepushVerifyPercentBounds(t *testing.T) {
 	t.Setenv("CODEXFLOW_HUB_CREDENTIAL_REPUSH_VERIFY_PCT", "250")
 	if got := credentialRepushVerifyPercent(); got != 100 {
 		t.Fatalf("verify pct ceiling = %d", got)
+	}
+}
+
+func TestResolveCredentialRepushAccountIDRebindsWhenStoredIDGone(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	const (
+		email       = "gone@example.test"
+		workspaceID = "workspace-rebind"
+		staleID     = int64(42)
+		liveID      = int64(99)
+	)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == sub2HealthPath+"/"+strconv.FormatInt(staleID, 10):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":404,"message":"Account not found","reason":"ACCOUNT_NOT_FOUND"}`))
+		case r.Method == http.MethodGet && r.URL.Path == sub2HealthPath:
+			_, _ = fmt.Fprintf(w, `{"data":{"items":[{"id":%d,"email":%q,"status":"active","workspace_id":%q}],"total":1,"pages":1}}`, liveID, email, workspaceID)
+		default:
+			t.Fatalf("method=%s path=%s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+	id, err := resolveCredentialRepushAccountID(t.Context(), newSub2HealthTestAdapter(t, server), nil, credentialRepushJob{
+		HubAccountID: strconv.FormatInt(staleID, 10),
+		Email:        email,
+		WorkspaceID:  workspaceID,
+	})
+	if err != nil || id != liveID {
+		t.Fatalf("id=%d err=%v want %d", id, err, liveID)
+	}
+}
+
+func TestResolveCredentialRepushAccountIDNotFoundWhenHubEmpty(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, sub2HealthPath+"/"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":404,"message":"Account not found","reason":"ACCOUNT_NOT_FOUND"}`))
+		case r.Method == http.MethodGet && r.URL.Path == sub2HealthPath:
+			_, _ = w.Write([]byte(`{"data":{"items":[],"total":0,"pages":1}}`))
+		default:
+			t.Fatalf("method=%s path=%s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+	_, err := resolveCredentialRepushAccountID(t.Context(), newSub2HealthTestAdapter(t, server), nil, credentialRepushJob{
+		HubAccountID: "42",
+		Email:        "missing@example.test",
+		WorkspaceID:  "workspace-missing",
+	})
+	if !errors.Is(err, ErrCustomerHubAccountNotFound) {
+		t.Fatalf("err=%v want not found", err)
 	}
 }

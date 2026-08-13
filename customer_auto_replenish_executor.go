@@ -640,6 +640,7 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		if order.State == "cancelled" && (!run.AutoPush || order.DeliveredQuantity < 1) {
 			return repository.finishAutoReplenishRun(ctx, run, "cancelled", "订单保留期已结束，锁款已释放", now)
 		}
+		waitFor := pickupFulfillmentScanInterval
 		if autoReplenishShouldEnterPush(order, run.AutoPush) {
 			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
 			if pendingErr != nil {
@@ -654,6 +655,9 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			}
 			// All currently delivered seats are already pushed; wait for the next
 			// inventory wave instead of busy-looping PushPickupOrderToHub.
+			// Use a longer cadence than fulfillment scan so attempt_count does not
+			// climb every 2s while outstanding production is still open.
+			waitFor = 15 * time.Second
 		}
 		if order.State == "completed" && !run.AutoPush {
 			return repository.finishAutoReplenishRun(ctx, run, "failed", "自动推送未启用", now)
@@ -666,7 +670,7 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			UPDATE customer_auto_replenish_runs
 			SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
 			WHERE id=$1 AND run_version=$4`,
-			run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+			run.InternalID, now.Add(waitFor), now, run.RunVersion)
 		return requireAutoReplenishRunLease(command, err)
 
 	case "pushing":

@@ -44,6 +44,25 @@ func (err *CustomerHubManagementError) Unauthorized() bool {
 	return err != nil && err.StatusCode == http.StatusUnauthorized
 }
 
+func (err *CustomerHubManagementError) NotFound() bool {
+	return err != nil && err.StatusCode == http.StatusNotFound
+}
+
+func isSub2AccountNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrCustomerHubAccountNotFound) {
+		return true
+	}
+	var management *CustomerHubManagementError
+	if errors.As(err, &management) && management.NotFound() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "account not found") || strings.Contains(msg, "account_not_found")
+}
+
 // CustomerHubAccountHealth is the non-secret account state needed by the
 // after-sales health worker. ExpiresAt is normalized to UTC.
 type CustomerHubAccountHealth struct {
@@ -183,6 +202,9 @@ func (adapter *CustomerHubHTTPAdapter) GetSub2Account(ctx context.Context, id in
 	response, body, err := adapter.do(request)
 	if err != nil {
 		return CustomerHubAccountHealth{}, err
+	}
+	if response.StatusCode == http.StatusNotFound {
+		return CustomerHubAccountHealth{}, fmt.Errorf("%w: %s", ErrCustomerHubAccountNotFound, trimHubBody(body, response.Status))
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return CustomerHubAccountHealth{}, newCustomerHubManagementError("get_account", response.StatusCode, body, response.Status)

@@ -23,6 +23,7 @@ type SupplyImportOperation struct {
 
 type SupplyImportReceipt struct {
 	ExternalReference string
+	AccountID         int64
 }
 
 type SupplyImportAdapter interface {

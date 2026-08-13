@@ -184,6 +184,144 @@ func TestCredentialRepushAppliesLatestFingerprintAndStaysReadyOnReupdate(t *test
 	}
 }
 
+func TestCredentialRepushReimportsWhenSub2AccountGone(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	t.Setenv("CODEXFLOW_HUB_CREDENTIAL_REPUSH_VERIFY_PCT", "0")
+	t.Setenv("CODEXFLOW_MASTER_KEY", fmt.Sprintf("%064x", 0))
+
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	resetSupplyTestData(t, database)
+	defer func() {
+		resetCustomerTestData(t, database)
+		resetSupplyTestData(t, database)
+	}()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const (
+		productCode = "repush-gone-sub2"
+		email       = "gone-repush@example.test"
+		workspaceID = "workspace-credential-repush-gone"
+		hubAPIKey   = "repush-gone-hub-key"
+		refresh1    = "refresh-token-gone-v1"
+		refresh2    = "refresh-token-gone-v2"
+		id1         = "id-token-gone-v1"
+		id2         = "id-token-gone-v2"
+	)
+	access1 := supplyUploadTestJWT(t, map[string]any{
+		"email": email, "exp": now.Add(time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	access2 := supplyUploadTestJWT(t, map[string]any{
+		"email": email, "exp": now.Add(2 * time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	fp1 := supplyCredentialFingerprint(access1, refresh1, id1)
+	fp2 := supplyCredentialFingerprint(access2, refresh2, id2)
+
+	hub := &credentialRepushGoneHub{email: email, workspaceID: workspaceID, apiKey: hubAPIKey}
+	hubServer := httptest.NewTLSServer(http.HandlerFunc(hub.serveHTTP))
+	defer hubServer.Close()
+
+	store := openTestStore(t)
+	defer store.Close()
+	repository := NewCustomerRepository(database).WithStore(store)
+	principal, err := repository.CreateCustomer(ctx, CreateCustomerInput{
+		OrganizationName: "Repush Gone",
+		Email:            "repush-gone-customer@example.test",
+		DisplayName:      "Repush Gone Customer",
+		Password:         "correct-horse-battery-staple",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.UpsertProduct(ctx, AdminProductInput{
+		Code: productCode, Name: "Repush Gone Sub2", FulfillmentKind: "sub2_bundle_v1",
+		PriceFen: 500, BillingBaseSeconds: 3600, Enabled: true,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.AdminTopup(ctx, AdminTopupInput{
+		Account: principal.Email, AmountFen: 5000, Note: "repush_gone",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	seedWarrantySub2Inventory(t, database, store, productCode, workspaceID, email, access1, refresh1, id1, fp1, now)
+
+	order, err := repository.CreatePickupOrder(ctx, principal, productCode, 1, "repush-gone-order", now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.TakePickupOrder(ctx, principal, order.PublicID, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	hubConn, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
+		HubType: "sub2api", Label: "repush-gone-hub", BaseURL: hubServer.URL,
+		APIKey: hubAPIKey, GroupIDs: []int{7}, AccountConcurrency: 8,
+		UpdateExisting: &enabled, LivePushEnabled: &enabled,
+	}, now.Add(3*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	push, err := repository.PushPickupOrderToHub(ctx, principal, order.PublicID, hubConn.PublicID, now.Add(4*time.Second), hubServer.Client())
+	if err != nil || push.State != "succeeded" || push.Succeeded != 1 {
+		t.Fatalf("initial push = %#v err=%v", push, err)
+	}
+	if _, err := repository.syncDeliveryWarranties(ctx, now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: productCode, LowWatermark: 1, TargetWatermark: 5,
+		ReplenishLimit: 10, ReplenishOnETA: true, ForecastLeadMinutes: 30,
+		ScheduleIntervalMinutes: 50, ScheduleQuantity: 1, PollIntervalSeconds: 60,
+		ExecutionMode: "live", HubID: hubConn.PublicID, LivePush: true,
+		MaxBudgetFen: 5000, PreferFreshQueue: true, FreshWindowMinutes: 20,
+		AutoRepushOnCredentialUpdate: true, CooldownMinutes: 15,
+	}, now.Add(6*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	hub.deleteLive()
+
+	var identityID string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT id::text FROM supply_identities
+		WHERE workspace_external_id=$1 AND canonical_email_normalized=$2`, workspaceID, email).Scan(&identityID); err != nil {
+		t.Fatal(err)
+	}
+	rotateRepushCredential(t, ctx, database, store, identityID, workspaceID, email, access2, refresh2, id2, fp2, now.Add(7*time.Second))
+	enqueued, err := repository.EnqueueCredentialRepushForUpdatedIdentities(ctx, []credentialRepushIdentity{
+		{IdentityID: identityID, Fingerprint: fp2},
+	}, "", now.Add(8*time.Second))
+	if err != nil || enqueued != 1 {
+		t.Fatalf("enqueue fp2 = %d err=%v", enqueued, err)
+	}
+	processed, err := repository.ProcessCredentialRepushRound(ctx, now.Add(9*time.Second), hubServer.Client())
+	if err != nil || processed < 1 {
+		t.Fatalf("process gone-account processed=%d err=%v", processed, err)
+	}
+	assertRepushJobState(t, ctx, database, fp2, "succeeded")
+	assertWarrantyFingerprint(t, ctx, database, fp2)
+	assertWarrantyHubAccountID(t, ctx, database, "99")
+	imports, applies := hub.snapshot()
+	if imports != 2 || applies != 0 {
+		t.Fatalf("expected import-then-reimport without apply, imports=%d applies=%d", imports, applies)
+	}
+}
+
 func TestCredentialRepushDefersWhenLiveGateClosed(t *testing.T) {
 	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {
@@ -370,6 +508,18 @@ func assertWarrantyFingerprint(t *testing.T, ctx context.Context, database *Supp
 	}
 }
 
+func assertWarrantyHubAccountID(t *testing.T, ctx context.Context, database *SupplyPostgres, want string) {
+	t.Helper()
+	var got string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT COALESCE(hub_account_id,'') FROM customer_delivery_warranties`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(got) != strings.TrimSpace(want) {
+		t.Fatalf("warranty hub_account_id=%s want %s", got, want)
+	}
+}
+
 type credentialRepushIntegrationHub struct {
 	mu                 sync.Mutex
 	email, workspaceID string
@@ -411,6 +561,81 @@ func (hub *credentialRepushIntegrationHub) serveHTTP(w http.ResponseWriter, requ
 		hub.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: {\"type\":\"test_complete\",\"success\":true}\n\n"))
+	case request.Method == http.MethodPut:
+		_, _ = w.Write([]byte(`{"success":true}`))
+	default:
+		http.NotFound(w, request)
+	}
+}
+
+type credentialRepushGoneHub struct {
+	mu                 sync.Mutex
+	email, workspaceID string
+	apiKey             string
+	accountID          int64
+	imports            int
+	applies            int
+}
+
+func (hub *credentialRepushGoneHub) deleteLive() {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	hub.accountID = 0
+}
+
+func (hub *credentialRepushGoneHub) snapshot() (imports, applies int) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	return hub.imports, hub.applies
+}
+
+func (hub *credentialRepushGoneHub) serveHTTP(w http.ResponseWriter, request *http.Request) {
+	if request.Header.Get("x-api-key") != hub.apiKey {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	hub.mu.Lock()
+	accountID := hub.accountID
+	hub.mu.Unlock()
+	switch {
+	case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
+		hub.mu.Lock()
+		hub.imports++
+		if hub.accountID <= 0 {
+			if hub.imports == 1 {
+				hub.accountID = 88
+			} else {
+				hub.accountID = 99
+			}
+		}
+		accountID = hub.accountID
+		hub.mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"data":{"created":1,"updated":0,"failed":0,"account_id":%d,"items":[{"account_id":%d}]}}`, accountID, accountID)
+	case request.Method == http.MethodGet && (request.URL.Path == sub2HealthPath || strings.HasPrefix(request.URL.Path, sub2HealthPath+"?")):
+		if accountID <= 0 {
+			_, _ = w.Write([]byte(`{"data":{"items":[],"total":0,"pages":1}}`))
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{"items":[{"id":%d,"email":%q,"status":"active","schedulable":true,"extra":{"chatgpt_account_id":%q}}],"total":1,"pages":1}}`,
+			accountID, hub.email, hub.workspaceID)
+	case request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, sub2HealthPath+"/"):
+		if accountID <= 0 {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":404,"message":"Account not found","reason":"ACCOUNT_NOT_FOUND"}`))
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{"id":%d,"email":%q,"status":"active","schedulable":true,"extra":{"chatgpt_account_id":%q}}}`,
+			accountID, hub.email, hub.workspaceID)
+	case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/apply-oauth-credentials"):
+		if accountID <= 0 {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":404,"message":"Account not found","reason":"ACCOUNT_NOT_FOUND"}`))
+			return
+		}
+		hub.mu.Lock()
+		hub.applies++
+		hub.mu.Unlock()
+		_, _ = w.Write([]byte(`{"success":true}`))
 	case request.Method == http.MethodPut:
 		_, _ = w.Write([]byte(`{"success":true}`))
 	default:

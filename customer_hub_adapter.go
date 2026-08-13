@@ -463,7 +463,11 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 			return SupplyImportReceipt{}, err
 		}
 	}
-	return SupplyImportReceipt{ExternalReference: name}, nil
+	receipt := SupplyImportReceipt{ExternalReference: name}
+	if outcome.AccountID > 0 {
+		receipt.AccountID = outcome.AccountID
+	}
+	return receipt, nil
 }
 
 type sub2ImportOutcome struct {

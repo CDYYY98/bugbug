@@ -13,6 +13,27 @@ import (
 	"time"
 )
 
+func TestIsSub2AccountNotFound(t *testing.T) {
+	if isSub2AccountNotFound(nil) {
+		t.Fatal("nil must not be not-found")
+	}
+	if !isSub2AccountNotFound(ErrCustomerHubAccountNotFound) {
+		t.Fatal("sentinel must match")
+	}
+	if !isSub2AccountNotFound(fmt.Errorf("%w: Account not found", ErrCustomerHubAccountNotFound)) {
+		t.Fatal("wrapped sentinel must match")
+	}
+	if !isSub2AccountNotFound(&CustomerHubManagementError{Operation: "apply_oauth_credentials", StatusCode: http.StatusNotFound, Message: "ACCOUNT_NOT_FOUND"}) {
+		t.Fatal("management 404 must match")
+	}
+	if isSub2AccountNotFound(&CustomerHubManagementError{Operation: "apply_oauth_credentials", StatusCode: http.StatusUnauthorized, Message: "bad key"}) {
+		t.Fatal("management 401 must not match")
+	}
+	if !isSub2AccountNotFound(errors.New(`{"code":404,"message":"Account not found","reason":"ACCOUNT_NOT_FOUND"}`)) {
+		t.Fatal("reason text must match")
+	}
+}
+
 func TestListSub2AccountsPaginatesAndParsesHealth(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	requestedPages := make([]int, 0, 2)

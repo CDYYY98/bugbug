@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -452,7 +453,8 @@ func (repository *CustomerRepository) runCredentialRepushHubBatch(
 	}
 	needList := false
 	for _, job := range jobs {
-		if strings.TrimSpace(job.HubAccountID) == "" {
+		id, err := strconv.ParseInt(strings.TrimSpace(job.HubAccountID), 10, 64)
+		if err != nil || id <= 0 {
 			needList = true
 			break
 		}
@@ -475,9 +477,14 @@ func (repository *CustomerRepository) runCredentialRepushHubBatch(
 	for _, job := range jobs {
 		accountID, resolveErr := resolveCredentialRepushAccountID(ctx, adapter, listed, job)
 		if resolveErr != nil {
-			state := "failed"
-			if !errors.Is(resolveErr, ErrCustomerHubAccountNotFound) && !errors.Is(resolveErr, ErrCustomerHubAccountAmbiguous) {
-				state = "retryable"
+			if isSub2AccountNotFound(resolveErr) {
+				log.Printf("credential repush sub2 resolve miss; re-import hub=%s email=%s ws=%s", job.Config.HubID, job.Email, job.WorkspaceID)
+				repository.reimportCredentialRepushSub2Job(ctx, adapter, job, now)
+				continue
+			}
+			state := "retryable"
+			if errors.Is(resolveErr, ErrCustomerHubAccountAmbiguous) {
+				state = "failed"
 			}
 			_ = repository.finishCredentialRepush(ctx, job, state, "none", job.HubAccountID, resolveErr.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 			continue
@@ -549,18 +556,28 @@ func (repository *CustomerRepository) runCredentialRepushCPAHubBatch(
 }
 
 func resolveCredentialRepushAccountID(ctx context.Context, adapter *CustomerHubHTTPAdapter, listed []CustomerHubAccountHealth, job credentialRepushJob) (int64, error) {
+	storedGone := false
 	if id, err := strconv.ParseInt(strings.TrimSpace(job.HubAccountID), 10, 64); err == nil && id > 0 {
 		detail, err := adapter.GetSub2Account(ctx, id)
+		if err == nil {
+			if normalizedEmail(detail.Email) == normalizedEmail(job.Email) {
+				if workspace := strings.TrimSpace(detail.WorkspaceID); workspace == "" || workspace == job.WorkspaceID {
+					return id, nil
+				}
+			}
+			storedGone = true
+		} else if isSub2AccountNotFound(err) {
+			storedGone = true
+		} else {
+			return 0, err
+		}
+	}
+	if storedGone && listed == nil {
+		var err error
+		listed, err = adapter.ListSub2Accounts(ctx)
 		if err != nil {
 			return 0, err
 		}
-		if normalizedEmail(detail.Email) != normalizedEmail(job.Email) {
-			return 0, ErrCustomerHubAccountNotFound
-		}
-		if workspace := strings.TrimSpace(detail.WorkspaceID); workspace != "" && workspace != job.WorkspaceID {
-			return 0, ErrCustomerHubAccountNotFound
-		}
-		return id, nil
 	}
 	matches := make([]CustomerHubAccountHealth, 0, 1)
 	for _, account := range listed {
@@ -571,6 +588,9 @@ func resolveCredentialRepushAccountID(ctx context.Context, adapter *CustomerHubH
 		if strings.TrimSpace(candidate.WorkspaceID) == "" {
 			detail, err := adapter.GetSub2Account(ctx, account.ID)
 			if err != nil {
+				if isSub2AccountNotFound(err) {
+					continue
+				}
 				return 0, err
 			}
 			candidate = detail
@@ -640,8 +660,103 @@ func (repository *CustomerRepository) applyCredentialRepushJob(
 	}
 	idempotencyKey := "credential-repush:" + job.DeliveryItemID + ":" + job.Fingerprint
 	if err := adapter.ApplySub2OAuthCredentials(ctx, accountID, credentialJSON, idempotencyKey); err != nil {
+		if isSub2AccountNotFound(err) {
+			log.Printf("credential repush sub2 id=%d gone; re-import hub=%s email=%s ws=%s", accountID, job.Config.HubID, job.Email, job.WorkspaceID)
+			repository.importCredentialRepushSub2(ctx, adapter, job, credentialJSON, now)
+			return
+		}
 		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 		return
+	}
+	verifyState := "none"
+	if shouldSampleCredentialRepushVerify(job.ID) {
+		verifyState = "pending"
+	}
+	if err := repository.commitCredentialRepushSuccess(ctx, job, hubAccountID, verifyState, now); err != nil {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+	}
+}
+
+func (repository *CustomerRepository) reimportCredentialRepushSub2Job(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	job credentialRepushJob,
+	now time.Time,
+) {
+	if job.AttemptCount >= credentialRepushMaxAttempts {
+		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", "", "max attempts exceeded", now, now)
+		return
+	}
+	current, err := repository.identityFingerprintCurrent(ctx, job.IdentityID, job.Fingerprint)
+	if err != nil {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", "", err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	if !current {
+		_ = repository.finishCredentialRepush(ctx, job, "skipped", "none", "", "superseded by newer fingerprint", now, now)
+		return
+	}
+	secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{job.SecretRef})
+	if err != nil || len(secrets) != 1 {
+		message := "credential secret missing"
+		if err != nil {
+			message = err.Error()
+		}
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", "", message, now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	credentialJSON, parsedFingerprint, _, err := parseManualSub2Credential(secrets[0].Account, job.Email, job.WorkspaceID)
+	if err != nil || parsedFingerprint != job.Fingerprint {
+		message := "credential fingerprint mismatch"
+		if err != nil {
+			message = err.Error()
+		}
+		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", "", message, now, now)
+		return
+	}
+	repository.importCredentialRepushSub2(ctx, adapter, job, credentialJSON, now)
+}
+
+func (repository *CustomerRepository) importCredentialRepushSub2(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	job credentialRepushJob,
+	credentialJSON json.RawMessage,
+	now time.Time,
+) {
+	cfg := adapter.config
+	cfg.UpdateExisting = false
+	reimport, err := NewCustomerHubHTTPAdapter(cfg, adapter.client)
+	if err != nil {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", "", err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	receipt, err := reimport.Import(ctx, SupplyImportOperation{
+		OrderID:        "credential-repush",
+		DeliveryItemID: job.DeliveryItemID,
+		IdempotencyKey: "credential-repush-reimport:" + job.DeliveryItemID + ":" + job.Fingerprint,
+		Item: SupplyDeliveryItem{
+			ID:          job.DeliveryItemID,
+			Email:       job.Email,
+			WorkspaceID: job.WorkspaceID,
+			Sub2Account: credentialJSON,
+			State:       supplyItemAllocated,
+		},
+	})
+	if err != nil {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", "", err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	hubAccountID := ""
+	if receipt.AccountID > 0 {
+		hubAccountID = strconv.FormatInt(receipt.AccountID, 10)
+	} else {
+		matched, matchErr := reimport.MatchSub2Account(ctx, job.Email, job.WorkspaceID)
+		if matchErr != nil {
+			_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", "", matchErr.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+			return
+		}
+		hubAccountID = strconv.FormatInt(matched.ID, 10)
 	}
 	verifyState := "none"
 	if shouldSampleCredentialRepushVerify(job.ID) {

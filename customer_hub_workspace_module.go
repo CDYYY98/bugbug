@@ -79,6 +79,29 @@ func normalizeHubWorkspaceID(workspaceID string) string {
 	return strings.ToLower(strings.TrimSpace(workspaceID))
 }
 
+func rootProbeWorkspaceAllowed(workspaceID string) bool {
+	id := normalizeHubWorkspaceID(workspaceID)
+	if id == "" || strings.HasPrefix(id, "test") || strings.HasPrefix(id, "aaaaaaaa") || strings.HasPrefix(id, "ws_autop") {
+		return false
+	}
+	if len(id) != 36 {
+		return false
+	}
+	for i, character := range id {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if character != '-' {
+				return false
+			}
+			continue
+		}
+		if (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func workspaceDeadText(text string) bool {
 	text = strings.ToLower(text)
 	return strings.Contains(text, "payment_required") ||

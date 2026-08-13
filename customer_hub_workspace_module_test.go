@@ -127,6 +127,7 @@ func TestHubWorkspaceKillCacheUsesFullUUIDR14(t *testing.T) {
 		cpaWorkspaceCooldownMu.Lock()
 		delete(cpaWorkspaceKilled, "d4b5a19d-aaaa-4bbb-8ccc-111111111111")
 		delete(cpaWorkspaceKilled, "d4b5a19d-bbbb-4bbb-8ccc-222222222222")
+		delete(cpaWorkspaceKilledShort, "d4b5a19d")
 		cpaWorkspaceCooldownMu.Unlock()
 	})
 	markCPAWorkspaceKilled("d4b5a19d-aaaa-4bbb-8ccc-111111111111")
@@ -163,6 +164,17 @@ func TestWorkspaceDeadText(t *testing.T) {
 	}
 }
 
+func TestRootProbeWorkspaceAllowedRejectsJunk(t *testing.T) {
+	if !rootProbeWorkspaceAllowed("D4B5A19D-1111-4111-8111-111111111111") {
+		t.Fatal("real uuid must be allowed")
+	}
+	for _, junk := range []string{"test-workspace", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "ws_autopilot", "not-a-uuid", ""} {
+		if rootProbeWorkspaceAllowed(junk) {
+			t.Fatalf("junk allowed: %q", junk)
+		}
+	}
+}
+
 func TestHubWorkspaceInventoryTimestampCast(t *testing.T) {
 	payload, err := os.ReadFile("customer_hub_workspace_probe.go")
 	if err != nil {
@@ -186,6 +198,9 @@ func TestHubWorkspaceInventoryTimestampCast(t *testing.T) {
 	}
 	if strings.Contains(source, "probeCentralSupplyAccount(") {
 		t.Fatal("root probe must not POST /backend-api/codex/responses")
+	}
+	if !strings.Contains(source, "NOT LIKE 'aaaaaaaa%'") || !strings.Contains(source, "~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'") {
+		t.Fatal("inventory upsert must skip junk/non-uuid workspaces")
 	}
 }
 

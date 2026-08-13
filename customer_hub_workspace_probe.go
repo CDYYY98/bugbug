@@ -173,6 +173,8 @@ func (repository *CustomerRepository) upsertChatGPTWorkspaceProbeInventory(ctx c
 		WHERE identity.status <> 'retired'
 		  AND COALESCE(btrim(identity.workspace_external_id), '') <> ''
 		  AND COALESCE(btrim(identity.canonical_email_normalized), '') <> ''
+		  AND lower(btrim(identity.workspace_external_id)) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+		  AND lower(btrim(identity.workspace_external_id)) NOT LIKE 'aaaaaaaa%'
 		  AND NOT EXISTS (
 			SELECT 1 FROM chatgpt_workspace_kill killed
 			WHERE killed.workspace_id = lower(btrim(identity.workspace_external_id))

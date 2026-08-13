@@ -145,6 +145,60 @@ func TestAutoReplenishBudgetBlockCreatesNoOrderOrWalletMutation(t *testing.T) {
 	}
 }
 
+func TestBalanceTopupRetriesSameProcurementRunWithoutCooldownConflict(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "balance-recovery", 100)
+	ctx := context.Background()
+	if _, err := repository.SaveAutoReplenishSettings(
+		ctx, principal,
+		liveAutoReplenishTestSettings("auto-replenish-balance-recovery", hub.PublicID, 500),
+		now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var runID, state string
+	var completedAt *time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT public_id, state, completed_at
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&runID, &state, &completedAt,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if state != "retryable" || completedAt != nil {
+		t.Fatalf("balance-blocked run state=%q completed=%v want retryable/open", state, completedAt)
+	}
+
+	if _, err := repository.AdminTopup(ctx, AdminTopupInput{
+		Account: principal.Email, AmountFen: 1000, Note: "balance recovery",
+	}, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(3*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var runCount int
+	var recoveredRunID, orderID, recoveredState string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*) OVER (), public_id, COALESCE(pickup_order_public_id, ''), state
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&runCount, &recoveredRunID, &orderID, &recoveredState,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if runCount != 1 || recoveredRunID != runID || orderID == "" || recoveredState != "waiting_inventory" {
+		t.Fatalf(
+			"recovery count=%d run=%q/%q order=%q state=%q",
+			runCount, recoveredRunID, runID, orderID, recoveredState,
+		)
+	}
+}
+
 func TestAutoReplenishCompletesAfterInventoryAndPushesOnceFromCompletionCooldown(t *testing.T) {
 	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "complete", 5000)
 	ctx := context.Background()

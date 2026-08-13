@@ -789,6 +789,10 @@ func (repository *CustomerRepository) markCollapsedPickupPushCancelled(
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockAutoReplenishRunForPush(ctx, tx, delivery.PublicOrderID); err != nil {
+		return err
+	}
+	newlyCancelled := make([]string, 0, len(itemReasons))
 	for _, item := range delivery.Items {
 		reason, ok := itemReasons[item.ID]
 		if !ok {
@@ -816,24 +820,97 @@ func (repository *CustomerRepository) markCollapsedPickupPushCancelled(
 				operationID, config.InternalID, item.ID, key, digest, redacted, now.UTC()); err != nil {
 				return fmt.Errorf("insert collapsed pickup skip: %w", err)
 			}
+			newlyCancelled = append(newlyCancelled, item.ID)
 			continue
 		}
 		if err != nil {
 			return fmt.Errorf("load collapsed pickup skip: %w", err)
 		}
 		switch state {
-		case string(supplyOperationSucceeded), "running":
+		case string(supplyOperationSucceeded), "running", "cancelled":
 			continue
 		}
-		if _, err := tx.Exec(ctx, `
+		command, err := tx.Exec(ctx, `
 			UPDATE supply_adapter_operations
 			SET state='cancelled', request_digest=$2, result_redacted=$3, updated_at=$4
-			WHERE id=$1 AND state NOT IN ('succeeded','running')`,
-			operationID, digest, redacted, now.UTC()); err != nil {
+			WHERE id=$1 AND state NOT IN ('succeeded','running','cancelled')`,
+			operationID, digest, redacted, now.UTC())
+		if err != nil {
 			return fmt.Errorf("cancel collapsed pickup skip: %w", err)
 		}
+		if command.RowsAffected() == 1 {
+			newlyCancelled = append(newlyCancelled, item.ID)
+		}
+	}
+	if err := restoreScheduleDeficitForCancelledItems(
+		ctx, tx, newlyCancelled, "collapsed_push_cancelled",
+	); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func lockAutoReplenishRunForPush(ctx context.Context, tx pgx.Tx, orderPublicID string) error {
+	if strings.TrimSpace(orderPublicID) == "" {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		SELECT id
+		FROM customer_auto_replenish_runs
+		WHERE pickup_order_public_id=$1
+		FOR UPDATE`, orderPublicID); err != nil {
+		return fmt.Errorf("lock auto replenish run for push: %w", err)
+	}
+	return nil
+}
+
+func restoreScheduleDeficitForCancelledItems(
+	ctx context.Context,
+	tx pgx.Tx,
+	itemIDs []string,
+	reason string,
+) error {
+	if len(itemIDs) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		WITH deficit AS (
+		  SELECT pickup.organization_id,
+		         count(DISTINCT item.id)::int AS quantity,
+		         min(run.schedule_cycle_started_at) AS cycle_started_at
+		  FROM supply_delivery_items item
+		  JOIN supply_delivery_batches batch ON batch.id=item.batch_id
+		  JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
+		  JOIN customer_auto_replenish_runs run
+		    ON run.pickup_order_public_id=pickup.public_id
+		  WHERE item.id::text=ANY($1::text[])
+		    AND run.schedule_cycle_started_at IS NOT NULL
+		    AND run.procurement_completed_at IS NOT NULL
+		  GROUP BY pickup.organization_id
+		)
+		UPDATE customer_auto_replenish_settings settings
+		SET schedule_remaining_quantity=LEAST(
+		      3000,
+		      settings.schedule_remaining_quantity+deficit.quantity
+		    ),
+		    schedule_cycle_started_at=COALESCE(
+		      settings.schedule_cycle_started_at,
+		      deficit.cycle_started_at
+		    ),
+		    policy_state='monitoring',
+		    last_trigger_reason='cancelled_push_schedule_deficit',
+		    last_error=$2,
+		    next_evaluation_at=clock_timestamp(),
+		    updated_at=clock_timestamp(),
+		    version=version+1
+		FROM deficit
+		WHERE settings.organization_id=deficit.organization_id
+		  AND settings.replenish_on_schedule`,
+		itemIDs, reason,
+	); err != nil {
+		return fmt.Errorf("restore cancelled push schedule deficit: %w", err)
+	}
+	return nil
 }
 
 type pickupPushSession struct {
@@ -1237,8 +1314,12 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockAutoReplenishRunForPush(ctx, tx, delivery.PublicOrderID); err != nil {
+		return nil, 0, err
+	}
 	claimLimit := hubPushClaimLimit()
 	claims := make([]pickupPushClaim, 0, len(delivery.Items))
+	newlyCancelled := make([]string, 0, len(delivery.Items))
 	skipped := 0
 	for _, item := range delivery.Items {
 		if _, skip := skipItemIDs[item.ID]; skip {
@@ -1253,7 +1334,7 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			if idErr != nil {
 				return nil, 0, idErr
 			}
-			if _, err := tx.Exec(ctx, `
+			command, err := tx.Exec(ctx, `
 				INSERT INTO supply_adapter_operations(
 					id, hub_id, delivery_item_id, operation, idempotency_key, request_digest,
 					state, attempt, result_redacted, created_at, updated_at
@@ -1263,8 +1344,12 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 					result_redacted=EXCLUDED.result_redacted,
 					updated_at=EXCLUDED.updated_at
 				WHERE supply_adapter_operations.state NOT IN ('succeeded', 'cancelled')`,
-				operationID, config.InternalID, item.ID, key, digest, redacted, now.UTC()); err != nil {
+				operationID, config.InternalID, item.ID, key, digest, redacted, now.UTC())
+			if err != nil {
 				return nil, 0, fmt.Errorf("cancel killed pickup claim: %w", err)
+			}
+			if command.RowsAffected() == 1 {
+				newlyCancelled = append(newlyCancelled, item.ID)
 			}
 			skipped++
 			continue
@@ -1370,6 +1455,11 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			}
 			claims = append(claims, pickupPushClaim{OperationID: operationID, Item: item})
 		}
+	}
+	if err := restoreScheduleDeficitForCancelledItems(
+		ctx, tx, newlyCancelled, "killed_push_claim_cancelled",
+	); err != nil {
+		return nil, 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, 0, err

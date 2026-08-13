@@ -127,7 +127,6 @@ func TestHubWorkspaceKillCacheUsesFullUUIDR14(t *testing.T) {
 		cpaWorkspaceCooldownMu.Lock()
 		delete(cpaWorkspaceKilled, "d4b5a19d-aaaa-4bbb-8ccc-111111111111")
 		delete(cpaWorkspaceKilled, "d4b5a19d-bbbb-4bbb-8ccc-222222222222")
-		delete(cpaWorkspaceKilledShort, "d4b5a19d")
 		cpaWorkspaceCooldownMu.Unlock()
 	})
 	markCPAWorkspaceKilled("d4b5a19d-aaaa-4bbb-8ccc-111111111111")

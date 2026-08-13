@@ -168,7 +168,7 @@ func (adapter *CustomerHubHTTPAdapter) probeCPAWorkspaceUsage(ctx context.Contex
 		"input":             "ping",
 		"max_output_tokens": 1,
 	}
-	probeAdapter := *adapter
+	probeAdapter := &CustomerHubHTTPAdapter{config: adapter.config, client: adapter.client}
 	if override := strings.TrimSpace(os.Getenv("CODEXFLOW_CPA_PROBE_BASE_URL")); override != "" {
 		probeAdapter.config.BaseURL = strings.TrimRight(override, "/")
 	}
@@ -199,4 +199,3 @@ func cpaWorkspaceProbeModel() string {
 	}
 	return "gpt-4.1-nano"
 }
-

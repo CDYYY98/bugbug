@@ -32,10 +32,12 @@ var requiredSupplyMigrations = []string{
 	"032_parallel_delivery.sql",
 	"033_auto_replenish_run_fencing.sql",
 	"034_customer_hub_credential_repush.sql",
+	"035_ar_active_completed_at.sql",
 	"036_cpa_delete_policy_flags.sql",
 	"037_hub_workspace_probe.sql",
 	"038_hub_workspace_probe_states.sql",
 	"039_chatgpt_workspace_probe.sql",
+	"040_auto_replenish_pipeline.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -186,6 +188,24 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				SELECT 1 FROM information_schema.columns
 				WHERE table_schema=current_schema()
 				  AND table_name='customer_auto_replenish_runs' AND column_name='run_version'
+			)`,
+		},
+		{
+			label: "customer_auto_replenish_runs.procurement_completed_at",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_auto_replenish_runs'
+				  AND column_name='procurement_completed_at'
+			)`,
+		},
+		{
+			label: "customer_auto_replenish_settings.next_schedule_at",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_auto_replenish_settings'
+				  AND column_name='next_schedule_at'
 			)`,
 		},
 		{

@@ -283,19 +283,6 @@ func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
 	}
 }
 
-func TestActiveAutoReplenishRunsBlockNewCycle(t *testing.T) {
-	for _, state := range []string{"queued", "ordering", "waiting_inventory", "pushing", "retryable", "blocked_hub"} {
-		if !autoReplenishRunStateActive(state) {
-			t.Fatalf("state %q must block a new organization run while incomplete", state)
-		}
-	}
-	for _, state := range []string{"succeeded", "cancelled", "blocked_balance", "blocked_budget", "failed", "uncertain"} {
-		if autoReplenishRunStateActive(state) {
-			t.Fatalf("terminal/non-latching state %q unexpectedly blocks all future cycles", state)
-		}
-	}
-}
-
 func TestAutoReplenishActiveClaimUsesCompletedAt(t *testing.T) {
 	payload, err := supplyMigrationFiles.ReadFile("migrations/035_ar_active_completed_at.sql")
 	if err != nil {
@@ -307,6 +294,71 @@ func TestAutoReplenishActiveClaimUsesCompletedAt(t *testing.T) {
 	}
 	if !strings.Contains(sql, "state = 'uncertain'") {
 		t.Fatal("migration must close historically latched uncertain runs")
+	}
+}
+
+func TestAutoReplenishPipelineMigrationSeparatesProcurementAndPush(t *testing.T) {
+	payload, err := supplyMigrationFiles.ReadFile("migrations/040_auto_replenish_pipeline.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := string(payload)
+	for _, required := range []string{
+		"procurement_completed_at",
+		"schedule_remaining_quantity",
+		"next_schedule_at",
+		"WHERE procurement_completed_at IS NULL",
+		"customer_auto_replenish_runs_detached_push_due_idx",
+		"run.trigger_reason LIKE 'low_watermark%'",
+		"settings.last_execution_at",
+	} {
+		if !strings.Contains(sql, required) {
+			t.Fatalf("migration 040 missing %q", required)
+		}
+	}
+}
+
+func TestPushBacklogUsesRunHubAndEffectiveExpiry(t *testing.T) {
+	source, err := os.ReadFile("customer_auto_replenish_executor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := string(source)
+	for _, required := range []string{
+		"run.hub_connection_id",
+		"COALESCE(item.expires_at_snapshot, unit.expires_at) > clock_timestamp()",
+		"pickup.source=$3",
+	} {
+		if !strings.Contains(sql, required) {
+			t.Fatalf("push backlog query missing %q", required)
+		}
+	}
+}
+
+func TestFixedScheduleAdvancesFromPlannedAnchor(t *testing.T) {
+	anchor := time.Date(2026, 8, 14, 0, 0, 0, 0, time.UTC)
+	now := anchor.Add(95 * time.Minute)
+	next := nextFixedAutoReplenishSchedule(anchor, 40, now)
+	want := anchor.Add(120 * time.Minute)
+	if !next.Equal(want) {
+		t.Fatalf("next schedule=%s want %s", next, want)
+	}
+}
+
+func TestScheduleCatchupUsesRemainingQuantity(t *testing.T) {
+	now := time.Date(2026, 8, 14, 0, 0, 0, 0, time.UTC)
+	future := now.Add(40 * time.Minute)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishOnSchedule:     true,
+		ScheduleQuantity:        1000,
+		ScheduleRemaining:       985,
+		NextScheduleAt:          &future,
+		ReplenishLimit:          200,
+		ScheduleIntervalMinutes: 40,
+	}
+	quantity, reason := calculateAutoReplenishQuantity(settings, 0, now)
+	if quantity != 200 || reason != "scheduled" {
+		t.Fatalf("catchup quantity=%d reason=%q want 200/scheduled", quantity, reason)
 	}
 }
 

@@ -224,6 +224,167 @@ func TestAutoReplenishCompletesAfterInventoryAndPushesOnceFromCompletionCooldown
 	}
 }
 
+func TestScheduleCatchupStartsNextProcurementWhilePreviousPushRetries(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "pipeline-catchup", 5000)
+	ctx := context.Background()
+	input := liveAutoReplenishTestSettings("auto-replenish-pipeline-catchup", hub.PublicID, 5000)
+	input.TriggerMode = autoReplenishTriggerSchedule
+	input.ReplenishOnETA = false
+	input.ReplenishOnSchedule = true
+	input.ScheduleIntervalMinutes = 40
+	input.ScheduleQuantity = 2
+	input.ReplenishLimit = 2
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, input, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var firstOrderID string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&firstOrderID); err != nil {
+		t.Fatal(err)
+	}
+
+	seedRealSub2Inventory(
+		t, database, repository.store,
+		"auto-replenish-pipeline-catchup",
+		"workspace-auto-replenish-pipeline-catchup",
+		"auto-replenish-pipeline-catchup@example.test",
+		3600, now.Add(2*time.Second),
+	)
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("partial fulfillment progressed=%d err=%v", progressed, err)
+	}
+	firstOrder, err := repository.PickupOrder(ctx, principal, firstOrderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstOrder.DeliveredQuantity != 1 || firstOrder.OutstandingQuantity != 1 {
+		t.Fatalf("first order delivered/outstanding=%d/%d want 1/1", firstOrder.DeliveredQuantity, firstOrder.OutstandingQuantity)
+	}
+	if _, err := repository.CancelPickupOrder(ctx, principal, firstOrderID, now.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	hub.importStatus.Store(http.StatusServiceUnavailable)
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1 AND completed_at IS NULL`,
+		principal.OrganizationID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(5*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET next_evaluation_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1`,
+		principal.OrganizationID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1 AND completed_at IS NULL`,
+		principal.OrganizationID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(6*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var runCount, procurementOpen, detachedPush int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*),
+		       count(*) FILTER (WHERE procurement_completed_at IS NULL),
+		       count(*) FILTER (
+		         WHERE procurement_completed_at IS NOT NULL
+		           AND completed_at IS NULL
+		           AND state IN ('pushing','retryable','blocked_hub')
+		       )
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&runCount, &procurementOpen, &detachedPush,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if runCount < 2 || procurementOpen != 1 || detachedPush < 1 {
+		t.Fatalf(
+			"pipeline runs=%d procurement_open=%d detached_push=%d want >=2/1/>=1",
+			runCount, procurementOpen, detachedPush,
+		)
+	}
+	var remaining int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT schedule_remaining_quantity
+		FROM customer_auto_replenish_settings
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 1 {
+		t.Fatalf("schedule remaining=%d want 1 until catchup order delivers", remaining)
+	}
+}
+
+func TestSavingUnrelatedSettingPreservesActiveScheduleCatchup(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "pipeline-save", 5000)
+	ctx := context.Background()
+	input := liveAutoReplenishTestSettings("auto-replenish-pipeline-save", hub.PublicID, 5000)
+	input.TriggerMode = autoReplenishTriggerSchedule
+	input.ReplenishOnETA = false
+	input.ReplenishOnSchedule = true
+	input.ScheduleIntervalMinutes = 40
+	input.ScheduleQuantity = 1000
+	input.ReplenishLimit = 1000
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, input, now); err != nil {
+		t.Fatal(err)
+	}
+	cycleStarted := now.Add(-5 * time.Minute)
+	nextSchedule := now.Add(35 * time.Minute)
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET schedule_cycle_started_at=$2,
+		    schedule_remaining_quantity=985,
+		    next_schedule_at=$3
+		WHERE organization_id=$1`,
+		principal.OrganizationID, cycleStarted, nextSchedule,
+	); err != nil {
+		t.Fatal(err)
+	}
+	current, err := repository.AutoReplenishSettings(ctx, principal, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.AutoRepushOnCredentialUpdate = !current.AutoRepushOnCredentialUpdate
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, current, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var gotStarted, gotNext time.Time
+	var gotRemaining int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT schedule_cycle_started_at, schedule_remaining_quantity, next_schedule_at
+		FROM customer_auto_replenish_settings
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&gotStarted, &gotRemaining, &gotNext,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if !gotStarted.Equal(cycleStarted) || gotRemaining != 985 || !gotNext.Equal(nextSchedule) {
+		t.Fatalf(
+			"unrelated save reset cycle started=%s remaining=%d next=%s",
+			gotStarted, gotRemaining, gotNext,
+		)
+	}
+}
+
 func TestUncertainAutoReplenishRunDoesNotBlockNewOrganizationCycle(t *testing.T) {
 	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "uncertain", 5000)
 	ctx := context.Background()
@@ -316,8 +477,9 @@ func TestCompletedUncertainAutoReplenishRunDoesNotBlockNewCycle(t *testing.T) {
 
 type autoReplenishTestHub struct {
 	*httptest.Server
-	PublicID string
-	imports  *atomic.Int32
+	PublicID     string
+	imports      *atomic.Int32
+	importStatus *atomic.Int32
 }
 
 func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen int64) (*SupplyPostgres, *CustomerRepository, CustomerPrincipal, *autoReplenishTestHub, time.Time) {
@@ -372,6 +534,8 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 	}
 
 	imports := &atomic.Int32{}
+	importStatus := &atomic.Int32{}
+	importStatus.Store(http.StatusOK)
 	hubServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == sub2HealthPath {
 			w.Header().Set("Content-Type", "application/json")
@@ -380,6 +544,10 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 		}
 		if r.Method == http.MethodPost && r.URL.Path == sub2ImportPath {
 			imports.Add(1)
+			if status := int(importStatus.Load()); status != http.StatusOK {
+				http.Error(w, "temporary hub failure", status)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
 			return
@@ -397,7 +565,10 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 		database.Close()
 		t.Fatal(err)
 	}
-	hub := &autoReplenishTestHub{Server: hubServer, PublicID: connection.PublicID, imports: imports}
+	hub := &autoReplenishTestHub{
+		Server: hubServer, PublicID: connection.PublicID,
+		imports: imports, importStatus: importStatus,
+	}
 
 	t.Cleanup(func() {
 		resetCustomerTestData(t, database)

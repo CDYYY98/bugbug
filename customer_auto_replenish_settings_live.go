@@ -29,7 +29,9 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		       COALESCE(settings.prefer_fresh_queue, TRUE), COALESCE(settings.fresh_window_minutes, 20),
 		       COALESCE(settings.auto_repush_on_credential_update, TRUE),
 		       COALESCE(settings.delete_cpa_on_ttl, TRUE),
-		       COALESCE(settings.delete_cpa_ws_on_402, TRUE)
+		       COALESCE(settings.delete_cpa_ws_on_402, TRUE),
+		       settings.next_schedule_at, settings.schedule_cycle_started_at,
+		       COALESCE(settings.schedule_remaining_quantity, 0)
 		FROM customer_auto_replenish_settings settings
 		LEFT JOIN customer_hub_connections hub ON hub.id = settings.hub_connection_id
 		WHERE settings.organization_id = $1`, principal.OrganizationID).Scan(
@@ -45,6 +47,8 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		&settings.PreferFreshQueue, &settings.FreshWindowMinutes,
 		&settings.AutoRepushOnCredentialUpdate,
 		&settings.DeleteCPAOnTTL, &settings.DeleteCPAWsOn402,
+		&settings.NextScheduleAt, &settings.ScheduleCycleStartedAt,
+		&settings.ScheduleRemaining,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
@@ -95,6 +99,10 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 	settings.LastEvaluatedAt = &evaluatedAt
 	settings.UpdatedAt = now.UTC()
 	settings.NextEvaluationAt = &evaluatedAt
+	var nextScheduleAt *time.Time
+	if settings.ReplenishOnSchedule {
+		nextScheduleAt = &evaluatedAt
+	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		INSERT INTO customer_auto_replenish_settings(
 			organization_id, enabled, product_code, low_watermark, replenish_limit,
@@ -104,10 +112,11 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			execution_mode, hub_connection_id, auto_push_enabled, target_watermark,
 			cooldown_minutes, max_budget_fen, next_evaluation_at, last_error,
 			prefer_fresh_queue, fresh_window_minutes, auto_repush_on_credential_update,
-			delete_cpa_on_ttl, delete_cpa_ws_on_402
+			delete_cpa_on_ttl, delete_cpa_ws_on_402,
+			next_schedule_at, schedule_cycle_started_at, schedule_remaining_quantity
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,1,
-			$16,$17,$18,$19,$20,$21,$22,'',$23,$24,$25,$26,$27
+			$16,$17,$18,$19,$20,$21,$22,'',$23,$24,$25,$26,$27,$28,NULL,0
 		)
 		ON CONFLICT (organization_id) DO UPDATE SET
 			enabled = EXCLUDED.enabled,
@@ -136,6 +145,36 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			auto_repush_on_credential_update = EXCLUDED.auto_repush_on_credential_update,
 			delete_cpa_on_ttl = EXCLUDED.delete_cpa_on_ttl,
 			delete_cpa_ws_on_402 = EXCLUDED.delete_cpa_ws_on_402,
+			next_schedule_at = CASE
+			  WHEN customer_auto_replenish_settings.enabled IS DISTINCT FROM EXCLUDED.enabled
+			    OR customer_auto_replenish_settings.product_code IS DISTINCT FROM EXCLUDED.product_code
+			    OR customer_auto_replenish_settings.hub_connection_id IS DISTINCT FROM EXCLUDED.hub_connection_id
+			    OR customer_auto_replenish_settings.replenish_on_schedule IS DISTINCT FROM EXCLUDED.replenish_on_schedule
+			    OR customer_auto_replenish_settings.schedule_interval_minutes IS DISTINCT FROM EXCLUDED.schedule_interval_minutes
+			    OR customer_auto_replenish_settings.schedule_quantity IS DISTINCT FROM EXCLUDED.schedule_quantity
+			  THEN EXCLUDED.next_schedule_at
+			  ELSE customer_auto_replenish_settings.next_schedule_at
+			END,
+			schedule_cycle_started_at = CASE
+			  WHEN customer_auto_replenish_settings.enabled IS DISTINCT FROM EXCLUDED.enabled
+			    OR customer_auto_replenish_settings.product_code IS DISTINCT FROM EXCLUDED.product_code
+			    OR customer_auto_replenish_settings.hub_connection_id IS DISTINCT FROM EXCLUDED.hub_connection_id
+			    OR customer_auto_replenish_settings.replenish_on_schedule IS DISTINCT FROM EXCLUDED.replenish_on_schedule
+			    OR customer_auto_replenish_settings.schedule_interval_minutes IS DISTINCT FROM EXCLUDED.schedule_interval_minutes
+			    OR customer_auto_replenish_settings.schedule_quantity IS DISTINCT FROM EXCLUDED.schedule_quantity
+			  THEN NULL
+			  ELSE customer_auto_replenish_settings.schedule_cycle_started_at
+			END,
+			schedule_remaining_quantity = CASE
+			  WHEN customer_auto_replenish_settings.enabled IS DISTINCT FROM EXCLUDED.enabled
+			    OR customer_auto_replenish_settings.product_code IS DISTINCT FROM EXCLUDED.product_code
+			    OR customer_auto_replenish_settings.hub_connection_id IS DISTINCT FROM EXCLUDED.hub_connection_id
+			    OR customer_auto_replenish_settings.replenish_on_schedule IS DISTINCT FROM EXCLUDED.replenish_on_schedule
+			    OR customer_auto_replenish_settings.schedule_interval_minutes IS DISTINCT FROM EXCLUDED.schedule_interval_minutes
+			    OR customer_auto_replenish_settings.schedule_quantity IS DISTINCT FROM EXCLUDED.schedule_quantity
+			  THEN 0
+			  ELSE customer_auto_replenish_settings.schedule_remaining_quantity
+			END,
 			updated_at = EXCLUDED.updated_at,
 			version = customer_auto_replenish_settings.version + 1`,
 		principal.OrganizationID, settings.Enabled, settings.ProductCode,
@@ -150,6 +189,7 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 		settings.PreferFreshQueue, settings.FreshWindowMinutes,
 		settings.AutoRepushOnCredentialUpdate,
 		settings.DeleteCPAOnTTL, settings.DeleteCPAWsOn402,
+		nextScheduleAt,
 	); err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("save auto replenish settings: %w", err)
 	}

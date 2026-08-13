@@ -641,14 +641,26 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			return repository.finishAutoReplenishRun(ctx, run, "cancelled", "订单保留期已结束，锁款已释放", now)
 		}
 		if autoReplenishShouldEnterPush(order, run.AutoPush) {
-			command, err := repository.database.pool.Exec(ctx, `
-				UPDATE customer_auto_replenish_runs
-				SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2
-				WHERE id=$1 AND run_version=$3`, run.InternalID, now, run.RunVersion)
-			return requireAutoReplenishRunLease(command, err)
+			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
+			if pendingErr != nil {
+				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
+			}
+			if pending > 0 {
+				command, err := repository.database.pool.Exec(ctx, `
+					UPDATE customer_auto_replenish_runs
+					SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2
+					WHERE id=$1 AND run_version=$3`, run.InternalID, now, run.RunVersion)
+				return requireAutoReplenishRunLease(command, err)
+			}
+			// All currently delivered seats are already pushed; wait for the next
+			// inventory wave instead of busy-looping PushPickupOrderToHub.
 		}
 		if order.State == "completed" && !run.AutoPush {
 			return repository.finishAutoReplenishRun(ctx, run, "failed", "自动推送未启用", now)
+		}
+		if order.State == "completed" && run.AutoPush {
+			// Completed with nothing left to push (or push already caught up).
+			return repository.finishAutoReplenishRun(ctx, run, "succeeded", "", now)
 		}
 		command, err := repository.database.pool.Exec(ctx, `
 			UPDATE customer_auto_replenish_runs
@@ -720,6 +732,8 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 
 // autoReplenishShouldEnterPush reports whether delivered seats should be pushed
 // now (including partial waves) instead of waiting for full order completion.
+// Callers must also check countUnpushedDeliveredForHub so already-pushed waves
+// do not re-enter pushing in a tight loop.
 func autoReplenishShouldEnterPush(order CustomerPickupOrder, autoPush bool) bool {
 	if !autoPush || order.DeliveredQuantity < 1 {
 		return false
@@ -730,6 +744,38 @@ func autoReplenishShouldEnterPush(order CustomerPickupOrder, autoPush bool) bool
 	default:
 		return false
 	}
+}
+
+// countUnpushedDeliveredForHub counts delivered seats on the pickup order that
+// do not yet have a succeeded hub import for the configured hub.
+func (repository *CustomerRepository) countUnpushedDeliveredForHub(ctx context.Context, principal CustomerPrincipal, orderPublicID, hubPublicID string) (int, error) {
+	orderPublicID = strings.TrimSpace(orderPublicID)
+	hubPublicID = strings.TrimSpace(hubPublicID)
+	if orderPublicID == "" || hubPublicID == "" {
+		return 0, errors.New("pickup order and hub are required")
+	}
+	var pending int
+	err := repository.database.pool.QueryRow(ctx, `
+		SELECT count(*)::int
+		FROM customer_pickup_orders pickup
+		JOIN supply_delivery_batches batch ON batch.commerce_order_id = pickup.id
+		JOIN supply_delivery_items item ON item.batch_id = batch.id AND item.state = 'delivered'
+		JOIN customer_hub_connections hub
+		  ON hub.organization_id = pickup.organization_id AND hub.public_id = $3
+		WHERE pickup.organization_id = $1
+		  AND pickup.public_id = $2
+		  AND NOT EXISTS (
+			SELECT 1 FROM supply_adapter_operations operation
+			WHERE operation.hub_id = hub.id
+			  AND operation.delivery_item_id = item.id
+			  AND operation.operation = 'import'
+			  AND operation.state = 'succeeded'
+		  )`,
+		principal.OrganizationID, orderPublicID, hubPublicID).Scan(&pending)
+	if err != nil {
+		return 0, err
+	}
+	return pending, nil
 }
 
 func isStaleAutoReplenishPushArtifactError(err error) bool {

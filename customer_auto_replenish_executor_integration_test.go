@@ -1662,6 +1662,18 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 			_, _ = w.Write([]byte(`{"data":{"items":[],"total":0,"pages":1}}`))
 			return
 		}
+		if r.URL.Path != sub2ImportPath && strings.HasPrefix(r.URL.Path, sub2HealthPath+"/") {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method {
+			case http.MethodGet:
+				_, _ = w.Write([]byte(`{"data":{"id":7001,"group_ids":[1]}}`))
+			case http.MethodPut:
+				_, _ = w.Write([]byte(`{"data":{"id":7001}}`))
+			default:
+				http.Error(w, "unexpected account request", http.StatusBadRequest)
+			}
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == sub2ImportPath {
 			imports.Add(1)
 			if status := int(importStatus.Load()); status != http.StatusOK {
@@ -1669,7 +1681,7 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
+			_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0,"account_id":7001}`))
 			return
 		}
 		http.Error(w, "unexpected request", http.StatusBadRequest)

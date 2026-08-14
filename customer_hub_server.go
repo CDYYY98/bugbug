@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -151,6 +152,7 @@ func (s *Server) customerHubStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.customers.ListCustomerHubStatuses(r.Context(), principal, time.Now())
 	if err != nil {
+		log.Printf("customer hub-status list failed org=%s: %v", principal.OrganizationID, err)
 		writeError(w, errors.New("Hub 状态暂不可用"), http.StatusServiceUnavailable)
 		return
 	}

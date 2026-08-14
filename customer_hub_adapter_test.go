@@ -23,6 +23,17 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		if serveSub2MonitorGroupAPI(w, r) {
 			return
 		}
+		if r.URL.Path == sub2HealthPath+"/123" {
+			switch r.Method {
+			case http.MethodGet:
+				_, _ = w.Write([]byte(`{"data":{"id":123,"group_ids":[7,8]}}`))
+			case http.MethodPut:
+				_, _ = w.Write([]byte(`{"data":{"id":123}}`))
+			default:
+				t.Fatalf("account method = %s", r.Method)
+			}
+			return
+		}
 		if r.URL.Path != sub2ImportPath {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
@@ -42,7 +53,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		if payload["concurrency"].(float64) != 77 || payload["priority"].(float64) != 4 || payload["schedulable"] != true || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
 			t.Fatalf("unexpected payload flags: %#v", payload)
 		}
-		wantName := "first@example.com.workspace"
+		wantName := "Team Sub2 一小时--1小时--workspace"
 		if payload["name"] != wantName {
 			t.Fatalf("unexpected account name: got=%v want=%q", payload["name"], wantName)
 		}
@@ -66,7 +77,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 				t.Fatalf("flattened content forwarded forbidden key %q: %#v", forbidden, flattened)
 			}
 		}
-		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
+		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0,"account_id":123}`))
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_adapter_contract", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, MonitorGroupID: 12, AccountConcurrency: 77, AccountPriority: 4, UpdateExisting: false}, server.Client())
@@ -77,8 +88,8 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.ExternalReference == "" {
-		t.Fatalf("empty receipt")
+	if receipt.ExternalReference == "" || receipt.AccountID != 123 {
+		t.Fatalf("receipt = %#v", receipt)
 	}
 }
 
@@ -148,7 +159,7 @@ func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 2, 1, 0, 0, 0, time.UTC)
 	item := sub2AdapterFixtureItem(t, "order-sub2-update", "item-update", "identity-update", "legacy@example.com", "workspace-update", 1, now)
-	wantName := "legacy@example.com.workspace"
+	wantName := "Team Sub2 一小时--1小时--workspace"
 	calls := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -273,26 +284,41 @@ func TestFlattenSub2AccountForImportRejectsCanonicalWorkspaceMismatch(t *testing
 	}
 }
 
-func TestSub2ImportNameMatchesCPAEmailShortWorkspaceFormat(t *testing.T) {
+func TestSub2AndCPAUseSharedDeliveryAccountName(t *testing.T) {
 	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
 	first := sub2AdapterFixtureItem(t, "order-name", "item-one", "identity-one", "shared@example.com", "aaa11111-bbbb-cccc-dddd-eeeeeeeeeeee", 1, now)
 	second := sub2AdapterFixtureItem(t, "order-name", "item-two", "identity-two", "shared@example.com", "ffff2222-bbbb-cccc-dddd-eeeeeeeeeeee", 2, now)
 	firstName := sub2ImportName(first.Sub2Account, first)
 	secondName := sub2ImportName(second.Sub2Account, second)
-	if firstName != "shared@example.com.aaa11111" {
+	if firstName != "Team Sub2 一小时--1小时--aaa11111" {
 		t.Fatalf("first name = %q", firstName)
 	}
-	if secondName != "shared@example.com.ffff2222" {
+	if secondName != "Team Sub2 一小时--1小时--ffff2222" {
 		t.Fatalf("second name = %q", secondName)
 	}
 	if firstName == secondName {
 		t.Fatalf("different workspace prefixes produced the same name %q", firstName)
 	}
-	if got := hubEmailShortWorkspaceName(second.Email, second.WorkspaceID, second.Ordinal); got != secondName {
+	if got := hubDeliveryAccountName(second); got != secondName {
 		t.Fatalf("shared helper mismatch: %q vs %q", got, secondName)
 	}
-	if got := strings.TrimSuffix(cpaFilename([]byte(`{"email":"shared@example.com","account_id":"ffff2222-bbbb-cccc-dddd-eeeeeeeeeeee"}`), second), ".json"); got != secondName {
-		t.Fatalf("CPA filename stem = %q want %q", got, secondName)
+	wantCPAStem := secondName + "--" + cpaAccountDiscriminator(second)
+	if got := strings.TrimSuffix(cpaFilename([]byte(`{"email":"shared@example.com","account_id":"ffff2222-bbbb-cccc-dddd-eeeeeeeeeeee"}`), second), ".json"); got != wantCPAStem {
+		t.Fatalf("CPA filename stem = %q want %q", got, wantCPAStem)
+	}
+}
+
+func TestHubDeliveryAccountNameUsesFrozenSecondsAndSafeProductLabel(t *testing.T) {
+	reference := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
+	item := SupplyDeliveryItem{
+		ProductName:      " Team / Plan ",
+		WorkspaceID:      "ABCDEF12-3456-7890-abcd-ef1234567890",
+		EffectiveSeconds: 3661,
+		ReferenceAt:      reference,
+		ExpiresAt:        reference.Add(24 * time.Hour),
+	}
+	if got, want := hubDeliveryAccountName(item), "Team - Plan--1小时1分钟1秒--abcdef12"; got != want {
+		t.Fatalf("hubDeliveryAccountName=%q want %q", got, want)
 	}
 }
 

@@ -21,6 +21,7 @@ type SupplyAccountPropagationResult struct {
 	Email       string `json:"email"`
 	Targets     int    `json:"targets"`
 	Succeeded   int    `json:"succeeded"`
+	Pending     int    `json:"pending"`
 	Failed      int    `json:"failed"`
 	Skipped     int    `json:"skipped"`
 	State       string `json:"state"`
@@ -51,9 +52,6 @@ func (repository *CustomerRepository) PropagateSupplyAccountCredentials(ctx cont
 }
 
 func (repository *CustomerRepository) PropagateSupplyAccountCredentialsLoaded(ctx context.Context, actor AdminActor, accounts []centralSupplyAccount, now time.Time, client *http.Client) ([]SupplyAccountPropagationResult, error) {
-	if !customerHubLiveAllowed() {
-		return nil, ErrCustomerHubLivePushDisabled
-	}
 	if len(accounts) == 0 {
 		return nil, errors.New("workspace_ids or targets is required")
 	}
@@ -121,7 +119,182 @@ func runManualSupplyAccountPropagations(accounts []centralSupplyAccount, workerL
 	return results, errors.Join(propagationErrors...)
 }
 
+type manualCredentialRepushSummary struct {
+	Targets   int
+	Succeeded int
+	Pending   int
+	Manual    int
+	Skipped   int
+}
+
 func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context, actor AdminActor, account centralSupplyAccount, jobNow time.Time, clock manualSupplyAccountClock, client *http.Client) (SupplyAccountPropagationResult, error) {
+	if clock == nil {
+		clock = newManualSupplyAccountClock(jobNow)
+	}
+	result := SupplyAccountPropagationResult{WorkspaceID: account.WorkspaceID, Email: account.Email, State: "unauthorized"}
+	connection, err := repository.database.pool.Acquire(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer connection.Release()
+	lockKey := supplyAccountMutationLockKey(account.WorkspaceID, account.Email)
+	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, lockKey); err != nil {
+		return result, err
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1,0))`, lockKey)
+	}()
+
+	var healthState, secretRef, fingerprint, email string
+	var credentialsUpdatedAt, lastCheckedAt, lastPropagatedAt *time.Time
+	if err := connection.QueryRow(ctx, `
+		SELECT health.state, revision.secret_ref, revision.fingerprint,
+		       identity.canonical_email_normalized,
+		       health.credentials_updated_at, health.last_checked_at, health.last_propagated_at
+		FROM supply_account_health health
+		JOIN supply_identities identity ON identity.id=health.identity_id
+		JOIN LATERAL (
+		    SELECT credential.secret_ref, credential.fingerprint
+		    FROM supply_credential_revisions credential
+		    WHERE credential.identity_id=identity.id AND credential.kind='session' AND credential.revoked_at IS NULL
+		    ORDER BY credential.observed_at DESC, credential.created_at DESC LIMIT 1
+		) revision ON TRUE
+		WHERE health.identity_id=$1
+		FOR UPDATE OF health`, account.IdentityID).Scan(
+		&healthState, &secretRef, &fingerprint, &email,
+		&credentialsUpdatedAt, &lastCheckedAt, &lastPropagatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return result, ErrSupplyAccountNotFound
+		}
+		return result, err
+	}
+	result.State = healthState
+	if !supplyAccountReadyToPropagate(healthState, credentialsUpdatedAt, lastCheckedAt, lastPropagatedAt) {
+		return result, ErrSupplyAccountNotRepairable
+	}
+	secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{secretRef})
+	if err != nil || len(secrets) != 1 {
+		if err == nil {
+			err = errors.New("updated credential was not found")
+		}
+		return result, err
+	}
+	_, parsedFingerprint, _, err := parseManualSub2Credential(secrets[0].Account, email, account.WorkspaceID)
+	if err != nil {
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", "stored credential identity is invalid", clock(), false)
+		result.State = "manual_review"
+		result.Message = "stored credential identity is invalid"
+		return result, err
+	}
+	if parsedFingerprint != fingerprint {
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", "credential fingerprint does not match PostgreSQL revision", clock(), false)
+		result.State = "manual_review"
+		result.Message = "credential fingerprint mismatch"
+		return result, errors.New("credential fingerprint mismatch")
+	}
+
+	requestedAt := clock()
+	if _, err := repository.enqueueCredentialRepushForUpdatedIdentities(
+		ctx,
+		repository.database.pool,
+		[]credentialRepushIdentity{{IdentityID: account.IdentityID, Fingerprint: fingerprint}},
+		"",
+		requestedAt,
+		true,
+	); err != nil {
+		return result, err
+	}
+	_, processErr := repository.processManualCredentialRepushIdentities(
+		ctx, clock(), client, []string{account.IdentityID},
+	)
+	summary, summaryErr := repository.loadManualCredentialRepushSummary(
+		ctx, account.IdentityID, fingerprint, requestedAt,
+	)
+	if summaryErr != nil {
+		return result, errors.Join(processErr, summaryErr)
+	}
+	result.Targets = summary.Targets
+	result.Succeeded = summary.Succeeded
+	result.Pending = summary.Pending
+	result.Failed = summary.Manual
+	result.Skipped = summary.Skipped
+
+	completedAt := clock()
+	switch {
+	case summary.Manual > 0:
+		result.State = "manual_review"
+		result.Message = "one or more customer Hub targets require manual review"
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "manual_review", result.Message, completedAt, false)
+	case summary.Targets > 0 && summary.Succeeded == summary.Targets:
+		result.State = "healthy"
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "healthy", "", completedAt, true)
+	case summary.Pending > 0:
+		result.State = "transient"
+		result.Message = "customer Hub propagation remains queued for durable retry"
+	case summary.Skipped > 0:
+		result.State = "healthy"
+		result.Message = "all customer Hub targets were skipped by active policy"
+		_ = repository.setSupplyAccountState(ctx, account.IdentityID, "healthy", "", completedAt, true)
+	default:
+		result.State = healthState
+		result.Message = "no active delivered Sub2 Hub targets; run account scan again to verify the updated credential"
+	}
+	_ = repository.WriteAdminAudit(ctx, actor.Username, "supply.account.credentials.propagate", "supply_identity", account.IdentityID, map[string]any{
+		"workspace_id": account.WorkspaceID, "targets": result.Targets,
+		"succeeded": result.Succeeded, "pending": result.Pending,
+		"failed": result.Failed, "skipped": result.Skipped,
+	}, completedAt)
+	return result, errors.Join(processErr, supplyAccountPropagationResultError(result, nil))
+}
+
+func (repository *CustomerRepository) loadManualCredentialRepushSummary(
+	ctx context.Context,
+	identityID, fingerprint string,
+	now time.Time,
+) (manualCredentialRepushSummary, error) {
+	rows, err := repository.database.pool.Query(ctx, `
+		SELECT job.state, job.verify_state
+		FROM customer_hub_credential_repush job
+		JOIN customer_hub_connections hub ON hub.id=job.hub_id
+		JOIN customer_delivery_warranties warranty ON warranty.id=job.warranty_id
+		WHERE job.identity_id=$1::uuid
+		  AND job.fingerprint=$2
+		  AND hub.hub_type='sub2api'
+		  AND warranty.warranty_expires_at>$3
+		ORDER BY job.created_at, job.id`, identityID, strings.ToLower(strings.TrimSpace(fingerprint)), now.UTC())
+	if err != nil {
+		return manualCredentialRepushSummary{}, err
+	}
+	defer rows.Close()
+	var summary manualCredentialRepushSummary
+	for rows.Next() {
+		var state, verifyState string
+		if err := rows.Scan(&state, &verifyState); err != nil {
+			return summary, err
+		}
+		switch state {
+		case "skipped":
+			summary.Skipped++
+			continue
+		case "manual_review", "failed":
+			summary.Manual++
+		case "succeeded":
+			if verifyState == "ok" {
+				summary.Succeeded++
+			} else {
+				summary.Pending++
+			}
+		default:
+			summary.Pending++
+		}
+		summary.Targets++
+	}
+	return summary, rows.Err()
+}
+
+func (repository *CustomerRepository) propagateSupplyAccountLegacy(ctx context.Context, actor AdminActor, account centralSupplyAccount, jobNow time.Time, clock manualSupplyAccountClock, client *http.Client) (SupplyAccountPropagationResult, error) {
 	if clock == nil {
 		clock = newManualSupplyAccountClock(jobNow)
 	}
@@ -229,7 +402,7 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "failed", "", 0, err.Error(), clock())
 			continue
 		}
-		hubAccount, err := adapter.MatchSub2Account(ctx, target.Email, target.WorkspaceID)
+		hubAccount, err := adapter.ResolveSub2Account(ctx, target.HubAccountID, target.Email, target.WorkspaceID)
 		if err != nil {
 			result.Failed++
 			targetErrors = append(targetErrors, fmt.Errorf("Hub %s account match: %w", target.Config.HubID, err))
@@ -246,6 +419,14 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 			continue
 		}
 		hubAccountID := strconv.FormatInt(hubAccount.ID, 10)
+		if err := repository.persistSub2AccountBinding(ctx, target.HubID, target.DeliveryItemID, hubAccount.ID); err != nil {
+			result.Failed++
+			targetErrors = append(targetErrors, fmt.Errorf("Hub %s account binding: %w", target.Config.HubID, err))
+			failedAt := clock()
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "retryable", hubAccountID, 0, safeManualAccountError(err.Error()), failedAt)
+			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, "retry_wait", hubAccountID, safeManualAccountError(err.Error()), 0, failedAt.Add(deliveryWarrantyPollInterval), failedAt, false)
+			continue
+		}
 		if err := adapter.ApplySub2OAuthCredentials(ctx, hubAccount.ID, credentialJSON, idempotencyKey); err != nil {
 			result.Failed++
 			targetErrors = append(targetErrors, fmt.Errorf("Hub %s credential apply: %w", target.Config.HubID, err))
@@ -357,7 +538,7 @@ func supplyAccountReadyToPropagate(state string, credentialsUpdatedAt, lastCheck
 func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx context.Context, identityID string, now time.Time) ([]supplyAccountPropagationTarget, error) {
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT warranty.id, warranty.delivery_item_id, warranty.hub_id, warranty.organization_id,
-		       COALESCE(warranty.hub_account_id,''), warranty.email_normalized,
+		       COALESCE(binding.hub_sub2_account_id::TEXT, warranty.hub_account_id,''), warranty.email_normalized,
 		       warranty.workspace_external_id, warranty.warranty_expires_at,
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher, hub.admin_email, hub.admin_password_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
@@ -366,6 +547,16 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 		JOIN supply_delivery_items item ON item.id=warranty.delivery_item_id
 		JOIN supply_units unit ON unit.id=item.supply_unit_id
 		JOIN customer_hub_connections hub ON hub.id=warranty.hub_id
+		LEFT JOIN LATERAL (
+		    SELECT operation.hub_sub2_account_id
+		    FROM supply_adapter_operations operation
+		    WHERE operation.hub_id=warranty.hub_id
+		      AND operation.delivery_item_id=warranty.delivery_item_id
+		      AND operation.operation='import'
+		      AND operation.state='succeeded'
+		    ORDER BY operation.updated_at DESC, operation.id DESC
+		    LIMIT 1
+		) binding ON TRUE
 		WHERE unit.identity_id=$1
 		  AND warranty.warranty_expires_at>$2
 		  AND hub.hub_type='sub2api'

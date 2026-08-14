@@ -410,18 +410,18 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 		return nil, errors.New("customer repository is not initialized")
 	}
 	rows, err := repository.database.pool.Query(ctx, `
-	SELECT connection.public_id, connection.hub_type, connection.label,
-	       (connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0)
-	       OR (
-	         connection.hub_type = 'sub2api'
-	         AND NULLIF(btrim(connection.admin_email), '') IS NOT NULL
-	         AND connection.admin_password_cipher IS NOT NULL
-	         AND length(connection.admin_password_cipher) > 0
-	       ),
-	       connection.account_concurrency, COALESCE(connection.monitor_group_id, 0),
-	       status.state, status.observed_at, status.schedulable_accounts,
-	       status.account_concurrency, status.configured_capacity,
-	       COALESCE(status.approximate, FALSE), status.error_code
+		SELECT connection.public_id, connection.hub_type, connection.label,
+		       (connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0)
+		       OR (
+		         connection.hub_type = 'sub2api'
+		         AND NULLIF(btrim(connection.admin_email), '') IS NOT NULL
+		         AND connection.admin_password_cipher IS NOT NULL
+		         AND length(connection.admin_password_cipher) > 0
+		       ),
+		       connection.account_concurrency, COALESCE(connection.monitor_group_id, 0),
+		       status.state, status.observed_at, status.schedulable_accounts,
+		       status.account_concurrency, status.configured_capacity,
+		       COALESCE(status.approximate, FALSE), COALESCE(status.error_code, '')
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status
 		  ON status.hub_connection_id=connection.id

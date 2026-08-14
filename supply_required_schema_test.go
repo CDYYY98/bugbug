@@ -24,6 +24,27 @@ func TestHubMonitorGroupMigrationContract(t *testing.T) {
 	}
 }
 
+func TestSub2AccountBindingMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/048_sub2_account_binding.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"hub_sub2_account_id",
+		"supply_adapter_operations_hub_sub2_account_idx",
+		"customer_hub_credential_repush_state_check",
+		"not_found_confirmations",
+		"manual_requested",
+		"customer_hub_credential_repush_not_found_confirmations_check",
+		"'manual_review'",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 048 missing %q", required)
+		}
+	}
+}
+
 func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	want := []string{
 		"028_strict_agent_rate_ladder.sql",
@@ -46,6 +67,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"045_customer_credential_recoveries.sql",
 		"046_agent_uid_site_admin.sql",
 		"047_customer_hub_status.sql",
+		"048_sub2_account_binding.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

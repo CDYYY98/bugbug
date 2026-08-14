@@ -23,9 +23,22 @@ type CustomerHubPushSummary struct {
 }
 
 type CustomerAftercareSummary struct {
-	Detected401  int `json:"detected_401"`
-	Reauthorized int `json:"reauthorized"`
-	Repushed     int `json:"repushed"`
+	Detected401  int    `json:"detected_401"`
+	Reauthorized int    `json:"reauthorized"`
+	Repushed     int    `json:"repushed"`
+	Total        int    `json:"total"`
+	Pending      int    `json:"pending"`
+	Succeeded    int    `json:"succeeded"`
+	Manual       int    `json:"manual"`
+	State        string `json:"state"`
+}
+
+type CustomerAftercareTarget struct {
+	Ordinal int    `json:"ordinal"`
+	HubID   string `json:"hub_id"`
+	HubType string `json:"hub_type"`
+	Label   string `json:"label"`
+	State   string `json:"state"`
 }
 
 func classifyHubPushSummary(summary CustomerHubPushSummary) string {
@@ -50,6 +63,21 @@ func classifyHubPushSummary(summary CustomerHubPushSummary) string {
 	}
 }
 
+func classifyAftercareSummary(summary CustomerAftercareSummary) string {
+	switch {
+	case summary.Total == 0:
+		return "not_started"
+	case summary.Manual > 0:
+		return "manual"
+	case summary.Pending > 0:
+		return "pending"
+	case summary.Succeeded == summary.Total:
+		return "succeeded"
+	default:
+		return "pending"
+	}
+}
+
 func (repository *CustomerRepository) hydratePickupOrderStatus(ctx context.Context, orders []CustomerPickupOrder) error {
 	if len(orders) == 0 {
 		return nil
@@ -60,6 +88,7 @@ func (repository *CustomerRepository) hydratePickupOrderStatus(ctx context.Conte
 		orderIDs = append(orderIDs, orders[index].InternalID)
 		indexByID[orders[index].InternalID] = index
 		orders[index].HubPushSummaries = []CustomerHubPushSummary{}
+		orders[index].AftercareTargets = []CustomerAftercareTarget{}
 	}
 
 	rows, err := repository.database.pool.Query(ctx, `
@@ -126,6 +155,67 @@ func (repository *CustomerRepository) hydratePickupOrderStatus(ctx context.Conte
 	}
 	rows.Close()
 
+	aftercareTargetRows, err := repository.database.pool.Query(ctx, `
+		SELECT pickup.id::text, item.ordinal,
+		       hub.public_id, hub.hub_type, hub.label,
+		       CASE
+		         WHEN job.state='succeeded' AND (job.verify_state='ok' OR hub.hub_type='cpa') THEN 'succeeded'
+		         WHEN job.state IN ('manual_review','failed') THEN 'manual'
+		         ELSE 'pending'
+		       END
+		FROM customer_pickup_orders pickup
+		JOIN supply_delivery_batches batch ON batch.commerce_order_id=pickup.id
+		JOIN supply_delivery_items item ON item.batch_id=batch.id AND item.state='delivered'
+		JOIN supply_units unit ON unit.id=item.supply_unit_id
+		JOIN supply_identities identity ON identity.id=unit.identity_id
+		JOIN LATERAL (
+		    SELECT DISTINCT ON (candidate.hub_id)
+		           candidate.hub_id, candidate.state, candidate.verify_state
+		    FROM customer_hub_credential_repush candidate
+		    WHERE candidate.delivery_item_id=item.id
+		      AND candidate.identity_id=identity.id
+		      AND candidate.fingerprint=identity.current_fingerprint
+		      AND candidate.state<>'skipped'
+		    ORDER BY candidate.hub_id, candidate.created_at DESC, candidate.id DESC
+		) job ON TRUE
+		JOIN customer_hub_connections hub ON hub.id=job.hub_id
+		WHERE pickup.id=ANY($1::uuid[])
+		ORDER BY pickup.id, item.ordinal, hub.hub_type, hub.public_id`, orderIDs)
+	if err != nil {
+		return fmt.Errorf("load order aftercare targets: %w", err)
+	}
+	for aftercareTargetRows.Next() {
+		var orderID string
+		var target CustomerAftercareTarget
+		if err := aftercareTargetRows.Scan(
+			&orderID, &target.Ordinal, &target.HubID, &target.HubType, &target.Label, &target.State,
+		); err != nil {
+			aftercareTargetRows.Close()
+			return fmt.Errorf("scan order aftercare target: %w", err)
+		}
+		if index, ok := indexByID[orderID]; ok {
+			orders[index].AftercareTargets = append(orders[index].AftercareTargets, target)
+			summary := &orders[index].AftercareSummary
+			summary.Total++
+			switch target.State {
+			case "succeeded":
+				summary.Succeeded++
+			case "manual":
+				summary.Manual++
+			default:
+				summary.Pending++
+			}
+		}
+	}
+	if err := aftercareTargetRows.Err(); err != nil {
+		aftercareTargetRows.Close()
+		return fmt.Errorf("read order aftercare targets: %w", err)
+	}
+	aftercareTargetRows.Close()
+	for index := range orders {
+		orders[index].AftercareSummary.State = classifyAftercareSummary(orders[index].AftercareSummary)
+	}
+
 	aftercareRows, err := repository.database.pool.Query(ctx, `
 		SELECT event.pickup_order_id::text,
 		       count(*) FILTER (WHERE event.event_kind='401_detected')::int,
@@ -140,14 +230,16 @@ func (repository *CustomerRepository) hydratePickupOrderStatus(ctx context.Conte
 	defer aftercareRows.Close()
 	for aftercareRows.Next() {
 		var orderID string
-		var summary CustomerAftercareSummary
+		var detected401, reauthorized, repushed int
 		if err := aftercareRows.Scan(
-			&orderID, &summary.Detected401, &summary.Reauthorized, &summary.Repushed,
+			&orderID, &detected401, &reauthorized, &repushed,
 		); err != nil {
 			return fmt.Errorf("scan order aftercare summary: %w", err)
 		}
 		if index, ok := indexByID[orderID]; ok {
-			orders[index].AftercareSummary = summary
+			orders[index].AftercareSummary.Detected401 = detected401
+			orders[index].AftercareSummary.Reauthorized = reauthorized
+			orders[index].AftercareSummary.Repushed = repushed
 		}
 	}
 	return aftercareRows.Err()

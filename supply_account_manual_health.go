@@ -1071,6 +1071,16 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		return receipt, err
 	}
 	if idempotent {
+		if !credentialRepushEnvDisabled() {
+			if _, err := repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, []credentialRepushIdentity{{
+				IdentityID: account.IdentityID, Fingerprint: fingerprint,
+			}}, "", now.UTC(), false); err != nil {
+				return receipt, err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return receipt, err
+		}
 		return SupplyCredentialUpdateReceipt{
 			WorkspaceID: account.WorkspaceID,
 			Email:       account.Email,
@@ -1161,6 +1171,15 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 	); err != nil {
 		return receipt, err
 	}
+	enqueued := 0
+	if !credentialRepushEnvDisabled() {
+		enqueued, err = repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, []credentialRepushIdentity{{
+			IdentityID: account.IdentityID, Fingerprint: fingerprint,
+		}}, "", now.UTC(), false)
+		if err != nil {
+			return receipt, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return receipt, err
 	}
@@ -1168,19 +1187,8 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 	_ = repository.WriteAdminAudit(ctx, actor.Username, "supply.account.credentials.update", "supply_identity", account.IdentityID, map[string]any{
 		"workspace_id": account.WorkspaceID, "email": account.Email,
 	}, now)
-	// CPA (and Sub2API) sold seats refresh via async credential_repush — not via
-	// admin propagate (propagate is sub2api-only). Without this hook, aftercare
-	// scan→PUT→scan→propagate updates inventory but never Applies to CPA.
-	if !credentialRepushEnvDisabled() {
-		if n, enqueueErr := repository.EnqueueCredentialRepushForUpdatedIdentities(ctx, []credentialRepushIdentity{{
-			IdentityID:  account.IdentityID,
-			Fingerprint: fingerprint,
-		}}, "", now.UTC()); enqueueErr != nil {
-			// Best-effort: PUT already committed; surface in logs for ops.
-			log.Printf("credential repush enqueue after credentials put identity=%s err=%v", account.IdentityID, enqueueErr)
-		} else if n > 0 {
-			log.Printf("credential repush enqueue after credentials put identity=%s jobs=%d", account.IdentityID, n)
-		}
+	if enqueued > 0 {
+		log.Printf("credential repush enqueue after credentials put identity=%s jobs=%d", account.IdentityID, enqueued)
 	}
 	return SupplyCredentialUpdateReceipt{
 		WorkspaceID: account.WorkspaceID, Email: account.Email,

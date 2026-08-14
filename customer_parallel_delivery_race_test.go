@@ -45,12 +45,16 @@ func httpClientForHubGenerationAbsentTest(t *testing.T) *http.Client {
 		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
 			status = http.StatusOK
 			body = `{"data":{"items":[],"total":0,"pages":1}}`
+		case request.URL.Path != sub2ImportPath && strings.HasPrefix(request.URL.Path, sub2HealthPath+"/") &&
+			(request.Method == http.MethodGet || request.Method == http.MethodPut):
+			status = http.StatusOK
+			body = `{"data":{"id":42,"group_ids":[7,12]}}`
 		case strings.HasPrefix(request.URL.Path, sub2GroupsPath):
 			status = http.StatusOK
 			body = `{"data":[{"id":12,"description":"teambug-monitor-group"}]}`
 		case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 			status = http.StatusOK
-			body = `{"created":1,"updated":0,"failed":0}`
+			body = `{"created":1,"updated":0,"failed":0,"account_id":42}`
 		}
 		return &http.Response{
 			StatusCode: status,
@@ -90,13 +94,17 @@ func httpClientForLegacyHubGenerationTest(
 			listCalls.Add(1)
 			status = http.StatusOK
 			body = listPayload
+		case request.URL.Path != sub2ImportPath && strings.HasPrefix(request.URL.Path, sub2HealthPath+"/") &&
+			(request.Method == http.MethodGet || request.Method == http.MethodPut):
+			status = http.StatusOK
+			body = []byte(`{"data":{"id":43,"group_ids":[7,12]}}`)
 		case strings.HasPrefix(request.URL.Path, sub2GroupsPath):
 			status = http.StatusOK
 			body = []byte(`{"data":[{"id":12,"description":"teambug-monitor-group"}]}`)
 		case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 			importCalls.Add(1)
 			status = http.StatusOK
-			body = []byte(`{"created":1,"updated":0,"failed":0}`)
+			body = []byte(`{"created":1,"updated":0,"failed":0,"account_id":43}`)
 		}
 		return &http.Response{
 			StatusCode: status,
@@ -1340,8 +1348,8 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 			} else if state != string(supplyOperationSucceeded) || persistedDigest != currentDigest || importCalls.Load() != 1 {
 				t.Fatalf("legacy absent state/digest/imports=%s/%s/%d, want succeeded/current/1", state, persistedDigest, importCalls.Load())
 			}
-			if listCalls.Load() != 1 {
-				t.Fatalf("legacy %s verifier lists=%d, want 1", name, listCalls.Load())
+			if listCalls.Load() != 2 {
+				t.Fatalf("legacy %s verifier lists=%d, want 2", name, listCalls.Load())
 			}
 		})
 	}

@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,15 +18,21 @@ import (
 )
 
 const (
-	sub2AccountPageSize       = 100
+	sub2AccountPageSize       = 20
+	sub2AccountMinPageSize    = 1
 	sub2AccountPageSafetyMax  = 1000
+	sub2AccountReadAttempts   = 3
+	sub2AccountRetryBaseDelay = 100 * time.Millisecond
+	sub2AccountRetryMaxDelay  = 5 * time.Second
 	sub2AccountTestPathSuffix = "/test"
 )
 
 var (
-	ErrCustomerHubAccountNotFound  = errors.New("customer hub account not found")
-	ErrCustomerHubAccountAmbiguous = errors.New("customer hub account match is ambiguous")
-	sub2TestHTTPStatusPattern      = regexp.MustCompile(`(?i)(?:api returned|authentication failed(?:[^0-9]{0,32})|returned)[^0-9]{0,8}([1-5][0-9]{2})`)
+	ErrCustomerHubAccountNotFound         = errors.New("customer hub account not found")
+	ErrCustomerHubAccountAmbiguous        = errors.New("customer hub account match is ambiguous")
+	ErrCustomerHubAccountIdentityMismatch = errors.New("customer hub account identity does not match")
+	ErrSub2AccountListInconsistent        = errors.New("sub2 account list changed or returned inconsistent pagination")
+	sub2TestHTTPStatusPattern             = regexp.MustCompile(`(?i)(?:api returned|authentication failed(?:[^0-9]{0,32})|returned)[^0-9]{0,8}([1-5][0-9]{2})`)
 )
 
 // CustomerHubManagementError identifies a failure of the Hub management API
@@ -48,6 +58,10 @@ func (err *CustomerHubManagementError) Unauthorized() bool {
 
 func (err *CustomerHubManagementError) NotFound() bool {
 	return err != nil && err.StatusCode == http.StatusNotFound
+}
+
+func (err *CustomerHubManagementError) ConfigurationBlocked() bool {
+	return err != nil && (err.StatusCode == http.StatusUnauthorized || err.StatusCode == http.StatusForbidden)
 }
 
 func isSub2AccountNotFound(err error) bool {
@@ -162,36 +176,182 @@ func (adapter *CustomerHubHTTPAdapter) ListSub2Accounts(ctx context.Context) ([]
 	if err := adapter.requireSub2HealthAdapter(); err != nil {
 		return nil, err
 	}
+	return adapter.listSub2AccountsQuery(ctx, "")
+}
+
+type sub2AccountScan struct {
+	Accounts      []CustomerHubAccountHealth
+	SearchTrusted bool
+}
+
+func (adapter *CustomerHubHTTPAdapter) listSub2AccountsQuery(ctx context.Context, search string) ([]CustomerHubAccountHealth, error) {
+	scan, err := adapter.listSub2AccountsQueryScan(ctx, search)
+	if err != nil {
+		return nil, err
+	}
+	return scan.Accounts, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) listSub2AccountsQueryScan(ctx context.Context, search string) (sub2AccountScan, error) {
+	pageSize := sub2AccountPageSize
+	for {
+		var lastErr error
+		for scanAttempt := 0; scanAttempt < 2; scanAttempt++ {
+			scan, err := adapter.listSub2AccountsWithPageSize(ctx, pageSize, search)
+			if err == nil {
+				return scan, nil
+			}
+			lastErr = err
+			if !errors.Is(err, ErrSub2AccountListInconsistent) {
+				break
+			}
+		}
+		var tooLarge *CustomerHubResponseTooLargeError
+		if errors.As(lastErr, &tooLarge) && pageSize > sub2AccountMinPageSize {
+			pageSize = max(sub2AccountMinPageSize, pageSize/2)
+			continue
+		}
+		return sub2AccountScan{}, lastErr
+	}
+}
+
+func (adapter *CustomerHubHTTPAdapter) listSub2AccountsWithPageSize(ctx context.Context, pageSize int, search string) (sub2AccountScan, error) {
 	accounts := make([]CustomerHubAccountHealth, 0)
+	seen := make(map[int64]struct{})
+	expectedTotal := -1
+	expectedPages := 0
+	search = normalizedEmail(search)
+	searchTrusted := search != ""
+	type paginationShape struct {
+		page, pageSize, pages, total bool
+	}
+	var expectedShape paginationShape
 	for page := 1; page <= sub2AccountPageSafetyMax; page++ {
-		pathname := fmt.Sprintf("%s?page=%d&page_size=%d", sub2HealthPath, page, sub2AccountPageSize)
-		request, err := adapter.newJSONRequest(ctx, http.MethodGet, pathname, nil)
+		result, err := adapter.readSub2AccountPage(ctx, page, pageSize, search)
 		if err != nil {
-			return nil, err
+			return sub2AccountScan{}, err
 		}
-		response, body, err := adapter.do(request)
-		if err != nil {
-			return nil, err
+		shape := paginationShape{result.HasPage, result.HasPageSize, result.HasPages, result.HasTotal}
+		if page == 1 {
+			expectedShape = shape
+		} else if shape != expectedShape {
+			return sub2AccountScan{}, fmt.Errorf("%w: pagination fields changed on page %d", ErrSub2AccountListInconsistent, page)
 		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return nil, newCustomerHubManagementError("list_accounts", response.StatusCode, body, response.Status)
+		if search != "" && !(shape.page && shape.pageSize && shape.pages && shape.total) {
+			searchTrusted = false
 		}
-		items, total, pages, err := parseSub2AccountHealthPage(body)
-		if err != nil {
-			return nil, fmt.Errorf("parse sub2 account page %d: %w", page, err)
+		if result.HasPage && result.Page != page {
+			return sub2AccountScan{}, fmt.Errorf("%w: requested page %d, response page %d", ErrSub2AccountListInconsistent, page, result.Page)
 		}
-		accounts = append(accounts, items...)
-		if pages > 0 && page >= pages {
-			return accounts, nil
+		if result.HasPageSize && result.PageSize != pageSize {
+			return sub2AccountScan{}, fmt.Errorf("%w: requested page_size %d, response page_size %d", ErrSub2AccountListInconsistent, pageSize, result.PageSize)
 		}
-		if total >= 0 && len(accounts) >= total {
-			return accounts, nil
+		if page == 1 {
+			expectedTotal = result.Total
+		} else if result.HasTotal && expectedTotal != result.Total {
+			return sub2AccountScan{}, fmt.Errorf("%w: total changed from %d to %d", ErrSub2AccountListInconsistent, expectedTotal, result.Total)
 		}
-		if pages == 0 && len(items) < sub2AccountPageSize {
-			return accounts, nil
+		if page == 1 {
+			expectedPages = result.Pages
+		} else if result.HasPages && expectedPages != result.Pages {
+			return sub2AccountScan{}, fmt.Errorf("%w: pages changed from %d to %d", ErrSub2AccountListInconsistent, expectedPages, result.Pages)
+		}
+		if result.HasTotal && result.HasPages {
+			wantPages := max(1, (result.Total+pageSize-1)/pageSize)
+			if result.Pages != wantPages {
+				return sub2AccountScan{}, fmt.Errorf("%w: total=%d pages=%d page_size=%d", ErrSub2AccountListInconsistent, result.Total, result.Pages, pageSize)
+			}
+		}
+		if len(result.Items) > pageSize {
+			return sub2AccountScan{}, fmt.Errorf("%w: page %d returned %d items for page_size %d", ErrSub2AccountListInconsistent, page, len(result.Items), pageSize)
+		}
+		if result.HasPages && page < result.Pages && len(result.Items) != pageSize {
+			return sub2AccountScan{}, fmt.Errorf("%w: non-final page %d returned %d of %d items", ErrSub2AccountListInconsistent, page, len(result.Items), pageSize)
+		}
+		for _, item := range result.Items {
+			if _, duplicate := seen[item.ID]; duplicate {
+				return sub2AccountScan{}, fmt.Errorf("%w: duplicate account id %d", ErrSub2AccountListInconsistent, item.ID)
+			}
+			if search != "" && item.Email != "" && normalizedEmail(item.Email) != search {
+				searchTrusted = false
+			}
+			seen[item.ID] = struct{}{}
+			accounts = append(accounts, item)
+		}
+		if result.HasPages && page >= result.Pages {
+			if result.HasTotal && len(accounts) != result.Total {
+				return sub2AccountScan{}, fmt.Errorf("%w: read %d accounts, expected %d", ErrSub2AccountListInconsistent, len(accounts), result.Total)
+			}
+			return sub2AccountScan{Accounts: accounts, SearchTrusted: searchTrusted}, nil
+		}
+		if result.HasTotal && len(accounts) == result.Total {
+			return sub2AccountScan{Accounts: accounts, SearchTrusted: searchTrusted}, nil
+		}
+		if result.HasTotal && len(accounts) > result.Total {
+			return sub2AccountScan{}, fmt.Errorf("%w: read %d accounts, total is %d", ErrSub2AccountListInconsistent, len(accounts), result.Total)
+		}
+		if !result.HasPages && !result.HasTotal && len(result.Items) < pageSize {
+			return sub2AccountScan{Accounts: accounts, SearchTrusted: searchTrusted}, nil
 		}
 	}
-	return nil, errors.New("sub2 account pagination exceeds safety limit")
+	return sub2AccountScan{}, errors.New("sub2 account pagination exceeds safety limit")
+}
+
+func (adapter *CustomerHubHTTPAdapter) readSub2AccountPage(ctx context.Context, page, pageSize int, search string) (sub2AccountHealthPage, error) {
+	pathname := fmt.Sprintf("%s?page=%d&page_size=%d&sort_by=id&sort_order=asc", sub2HealthPath, page, pageSize)
+	if search = strings.TrimSpace(search); search != "" {
+		pathname += "&search=" + url.QueryEscape(search)
+	}
+	var lastErr error
+	for attempt := 0; attempt < sub2AccountReadAttempts; attempt++ {
+		started := time.Now()
+		result, response, stats, err := adapter.readSub2AccountPageAttempt(ctx, pathname, page)
+		adapter.logSub2AccountRead("list_accounts", page, pageSize, response, stats, err, time.Since(started))
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		if !sub2AccountReadRetryable(response, err) {
+			return sub2AccountHealthPage{}, err
+		}
+		if attempt+1 < sub2AccountReadAttempts {
+			if err := waitForSub2AccountRetry(ctx, response, attempt); err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+		}
+	}
+	return sub2AccountHealthPage{}, lastErr
+}
+
+func (adapter *CustomerHubHTTPAdapter) readSub2AccountPageAttempt(ctx context.Context, pathname string, page int) (sub2AccountHealthPage, *http.Response, sub2AccountResponseStats, error) {
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, pathname, nil)
+	if err != nil {
+		return sub2AccountHealthPage{}, nil, sub2AccountResponseStats{}, err
+	}
+	response, err := adapter.doRaw(request)
+	if err != nil {
+		return sub2AccountHealthPage{}, nil, sub2AccountResponseStats{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		body, readErr := readCustomerHubResponseBody(response, customerHubBodyLimit)
+		stats := newSub2AccountResponseStats(body)
+		if readErr != nil {
+			return sub2AccountHealthPage{}, response, stats, readErr
+		}
+		return sub2AccountHealthPage{}, response, stats,
+			newCustomerHubManagementError("list_accounts", response.StatusCode, body, response.Status)
+	}
+	result, stats, err := decodeSub2AccountHealthPageResponse(response, customerHubBodyLimit)
+	if err != nil {
+		return sub2AccountHealthPage{}, response, stats, fmt.Errorf("parse sub2 account page %d: %w", page, err)
+	}
+	if result.EnvelopeError != "" {
+		return sub2AccountHealthPage{}, response, stats, &CustomerHubManagementError{
+			Operation: "list_accounts", StatusCode: response.StatusCode, Message: result.EnvelopeError,
+		}
+	}
+	return result, response, stats, nil
 }
 
 func (adapter *CustomerHubHTTPAdapter) GetSub2Account(ctx context.Context, id int64) (CustomerHubAccountHealth, error) {
@@ -201,55 +361,105 @@ func (adapter *CustomerHubHTTPAdapter) GetSub2Account(ctx context.Context, id in
 	if id <= 0 {
 		return CustomerHubAccountHealth{}, errors.New("sub2 account id must be positive")
 	}
-	request, err := adapter.newJSONRequest(ctx, http.MethodGet, sub2HealthPath+"/"+strconv.FormatInt(id, 10), nil)
-	if err != nil {
-		return CustomerHubAccountHealth{}, err
+	pathname := sub2HealthPath + "/" + strconv.FormatInt(id, 10)
+	var lastErr error
+	for attempt := 0; attempt < sub2AccountReadAttempts; attempt++ {
+		started := time.Now()
+		request, err := adapter.newJSONRequest(ctx, http.MethodGet, pathname, nil)
+		if err != nil {
+			return CustomerHubAccountHealth{}, err
+		}
+		response, body, err := adapter.do(request)
+		stats := newSub2AccountResponseStats(body)
+		if err == nil && response.StatusCode == http.StatusNotFound {
+			err = fmt.Errorf("%w: %s", ErrCustomerHubAccountNotFound, trimHubBody(body, response.Status))
+		} else if err == nil && (response.StatusCode < 200 || response.StatusCode >= 300) {
+			err = newCustomerHubManagementError("get_account", response.StatusCode, body, response.Status)
+		} else if err == nil {
+			if message := sub2ManagementEnvelopeError(body); message != "" {
+				err = &CustomerHubManagementError{Operation: "get_account", StatusCode: response.StatusCode, Message: message}
+			} else {
+				account, parseErr := parseSub2AccountHealthDetail(body)
+				if parseErr == nil && account.ID != id {
+					parseErr = fmt.Errorf("%w: requested id %d, response id %d", ErrCustomerHubAccountIdentityMismatch, id, account.ID)
+				}
+				if parseErr == nil {
+					adapter.logSub2AccountRead("get_account", 0, 0, response, stats, nil, time.Since(started))
+					return account, nil
+				}
+				err = fmt.Errorf("parse sub2 account %d: %w", id, parseErr)
+			}
+		}
+		adapter.logSub2AccountRead("get_account", 0, 0, response, stats, err, time.Since(started))
+		lastErr = err
+		if errors.Is(err, ErrCustomerHubAccountNotFound) || errors.Is(err, ErrCustomerHubAccountIdentityMismatch) || !sub2AccountReadRetryable(response, err) {
+			return CustomerHubAccountHealth{}, err
+		}
+		if attempt+1 < sub2AccountReadAttempts {
+			if err := waitForSub2AccountRetry(ctx, response, attempt); err != nil {
+				return CustomerHubAccountHealth{}, err
+			}
+		}
 	}
-	response, body, err := adapter.do(request)
-	if err != nil {
-		return CustomerHubAccountHealth{}, err
-	}
-	if response.StatusCode == http.StatusNotFound {
-		return CustomerHubAccountHealth{}, fmt.Errorf("%w: %s", ErrCustomerHubAccountNotFound, trimHubBody(body, response.Status))
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return CustomerHubAccountHealth{}, newCustomerHubManagementError("get_account", response.StatusCode, body, response.Status)
-	}
-	account, err := parseSub2AccountHealthDetail(body)
-	if err != nil {
-		return CustomerHubAccountHealth{}, fmt.Errorf("parse sub2 account %d: %w", id, err)
-	}
-	return account, nil
+	return CustomerHubAccountHealth{}, lastErr
 }
 
 // MatchSub2Account requires both normalized email and workspace_id. If the
 // list response omits workspace identity, matching candidates are resolved
 // through the account-detail endpoint before a result is accepted.
 func (adapter *CustomerHubHTTPAdapter) MatchSub2Account(ctx context.Context, email, workspaceID string) (CustomerHubAccountHealth, error) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	workspaceID = strings.TrimSpace(workspaceID)
+	return adapter.ResolveSub2Account(ctx, "", email, workspaceID)
+}
+
+// ResolveSub2Account prefers a persisted numeric account ID, verifies that the
+// remote identity still matches, then retains the original email+workspace
+// query as a compatibility fallback for legacy rows and older Sub2 forks.
+func (adapter *CustomerHubHTTPAdapter) ResolveSub2Account(ctx context.Context, storedID, email, workspaceID string) (CustomerHubAccountHealth, error) {
+	email = normalizedEmail(email)
+	workspaceID = normalizeHubWorkspaceID(workspaceID)
 	if email == "" || workspaceID == "" {
 		return CustomerHubAccountHealth{}, errors.New("email and workspace_id are required")
 	}
-	accounts, err := adapter.ListSub2Accounts(ctx)
+	details := make(map[int64]CustomerHubAccountHealth)
+	if numericID, err := strconv.ParseInt(strings.TrimSpace(storedID), 10, 64); err == nil && numericID > 0 {
+		account, getErr := adapter.GetSub2Account(ctx, numericID)
+		if getErr == nil {
+			details[numericID] = account
+			if sub2AccountMatchesIdentity(account, email, workspaceID) {
+				return account, nil
+			}
+			getErr = fmt.Errorf("%w: stored id %d returned a different identity", ErrCustomerHubAccountIdentityMismatch, numericID)
+		}
+		if getErr != nil && !isSub2AccountNotFound(getErr) && !errors.Is(getErr, ErrCustomerHubAccountIdentityMismatch) {
+			return CustomerHubAccountHealth{}, getErr
+		}
+	}
+	searchScan, err := adapter.listSub2AccountsQueryScan(ctx, email)
 	if err != nil {
 		return CustomerHubAccountHealth{}, err
 	}
-	matches := make([]CustomerHubAccountHealth, 0, 1)
-	for _, account := range accounts {
-		if strings.ToLower(strings.TrimSpace(account.Email)) != email {
-			continue
+	if searchScan.SearchTrusted {
+		matches, matchErr := matchSub2AccountCandidates(ctx, adapter, searchScan.Accounts, email, workspaceID, details)
+		if matchErr != nil {
+			return CustomerHubAccountHealth{}, matchErr
 		}
-		candidate := account
-		if strings.TrimSpace(candidate.WorkspaceID) == "" {
-			candidate, err = adapter.GetSub2Account(ctx, account.ID)
-			if err != nil {
-				return CustomerHubAccountHealth{}, err
-			}
+		if len(matches) == 1 {
+			return matches[0], nil
 		}
-		if strings.TrimSpace(candidate.WorkspaceID) == workspaceID {
-			matches = append(matches, candidate)
+		if len(matches) > 1 {
+			return CustomerHubAccountHealth{}, ErrCustomerHubAccountAmbiguous
 		}
+	}
+	// Search is an optimization only. Older forks may ignore search, omit
+	// pagination metadata, or return a partial envelope; a complete legacy
+	// scan is the correctness fallback before declaring NotFound.
+	fullScan, err := adapter.listSub2AccountsQueryScan(ctx, "")
+	if err != nil {
+		return CustomerHubAccountHealth{}, err
+	}
+	matches, err := matchSub2AccountCandidates(ctx, adapter, fullScan.Accounts, email, workspaceID, details)
+	if err != nil {
+		return CustomerHubAccountHealth{}, err
 	}
 	if len(matches) == 0 {
 		return CustomerHubAccountHealth{}, ErrCustomerHubAccountNotFound
@@ -258,6 +468,46 @@ func (adapter *CustomerHubHTTPAdapter) MatchSub2Account(ctx context.Context, ema
 		return CustomerHubAccountHealth{}, ErrCustomerHubAccountAmbiguous
 	}
 	return matches[0], nil
+}
+
+func sub2AccountMatchesIdentity(account CustomerHubAccountHealth, email, workspaceID string) bool {
+	return normalizedEmail(account.Email) == normalizedEmail(email) &&
+		normalizeHubWorkspaceID(account.WorkspaceID) == normalizeHubWorkspaceID(workspaceID)
+}
+
+func matchSub2AccountCandidates(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	accounts []CustomerHubAccountHealth,
+	email, workspaceID string,
+	details map[int64]CustomerHubAccountHealth,
+) ([]CustomerHubAccountHealth, error) {
+	matches := make([]CustomerHubAccountHealth, 0, 1)
+	for _, account := range accounts {
+		if account.ID <= 0 {
+			return nil, fmt.Errorf("%w: account list contained an invalid id", ErrSub2AccountListInconsistent)
+		}
+		if account.Email != "" && normalizedEmail(account.Email) != normalizedEmail(email) {
+			continue
+		}
+		candidate := account
+		if candidate.Email == "" || candidate.WorkspaceID == "" {
+			if cached, ok := details[account.ID]; ok {
+				candidate = cached
+			} else {
+				detail, err := adapter.GetSub2Account(ctx, account.ID)
+				if err != nil {
+					return nil, err
+				}
+				details[account.ID] = detail
+				candidate = detail
+			}
+		}
+		if sub2AccountMatchesIdentity(candidate, email, workspaceID) {
+			matches = append(matches, candidate)
+		}
+	}
+	return matches, nil
 }
 
 func (adapter *CustomerHubHTTPAdapter) TestSub2Account(ctx context.Context, id int64) (CustomerHubAccountTestResult, error) {
@@ -303,106 +553,554 @@ func newCustomerHubManagementError(operation string, statusCode int, body []byte
 	return &CustomerHubManagementError{Operation: operation, StatusCode: statusCode, Message: trimHubBody(body, fallback)}
 }
 
-func parseSub2AccountHealthPage(body []byte) ([]CustomerHubAccountHealth, int, int, error) {
-	var root map[string]any
-	if err := json.Unmarshal(body, &root); err != nil {
-		return nil, -1, 0, err
+type sub2AccountResponseStats struct {
+	BodyBytes   int64
+	SummaryHash string
+}
+
+func newSub2AccountResponseStats(body []byte) sub2AccountResponseStats {
+	return sub2AccountResponseStats{
+		BodyBytes:   int64(len(body)),
+		SummaryHash: fmt.Sprintf("%x", sha256.Sum256(body)),
 	}
-	data := objectFromAny(root["data"])
-	if data == nil {
-		data = root
+}
+
+func (adapter *CustomerHubHTTPAdapter) logSub2AccountRead(operation string, page, pageSize int, response *http.Response, stats sub2AccountResponseStats, err error, duration time.Duration) {
+	status := 0
+	if response != nil {
+		status = response.StatusCode
 	}
-	rawItems, ok := arrayFromAny(data["items"])
-	if !ok {
-		if direct, directOK := arrayFromAny(root["items"]); directOK {
-			rawItems, ok = direct, true
+	errorKind := "none"
+	if err != nil {
+		errorKind = "transport_or_decode"
+		var tooLarge *CustomerHubResponseTooLargeError
+		var management *CustomerHubManagementError
+		switch {
+		case errors.As(err, &tooLarge):
+			errorKind = "response_too_large"
+		case errors.As(err, &management) && management.ConfigurationBlocked():
+			errorKind = "management_auth"
+		case response != nil && sub2AccountHTTPStatusRetryable(response.StatusCode):
+			errorKind = "http_retryable"
 		}
 	}
-	if !ok {
-		return nil, -1, 0, errors.New("sub2 account response did not include data.items")
+	log.Printf("customer hub sub2 read hub_public_id=%s operation=%s page=%d page_size=%d status=%d body_bytes=%d error_kind=%s duration_ms=%d response_sha256=%s",
+		strings.TrimSpace(adapter.config.HubID), operation, page, pageSize, status,
+		stats.BodyBytes, errorKind, duration.Milliseconds(), stats.SummaryHash)
+}
+
+func sub2AccountHTTPStatusRetryable(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+}
+
+func sub2AccountReadRetryable(response *http.Response, err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
 	}
-	items := make([]CustomerHubAccountHealth, 0, len(rawItems))
-	for _, raw := range rawItems {
-		object := objectFromAny(raw)
-		if object == nil {
-			return nil, -1, 0, errors.New("sub2 account item is not an object")
+	var tooLarge *CustomerHubResponseTooLargeError
+	if errors.As(err, &tooLarge) {
+		return false
+	}
+	var management *CustomerHubManagementError
+	if errors.As(err, &management) {
+		return sub2AccountHTTPStatusRetryable(management.StatusCode)
+	}
+	if response == nil {
+		return true
+	}
+	return response.StatusCode >= 200 && response.StatusCode < 300 || sub2AccountHTTPStatusRetryable(response.StatusCode)
+}
+
+func waitForSub2AccountRetry(ctx context.Context, response *http.Response, attempt int) error {
+	delay := sub2AccountRetryBaseDelay * time.Duration(1<<attempt)
+	if response != nil {
+		if retryAfter, ok := sub2RetryAfterDelay(response.Header.Get("Retry-After"), time.Now()); ok && retryAfter > delay {
+			delay = retryAfter
 		}
-		account, err := parseSub2AccountHealthObject(object)
+	}
+	if delay > sub2AccountRetryMaxDelay {
+		delay = sub2AccountRetryMaxDelay
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func sub2RetryAfterDelay(value string, now time.Time) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second, true
+	}
+	when, err := http.ParseTime(value)
+	if err != nil {
+		return 0, false
+	}
+	if delay := when.Sub(now); delay > 0 {
+		return delay, true
+	}
+	return 0, true
+}
+
+func decodeSub2AccountHealthPageResponse(response *http.Response, limit int64) (sub2AccountHealthPage, sub2AccountResponseStats, error) {
+	if response == nil || response.Body == nil {
+		return sub2AccountHealthPage{}, sub2AccountResponseStats{}, errors.New("sub2 account response body is unavailable")
+	}
+	if response.ContentLength > limit {
+		return sub2AccountHealthPage{}, sub2AccountResponseStats{}, &CustomerHubResponseTooLargeError{
+			Limit: limit, ContentLength: response.ContentLength,
+		}
+	}
+	limited := &io.LimitedReader{R: response.Body, N: limit + 1}
+	hash := sha256.New()
+	reader := io.TeeReader(limited, hash)
+	page, err := decodeSub2AccountHealthPageReader(reader)
+	if err != nil {
+		_, _ = io.Copy(io.Discard, reader)
+	}
+	readBytes := limit + 1 - limited.N
+	stats := sub2AccountResponseStats{BodyBytes: readBytes, SummaryHash: fmt.Sprintf("%x", hash.Sum(nil))}
+	if readBytes > limit {
+		return sub2AccountHealthPage{}, stats, &CustomerHubResponseTooLargeError{
+			Limit: limit, ContentLength: response.ContentLength,
+		}
+	}
+	if err != nil {
+		return sub2AccountHealthPage{}, stats, err
+	}
+	return page, stats, nil
+}
+
+type sub2AccountHealthPage struct {
+	Items         []CustomerHubAccountHealth
+	Total         int
+	Pages         int
+	Page          int
+	PageSize      int
+	HasItems      bool
+	HasTotal      bool
+	HasPages      bool
+	HasPage       bool
+	HasPageSize   bool
+	EnvelopeError string
+}
+
+func parseSub2AccountHealthPage(body []byte) (sub2AccountHealthPage, error) {
+	return decodeSub2AccountHealthPageReader(bytes.NewReader(body))
+}
+
+func decodeSub2AccountHealthPageReader(reader io.Reader) (sub2AccountHealthPage, error) {
+	decoder := json.NewDecoder(reader)
+	decoder.UseNumber()
+	opening, err := decoder.Token()
+	if err != nil {
+		return sub2AccountHealthPage{}, err
+	}
+	if delimiter, ok := opening.(json.Delim); !ok || delimiter != '{' {
+		return sub2AccountHealthPage{}, errors.New("sub2 account response root is not an object")
+	}
+	root := newSub2AccountHealthPage()
+	data := newSub2AccountHealthPage()
+	var dataObject bool
+	var envelopeCode int64
+	var hasEnvelopeCode bool
+	var envelopeSuccess bool
+	var hasEnvelopeSuccess bool
+	var envelopeMessage, envelopeDetail, envelopeError string
+	for decoder.More() {
+		keyToken, err := decoder.Token()
 		if err != nil {
-			return nil, -1, 0, err
+			return sub2AccountHealthPage{}, err
 		}
-		items = append(items, account)
+		key, ok := keyToken.(string)
+		if !ok {
+			return sub2AccountHealthPage{}, errors.New("sub2 account response contains a non-string field name")
+		}
+		switch key {
+		case "data":
+			value, err := decoder.Token()
+			if err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+			if delimiter, ok := value.(json.Delim); ok && delimiter == '{' {
+				dataObject = true
+				if err := decodeSub2AccountHealthPageObject(decoder, &data); err != nil {
+					return sub2AccountHealthPage{}, err
+				}
+			} else if err := skipSub2JSONValueAfterToken(decoder, value); err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+		case "code":
+			raw, err := decodeSub2RawValue(decoder)
+			if err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+			envelopeCode, hasEnvelopeCode = sub2RawInt64(raw)
+		case "success":
+			raw, err := decodeSub2RawValue(decoder)
+			if err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+			envelopeSuccess, hasEnvelopeSuccess = sub2RawBool(raw)
+		case "message":
+			raw, err := decodeSub2RawValue(decoder)
+			if err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+			envelopeMessage = sub2RawMessage(raw)
+		case "detail":
+			raw, err := decodeSub2RawValue(decoder)
+			if err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+			envelopeDetail = sub2RawMessage(raw)
+		case "error":
+			raw, err := decodeSub2RawValue(decoder)
+			if err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+			envelopeError = sub2RawMessage(raw)
+		default:
+			if err := decodeSub2AccountHealthPageField(decoder, &root, key); err != nil {
+				return sub2AccountHealthPage{}, err
+			}
+		}
 	}
-	total := -1
-	if value, valid := nonNegativeIntFromAny(data["total"]); valid {
-		total = value
-	} else if value, valid := nonNegativeIntFromAny(data["total_count"]); valid {
-		total = value
+	if _, err := decoder.Token(); err != nil {
+		return sub2AccountHealthPage{}, err
 	}
-	pages, _ := nonNegativeIntFromAny(data["pages"])
-	return items, total, pages, nil
+	if token, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			return sub2AccountHealthPage{}, errors.New("sub2 account response contains multiple JSON values")
+		}
+		return sub2AccountHealthPage{}, err
+	} else if token != nil {
+		return sub2AccountHealthPage{}, errors.New("sub2 account response contains multiple JSON values")
+	}
+	page := root
+	if dataObject && data.HasItems {
+		page = data
+	}
+	if !page.HasItems {
+		return sub2AccountHealthPage{}, errors.New("sub2 account response did not include data.items")
+	}
+	if hasEnvelopeCode && envelopeCode != 0 {
+		page.EnvelopeError = firstNonEmptyAny(envelopeMessage, envelopeDetail, envelopeError, fmt.Sprintf("code=%d", envelopeCode))
+	}
+	if hasEnvelopeSuccess && !envelopeSuccess && page.EnvelopeError == "" {
+		page.EnvelopeError = firstNonEmptyAny(envelopeMessage, envelopeDetail, envelopeError, "operation returned success=false")
+	}
+	return page, nil
 }
 
-func parseSub2AccountHealthDetail(body []byte) (CustomerHubAccountHealth, error) {
-	var root map[string]any
-	if err := json.Unmarshal(body, &root); err != nil {
-		return CustomerHubAccountHealth{}, err
-	}
-	object := objectFromAny(root["data"])
-	if object == nil {
-		object = root
-	}
-	return parseSub2AccountHealthObject(object)
+func newSub2AccountHealthPage() sub2AccountHealthPage {
+	return sub2AccountHealthPage{Total: -1}
 }
 
-func parseSub2AccountHealthObject(object map[string]any) (CustomerHubAccountHealth, error) {
-	id, valid := int64FromAny(object["id"])
+func decodeSub2AccountHealthPageObject(decoder *json.Decoder, page *sub2AccountHealthPage) error {
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return errors.New("sub2 account page contains a non-string field name")
+		}
+		if err := decodeSub2AccountHealthPageField(decoder, page, key); err != nil {
+			return err
+		}
+	}
+	_, err := decoder.Token()
+	return err
+}
+
+func decodeSub2AccountHealthPageField(decoder *json.Decoder, page *sub2AccountHealthPage, key string) error {
+	switch key {
+	case "items":
+		if page.HasItems {
+			return errors.New("sub2 account page contains duplicate items fields")
+		}
+		opening, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if delimiter, ok := opening.(json.Delim); !ok || delimiter != '[' {
+			return errors.New("sub2 account page items is not an array")
+		}
+		page.HasItems = true
+		page.Items = make([]CustomerHubAccountHealth, 0)
+		for decoder.More() {
+			var wire sub2AccountHealthWire
+			if err := decoder.Decode(&wire); err != nil {
+				return err
+			}
+			account, err := wire.account()
+			if err != nil {
+				return err
+			}
+			page.Items = append(page.Items, account)
+		}
+		_, err = decoder.Token()
+		return err
+	case "total", "total_count":
+		value, valid, err := decodeSub2Scalar(decoder)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return errors.New("sub2 account page total is invalid")
+		}
+		total, ok := int64FromAny(value)
+		if !ok || total > int64(^uint(0)>>1) {
+			return errors.New("sub2 account page total is invalid")
+		}
+		page.Total = int(total)
+		page.HasTotal = true
+		return nil
+	case "pages":
+		value, valid, err := decodeSub2Scalar(decoder)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return errors.New("sub2 account page pages is invalid")
+		}
+		pages, ok := int64FromAny(value)
+		if !ok || pages > int64(^uint(0)>>1) {
+			return errors.New("sub2 account page pages is invalid")
+		}
+		page.Pages = int(pages)
+		page.HasPages = true
+		return nil
+	case "page":
+		value, valid, err := decodeSub2Scalar(decoder)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return errors.New("sub2 account page page is invalid")
+		}
+		current, ok := int64FromAny(value)
+		if !ok || current > int64(^uint(0)>>1) {
+			return errors.New("sub2 account page page is invalid")
+		}
+		page.Page = int(current)
+		page.HasPage = true
+		return nil
+	case "page_size":
+		value, valid, err := decodeSub2Scalar(decoder)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return errors.New("sub2 account page page_size is invalid")
+		}
+		current, ok := int64FromAny(value)
+		if !ok || current > int64(^uint(0)>>1) {
+			return errors.New("sub2 account page page_size is invalid")
+		}
+		page.PageSize = int(current)
+		page.HasPageSize = true
+		return nil
+	default:
+		return skipSub2JSONValue(decoder)
+	}
+}
+
+func decodeSub2Scalar(decoder *json.Decoder) (any, bool, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, false, err
+	}
+	if delimiter, ok := token.(json.Delim); ok {
+		if err := skipSub2JSONValueAfterToken(decoder, delimiter); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	return token, token != nil, nil
+}
+
+func skipSub2JSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	return skipSub2JSONValueAfterToken(decoder, token)
+}
+
+func skipSub2JSONValueAfterToken(decoder *json.Decoder, token json.Token) error {
+	delimiter, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delimiter {
+	case '{':
+		for decoder.More() {
+			if _, err := decoder.Token(); err != nil {
+				return err
+			}
+			if err := skipSub2JSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	case '[':
+		for decoder.More() {
+			if err := skipSub2JSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	default:
+		return errors.New("sub2 account response contains an invalid JSON delimiter")
+	}
+}
+
+func decodeSub2RawValue(decoder *json.Decoder) (json.RawMessage, error) {
+	var raw json.RawMessage
+	if err := decoder.Decode(&raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+type sub2AccountHealthWire struct {
+	ID                json.RawMessage `json:"id"`
+	Name              json.RawMessage `json:"name"`
+	Status            json.RawMessage `json:"status"`
+	Schedulable       json.RawMessage `json:"schedulable"`
+	Email             json.RawMessage `json:"email"`
+	ParentEmail       json.RawMessage `json:"parent_email"`
+	WorkspaceID       json.RawMessage `json:"workspace_id"`
+	ChatGPTAccountID  json.RawMessage `json:"chatgpt_account_id"`
+	AccountID         json.RawMessage `json:"account_id"`
+	AccessToken       json.RawMessage `json:"access_token"`
+	ExpiresAt         json.RawMessage `json:"expires_at"`
+	ErrorMessage      json.RawMessage `json:"error_message"`
+	HasRefreshToken   json.RawMessage `json:"has_refresh_token"`
+	Credentials       json.RawMessage `json:"credentials"`
+	CredentialsStatus json.RawMessage `json:"credentials_status"`
+	Extra             json.RawMessage `json:"extra"`
+}
+
+type sub2AccountCredentialsWire struct {
+	Email            json.RawMessage `json:"email"`
+	WorkspaceID      json.RawMessage `json:"workspace_id"`
+	ChatGPTAccountID json.RawMessage `json:"chatgpt_account_id"`
+	AccountID        json.RawMessage `json:"account_id"`
+	AccessToken      json.RawMessage `json:"access_token"`
+	HasRefreshToken  json.RawMessage `json:"has_refresh_token"`
+}
+
+func (wire sub2AccountHealthWire) account() (CustomerHubAccountHealth, error) {
+	id, valid := sub2RawInt64(wire.ID)
 	if !valid || id <= 0 {
 		return CustomerHubAccountHealth{}, errors.New("sub2 account id is missing or invalid")
 	}
-	credentials := objectFromAny(object["credentials"])
-	credentialStatus := objectFromAny(object["credentials_status"])
-	extra := objectFromAny(object["extra"])
-
+	var credentials, credentialStatus, extra sub2AccountCredentialsWire
+	_ = json.Unmarshal(wire.Credentials, &credentials)
+	_ = json.Unmarshal(wire.CredentialsStatus, &credentialStatus)
+	_ = json.Unmarshal(wire.Extra, &extra)
 	email := firstNonEmptyAny(
-		object["email"],
-		valueFromObject(credentials, "email"),
-		object["parent_email"],
+		sub2RawString(wire.Email), sub2RawString(credentials.Email), sub2RawString(wire.ParentEmail),
 	)
 	workspaceID := firstNonEmptyAny(
-		object["workspace_id"],
-		object["chatgpt_account_id"],
-		object["account_id"],
-		valueFromObject(credentials, "workspace_id"),
-		valueFromObject(credentials, "chatgpt_account_id"),
-		valueFromObject(credentials, "account_id"),
-		valueFromObject(extra, "workspace_id"),
-		valueFromObject(extra, "chatgpt_account_id"),
+		sub2RawString(wire.WorkspaceID), sub2RawString(wire.ChatGPTAccountID), sub2RawString(wire.AccountID),
+		sub2RawString(credentials.WorkspaceID), sub2RawString(credentials.ChatGPTAccountID), sub2RawString(credentials.AccountID),
+		sub2RawString(extra.WorkspaceID), sub2RawString(extra.ChatGPTAccountID),
 	)
 	if workspaceID == "" {
-		accessToken := firstNonEmptyAny(object["access_token"], valueFromObject(credentials, "access_token"))
-		workspaceID = WorkspaceFromAccessToken(accessToken)
+		workspaceID = WorkspaceFromAccessToken(firstNonEmptyAny(sub2RawString(wire.AccessToken), sub2RawString(credentials.AccessToken)))
 	}
-
-	hasRefreshToken, _ := boolFromAny(object["has_refresh_token"])
+	hasRefreshToken, _ := sub2RawBool(wire.HasRefreshToken)
 	if !hasRefreshToken {
-		hasRefreshToken, _ = boolFromAny(valueFromObject(credentialStatus, "has_refresh_token"))
+		hasRefreshToken, _ = sub2RawBool(credentialStatus.HasRefreshToken)
 	}
 	if !hasRefreshToken {
-		hasRefreshToken, _ = boolFromAny(valueFromObject(credentials, "has_refresh_token"))
+		hasRefreshToken, _ = sub2RawBool(credentials.HasRefreshToken)
 	}
-
 	return CustomerHubAccountHealth{
-		ID:              id,
-		Name:            stringFromAny(object["name"]),
-		Status:          stringFromAny(object["status"]),
-		Schedulable:     boolValue(object["schedulable"]),
-		Email:           strings.ToLower(strings.TrimSpace(email)),
-		WorkspaceID:     strings.TrimSpace(workspaceID),
-		ExpiresAt:       hubExpiryTime(object["expires_at"]),
-		ErrorMessage:    stringFromAny(object["error_message"]),
-		HasRefreshToken: hasRefreshToken,
+		ID: id, Name: sub2RawString(wire.Name), Status: sub2RawString(wire.Status),
+		Schedulable: sub2RawBoolValue(wire.Schedulable), Email: normalizedEmail(email),
+		WorkspaceID: normalizeHubWorkspaceID(workspaceID), ExpiresAt: sub2RawExpiry(wire.ExpiresAt),
+		ErrorMessage: sub2RawString(wire.ErrorMessage), HasRefreshToken: hasRefreshToken,
 	}, nil
+}
+
+func sub2RawAny(raw json.RawMessage) any {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil
+	}
+	return value
+}
+
+func sub2RawString(raw json.RawMessage) string {
+	return stringFromAny(sub2RawAny(raw))
+}
+
+func sub2RawInt64(raw json.RawMessage) (int64, bool) {
+	return int64FromAny(sub2RawAny(raw))
+}
+
+func sub2RawBool(raw json.RawMessage) (bool, bool) {
+	return boolFromAny(sub2RawAny(raw))
+}
+
+func sub2RawBoolValue(raw json.RawMessage) bool {
+	value, _ := sub2RawBool(raw)
+	return value
+}
+
+func sub2RawExpiry(raw json.RawMessage) *time.Time {
+	return hubExpiryTime(sub2RawAny(raw))
+}
+
+func sub2RawMessage(raw json.RawMessage) string {
+	value := sub2RawAny(raw)
+	if message := stringFromAny(value); message != "" {
+		return message
+	}
+	object := objectFromAny(value)
+	if object == nil {
+		return ""
+	}
+	return firstNonEmptyAny(object["message"], object["detail"], object["error"])
+}
+
+func parseSub2AccountHealthDetail(body []byte) (CustomerHubAccountHealth, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return CustomerHubAccountHealth{}, err
+	}
+	if rawData := root["data"]; len(rawData) > 0 && !bytes.Equal(bytes.TrimSpace(rawData), []byte("null")) {
+		var wire sub2AccountHealthWire
+		if err := json.Unmarshal(rawData, &wire); err != nil {
+			return CustomerHubAccountHealth{}, err
+		}
+		return wire.account()
+	}
+	var wire sub2AccountHealthWire
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return CustomerHubAccountHealth{}, err
+	}
+	return wire.account()
 }
 
 func parseSub2AccountTestBody(body []byte, result *CustomerHubAccountTestResult) {

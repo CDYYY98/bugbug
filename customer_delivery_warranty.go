@@ -54,6 +54,7 @@ func (repository *CustomerRepository) syncDeliveryWarranties(ctx context.Context
 	}
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT item.id, operation.hub_id, pickup.organization_id,
+		       hub.hub_type, COALESCE(operation.hub_sub2_account_id, 0),
 		       COALESCE(operation.external_reference, ''),
 		       identity.canonical_email_normalized, identity.workspace_external_id,
 		       unit.expires_at,
@@ -96,18 +97,25 @@ func (repository *CustomerRepository) syncDeliveryWarranties(ctx context.Context
 		return 0, fmt.Errorf("load missing delivery warranties: %w", err)
 	}
 	type candidate struct {
-		DeliveryItemID, HubID, OrganizationID, HubAccountID string
-		Email, WorkspaceID, Fingerprint                     string
-		ExpiresAt                                           time.Time
+		DeliveryItemID, HubID, OrganizationID string
+		HubType, ExternalReference            string
+		Sub2AccountID                         int64
+		HubAccountID                          string
+		Email, WorkspaceID, Fingerprint       string
+		ExpiresAt                             time.Time
 	}
 	candidates := make([]candidate, 0)
 	for rows.Next() {
 		var item candidate
-		if err := rows.Scan(&item.DeliveryItemID, &item.HubID, &item.OrganizationID, &item.HubAccountID,
+		if err := rows.Scan(&item.DeliveryItemID, &item.HubID, &item.OrganizationID,
+			&item.HubType, &item.Sub2AccountID, &item.ExternalReference,
 			&item.Email, &item.WorkspaceID, &item.ExpiresAt, &item.Fingerprint); err != nil {
 			rows.Close()
 			return 0, fmt.Errorf("scan delivery warranty candidate: %w", err)
 		}
+		item.HubAccountID = deliveryWarrantyHubAccountReference(
+			item.HubType, item.Sub2AccountID, item.ExternalReference,
+		)
 		candidates = append(candidates, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -141,6 +149,18 @@ func (repository *CustomerRepository) syncDeliveryWarranties(ctx context.Context
 		inserted += int(command.RowsAffected())
 	}
 	return inserted, nil
+}
+
+func deliveryWarrantyHubAccountReference(hubType string, sub2AccountID int64, externalReference string) string {
+	switch strings.ToLower(strings.TrimSpace(hubType)) {
+	case "sub2api":
+		if sub2AccountID > 0 {
+			return strconv.FormatInt(sub2AccountID, 10)
+		}
+	case "cpa":
+		return strings.TrimSpace(externalReference)
+	}
+	return ""
 }
 
 func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context.Context, now time.Time, limit int) ([]deliveryWarrantyHubBatch, error) {

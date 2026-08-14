@@ -243,28 +243,30 @@ func (repository *CustomerRepository) AdminTopup(ctx context.Context, input Admi
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id, wallet_id, kind, amount_fen, note, created_at) VALUES ($1,$2,'adjustment',$3,$4,$5)`, ledgerID, walletID, input.AmountFen, note, now.UTC()); err != nil {
 		return CustomerWalletSummary{}, fmt.Errorf("write topup ledger: %w", err)
 	}
-	// A balance-blocked auto-replenish run keeps its procurement slot and
-	// retries the same idempotent order. Wake it immediately after credit rather
-	// than waiting for a cooldown-sized idempotency bucket to roll over.
-	if _, err := tx.Exec(ctx, `
-		UPDATE customer_auto_replenish_runs
-		SET next_attempt_at=$2,
-		    updated_at=$2
-		WHERE organization_id=$1
-		  AND state='retryable'
-		  AND pickup_order_public_id IS NULL
-		  AND procurement_completed_at IS NULL
-		  AND last_error='余额不足，自动订单未创建'`,
-		organizationID, now.UTC(),
-	); err != nil {
-		return CustomerWalletSummary{}, fmt.Errorf("wake balance-blocked auto replenish: %w", err)
-	}
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerWalletSummary{}, fmt.Errorf("commit topup: %w", err)
 	}
+	repository.wakeBalanceBlockedAutoReplenish(ctx, organizationID)
 	var held int64
 	_ = repository.database.pool.QueryRow(ctx, `SELECT COALESCE(SUM(CASE WHEN state IN ('held','uncertain') AND expires_at > now() THEN original_fen-captured_fen-released_fen ELSE 0 END),0) FROM customer_wallet_holds WHERE wallet_id = $1`, walletID).Scan(&held)
 	return CustomerWalletSummary{Currency: "CNY", BalanceFen: balance + input.AmountFen, HeldFen: held, AvailableFen: balance + input.AmountFen - held}, nil
+}
+
+func (repository *CustomerRepository) wakeBalanceBlockedAutoReplenish(ctx context.Context, organizationID string) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || strings.TrimSpace(organizationID) == "" {
+		return
+	}
+	persistCtx, cancel := autoReplenishPersistContext(ctx)
+	defer cancel()
+	_, _ = repository.database.pool.Exec(persistCtx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp(),
+		    updated_at=clock_timestamp()
+		WHERE organization_id=$1
+		  AND state='blocked_balance'
+		  AND pickup_order_public_id IS NULL
+		  AND procurement_completed_at IS NULL
+		  AND completed_at IS NULL`, organizationID)
 }
 
 func (repository *CustomerRepository) SeedInventory(ctx context.Context, input AdminSeedInventoryInput, now time.Time) (int, error) {

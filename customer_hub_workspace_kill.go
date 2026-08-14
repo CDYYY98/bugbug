@@ -97,8 +97,27 @@ func (repository *CustomerRepository) KillHubWorkspace(ctx context.Context, inpu
 	if input.Now.IsZero() {
 		input.Now = time.Now().UTC()
 	}
+	var hubPublicID string
+	if err := repository.database.pool.QueryRow(ctx, `
+		SELECT public_id
+		FROM customer_hub_connections
+		WHERE id=$1::uuid`, input.HubID).Scan(&hubPublicID); err != nil {
+		return fmt.Errorf("load hub identity for kill: %w", err)
+	}
+	input.HubPublicID = strings.TrimSpace(hubPublicID)
+	if input.HubPublicID == "" {
+		return errors.New("persisted hub public id is required")
+	}
 	if strings.TrimSpace(input.Reason) == "" {
 		input.Reason = hubWorkspaceKilledReason(input.HubType)
+	}
+	// A push can discover a dead CPA workspace while it already owns this exact
+	// workspace advisory lock. Re-enter the locked implementation directly so
+	// the 402 persistence path neither self-deadlocks nor violates lock order.
+	// Only the identical lock name is re-entrant; a different workspace still
+	// goes through the globally sorted workspace lock acquisition below.
+	if hubLockHeld(ctx, hubWorkspaceLockName(input.HubPublicID, input.WorkspaceID)) {
+		return repository.killHubWorkspaceLocked(ctx, input)
 	}
 	workspaces := []string{input.WorkspaceID}
 	return repository.withHubWorkspaceLocks(ctx, input.HubPublicID, workspaces, func(lockCtx context.Context) error {
@@ -113,6 +132,7 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	lockedHubPublicID := input.HubPublicID
 	var organizationID, hubType, hubPublicID string
 	if err := tx.QueryRow(ctx, `
 		SELECT organization_id::text, hub_type, public_id
@@ -121,8 +141,9 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 		FOR UPDATE`, input.HubID).Scan(&organizationID, &hubType, &hubPublicID); err != nil {
 		return fmt.Errorf("load hub for kill: %w", err)
 	}
-	if input.HubType == "" {
-		input.HubType = hubType
+	hubPublicID = strings.TrimSpace(hubPublicID)
+	if hubPublicID == "" || hubPublicID != lockedHubPublicID {
+		return errors.New("hub identity changed during kill")
 	}
 	// The persisted Hub connection is authoritative. Callers may carry stale or
 	// malformed metadata, but must never mislabel a global workspace kill.
@@ -182,7 +203,6 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 		SELECT run.id
 		FROM customer_auto_replenish_runs run
 		WHERE run.hub_connection_id=$1::uuid
-		  AND run.completed_at IS NULL
 		  AND EXISTS (
 		    SELECT 1
 		    FROM customer_pickup_orders pickup
@@ -194,37 +214,9 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 		      AND pickup.public_id=run.pickup_order_public_id
 		      AND lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$2
 		  )
+		ORDER BY run.id
 		FOR UPDATE`, input.HubID, input.WorkspaceID); err != nil {
 		return fmt.Errorf("lock hub workspace auto-replenish runs: %w", err)
-	}
-	var scheduleDeficit int
-	var scheduleCycleStartedAt *time.Time
-	if err := tx.QueryRow(ctx, `
-		SELECT count(*)::int, min(run.schedule_cycle_started_at)
-		FROM supply_delivery_items item
-		JOIN supply_delivery_batches batch ON batch.id=item.batch_id
-		JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
-		JOIN customer_auto_replenish_runs run
-		  ON run.pickup_order_public_id=pickup.public_id
-		 AND run.hub_connection_id=$1::uuid
-		LEFT JOIN supply_units unit ON unit.id=item.supply_unit_id
-		LEFT JOIN supply_identities identity ON identity.id=unit.identity_id
-		WHERE pickup.organization_id=$2::uuid
-		  AND item.state='delivered'
-		  AND run.schedule_cycle_started_at IS NOT NULL
-		  AND run.procurement_completed_at IS NOT NULL
-		  AND lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$3
-		  AND NOT EXISTS (
-		    SELECT 1
-		    FROM supply_adapter_operations operation
-		    WHERE operation.hub_id=$1::uuid
-		      AND operation.delivery_item_id=item.id
-		      AND operation.operation='import'
-		      AND operation.state IN ('succeeded', 'cancelled')
-		  )`,
-		input.HubID, organizationID, input.WorkspaceID,
-	).Scan(&scheduleDeficit, &scheduleCycleStartedAt); err != nil {
-		return fmt.Errorf("count killed schedule deficit: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE supply_adapter_operations operation
@@ -261,23 +253,50 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 	if err := repository.insertKilledPickupSkipOps(ctx, tx, organizationID, input, redacted); err != nil {
 		return err
 	}
-	if scheduleDeficit > 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE customer_auto_replenish_settings
-			SET schedule_remaining_quantity=LEAST(3000, schedule_remaining_quantity+$2),
-			    schedule_cycle_started_at=COALESCE(schedule_cycle_started_at, $3),
-			    policy_state='monitoring',
-			    last_trigger_reason='ws_killed_schedule_deficit',
-			    last_error=$4,
-			    next_evaluation_at=clock_timestamp(),
-			    updated_at=clock_timestamp(),
-			    version=version+1
-			WHERE organization_id=$1::uuid
-			  AND replenish_on_schedule`,
-			organizationID, scheduleDeficit, scheduleCycleStartedAt, input.Reason,
-		); err != nil {
-			return fmt.Errorf("restore killed schedule deficit: %w", err)
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT item.id::text
+		FROM supply_delivery_items item
+		JOIN supply_delivery_batches batch ON batch.id=item.batch_id
+		JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
+		JOIN customer_auto_replenish_runs run
+		  ON run.pickup_order_public_id=pickup.public_id
+		 AND run.hub_connection_id=$1::uuid
+		JOIN supply_adapter_operations operation
+		  ON operation.hub_id=run.hub_connection_id
+		 AND operation.delivery_item_id=item.id
+		 AND operation.operation='import'
+		 AND operation.state='cancelled'
+		LEFT JOIN supply_units unit ON unit.id=item.supply_unit_id
+		LEFT JOIN supply_identities identity ON identity.id=unit.identity_id
+		WHERE pickup.organization_id=$2::uuid
+		  AND item.state='delivered'
+		  AND run.schedule_cycle_started_at IS NOT NULL
+		  AND run.procurement_completed_at IS NOT NULL
+		  AND run.schedule_debit_quantity > run.schedule_restored_quantity
+		  AND lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$3`,
+		input.HubID, organizationID, input.WorkspaceID,
+	)
+	if err != nil {
+		return fmt.Errorf("load killed schedule deliveries: %w", err)
+	}
+	killedScheduleItems := make([]string, 0)
+	for rows.Next() {
+		var itemID string
+		if err := rows.Scan(&itemID); err != nil {
+			rows.Close()
+			return err
 		}
+		killedScheduleItems = append(killedScheduleItems, itemID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if err := restoreScheduleDeficitForCancelledItems(
+		ctx, tx, killedScheduleItems, input.Reason,
+	); err != nil {
+		return fmt.Errorf("restore killed schedule deficit: %w", err)
 	}
 
 	// Mixed orders keep the detached push run so healthy workspaces still push.

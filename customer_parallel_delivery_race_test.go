@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +28,118 @@ type deliveryRaceFixture struct {
 	principal  CustomerPrincipal
 	product    string
 	now        time.Time
+}
+
+type deliveryRaceRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn deliveryRaceRoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+func httpClientForHubGenerationAbsentTest(t *testing.T) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: deliveryRaceRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		status := http.StatusBadRequest
+		body := `{"error":"unexpected request"}`
+		switch {
+		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
+			status = http.StatusOK
+			body = `{"data":{"items":[],"total":0,"pages":1}}`
+		case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
+			status = http.StatusOK
+			body = `{"created":1,"updated":0,"failed":0}`
+		}
+		return &http.Response{
+			StatusCode: status,
+			Status:     http.StatusText(status),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    request,
+		}, nil
+	})}
+}
+
+func httpClientForLegacyHubGenerationTest(
+	t *testing.T,
+	present bool,
+	email, workspaceID string,
+	listCalls, importCalls *atomic.Int32,
+) *http.Client {
+	t.Helper()
+	items := []map[string]any{}
+	if present {
+		items = append(items, map[string]any{
+			"id": 41, "name": "legacy-present", "email": email,
+			"workspace_id": workspaceID, "status": "active", "schedulable": true,
+		})
+	}
+	listPayload, err := json.Marshal(map[string]any{"data": map[string]any{
+		"items": items, "total": len(items), "pages": 1,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &http.Client{Transport: deliveryRaceRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		status := http.StatusBadRequest
+		body := []byte(`{"error":"unexpected request"}`)
+		switch {
+		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
+			listCalls.Add(1)
+			status = http.StatusOK
+			body = listPayload
+		case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
+			importCalls.Add(1)
+			status = http.StatusOK
+			body = []byte(`{"created":1,"updated":0,"failed":0}`)
+		}
+		return &http.Response{
+			StatusCode: status,
+			Status:     http.StatusText(status),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(string(body))),
+			Request:    request,
+		}, nil
+	})}
+}
+
+func insertLegacyPickupPushOperation(
+	t *testing.T,
+	fixture *deliveryRaceFixture,
+	config CustomerHubAdapterConfig,
+	delivery pickupSub2Delivery,
+	state string,
+) (operationID, key, legacyDigest string) {
+	t.Helper()
+	if len(delivery.Items) != 1 {
+		t.Fatalf("legacy fixture delivery items=%d, want 1", len(delivery.Items))
+	}
+	var err error
+	operationID, err = newSupplyID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := delivery.Items[0]
+	key = pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
+	legacyDigest = pickupPushLegacyRequestDigest(config, item)
+	if _, err := fixture.database.pool.Exec(fixture.ctx, `
+		INSERT INTO supply_adapter_operations(
+			id, hub_id, delivery_item_id, operation, idempotency_key, request_digest,
+			state, attempt, result_redacted, created_at, updated_at
+		) VALUES ($1,$2,$3,'import',$4,$5,$6,1,'{}'::jsonb,$7,$7)`,
+		operationID, config.InternalID, item.ID, key, legacyDigest, state, fixture.now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	return operationID, key, legacyDigest
+}
+
+func mustCustomerHubHTTPAdapter(t *testing.T, config CustomerHubAdapterConfig, client *http.Client) *CustomerHubHTTPAdapter {
+	t.Helper()
+	adapter, err := NewCustomerHubHTTPAdapter(config, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return adapter
 }
 
 func validDeliveryTestDatabaseURL(raw string) bool {
@@ -102,7 +217,7 @@ func newDeliveryRaceFixture(t *testing.T, suffix string, balanceFen int64) *deli
 		OrganizationName: "Delivery Race " + suffix,
 		Email:            suffix + "@delivery-race.example.test",
 		DisplayName:      "Delivery Race",
-		Password:         "correct-horse-battery-staple",
+		Password:         "integration-test-password-123",
 	}, now)
 	if err != nil {
 		store.Close()
@@ -493,11 +608,12 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 		var delivered, quarantined, takes, activeAllocations, deadBatches int
 		if err := fixture.database.pool.QueryRow(fixture.ctx, `
 			SELECT
-				(SELECT COUNT(*) FROM supply_units WHERE status = 'delivered'),
-				(SELECT COUNT(*) FROM supply_units WHERE status = 'quarantined'),
-				(SELECT COUNT(*) FROM customer_pickup_takes),
-				(SELECT COUNT(*) FROM supply_allocations WHERE state='active'),
-				(SELECT COUNT(*) FROM supply_delivery_batches WHERE state='dead')`,
+				(SELECT COUNT(*) FROM supply_units WHERE capability_code=$1 AND status = 'delivered'),
+				(SELECT COUNT(*) FROM supply_units WHERE capability_code=$1 AND status = 'quarantined'),
+				(SELECT COUNT(*) FROM customer_pickup_takes take JOIN customer_pickup_orders pickup ON pickup.id=take.pickup_order_id WHERE pickup.public_id=$2),
+				(SELECT COUNT(*) FROM supply_allocations allocation JOIN supply_delivery_items item ON item.id=allocation.delivery_item_id JOIN supply_delivery_batches batch ON batch.id=item.batch_id JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id WHERE pickup.public_id=$2 AND allocation.state='active'),
+				(SELECT COUNT(*) FROM supply_delivery_batches batch JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id WHERE pickup.public_id=$2 AND batch.state='dead')`,
+			fixture.product, order.PublicID,
 		).Scan(&delivered, &quarantined, &takes, &activeAllocations, &deadBatches); err != nil {
 			t.Fatal(err)
 		}
@@ -1092,9 +1208,13 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 		rotated := config
 		rotated.BaseURL = "https://replacement-generation.example.test"
 		rotated.APIKey = "key-two"
-		adapter.SetFailure(delivery.Items[0].ID, nil)
+		generationClient := httpClientForHubGenerationAbsentTest(t)
+		rotatedAdapter, err := NewCustomerHubHTTPAdapter(rotated, generationClient)
+		if err != nil {
+			t.Fatal(err)
+		}
 		second, err := fixture.repository.pushPickupOrderWithAdapter(
-			fixture.ctx, fixture.principal, order.PublicID, rotated, adapter, fixture.now.Add(3*time.Second),
+			fixture.ctx, fixture.principal, order.PublicID, rotated, rotatedAdapter, fixture.now.Add(3*time.Second),
 		)
 		if err != nil || second.State != "uncertain" {
 			t.Fatalf("rotated retry generation push=%#v err=%v", second, err)
@@ -1102,22 +1222,123 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 		if calls := adapter.CallCount(key); calls != 1 {
 			t.Fatalf("rotated retry reached external adapter: calls=%d", calls)
 		}
+		third, err := fixture.repository.pushPickupOrderWithAdapter(
+			fixture.ctx, fixture.principal, order.PublicID, rotated,
+			mustCustomerHubHTTPAdapter(t, rotated, generationClient), fixture.now.Add(4*time.Second),
+		)
+		if err != nil || third.State != "succeeded" {
+			t.Fatalf("verified absent generation retry=%#v err=%v", third, err)
+		}
 		if _, err := fixture.database.pool.Exec(fixture.ctx, `
 			UPDATE supply_adapter_operations
 			SET state='succeeded'
 			WHERE hub_id=$1 AND idempotency_key=$2`, config.InternalID, key); err != nil {
 			t.Fatal(err)
 		}
-		third, err := fixture.repository.pushPickupOrderWithAdapter(
-			fixture.ctx, fixture.principal, order.PublicID, rotated, adapter, fixture.now.Add(4*time.Second),
+		fourth, err := fixture.repository.pushPickupOrderWithAdapter(
+			fixture.ctx, fixture.principal, order.PublicID, rotated,
+			mustCustomerHubHTTPAdapter(t, rotated, generationClient), fixture.now.Add(5*time.Second),
 		)
-		if err != nil || third.State != "succeeded" {
-			t.Fatalf("rotated succeeded generation push=%#v err=%v", third, err)
+		if err != nil || fourth.State != "succeeded" {
+			t.Fatalf("rotated succeeded generation push=%#v err=%v", fourth, err)
 		}
 		if calls := adapter.CallCount(key); calls != 1 {
 			t.Fatalf("succeeded generation was pushed again: calls=%d", calls)
 		}
 	})
+
+	for _, present := range []bool{false, true} {
+		name := "absent"
+		if present {
+			name = "present"
+		}
+		t.Run("R-DELIV-17_legacy_hub_generation_"+name, func(t *testing.T) {
+			fixture := newDeliveryRaceFixture(t, "r17-legacy-"+name, 1000)
+			fixture.seed(t, 0, 1)
+			order, err := fixture.repository.CreatePickupOrder(
+				fixture.ctx, fixture.principal, fixture.product, 1,
+				"r17-legacy-"+name+"-order", fixture.now,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fixture.repository.TakePickupOrder(
+				fixture.ctx, fixture.principal, order.PublicID, fixture.now.Add(time.Second),
+			); err != nil {
+				t.Fatal(err)
+			}
+			delivery, err := fixture.repository.loadPickupSub2Delivery(
+				fixture.ctx, fixture.principal, order.PublicID, true, true,
+			)
+			if err != nil || len(delivery.Items) != 1 {
+				t.Fatalf("load legacy generation delivery=%#v err=%v", delivery, err)
+			}
+			hubID, err := newSupplyID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := CustomerHubAdapterConfig{
+				InternalID: hubID, HubID: "r17-legacy-" + name + "-hub", HubType: "sub2api",
+				BaseURL: "https://legacy-generation.example.test", APIKey: "rotated-key",
+				GroupIDs: []int{7}, AccountConcurrency: 1, UpdateExisting: true,
+			}
+			operationID, _, legacyDigest := insertLegacyPickupPushOperation(
+				t, fixture, config, delivery, string(supplyOperationRetryable),
+			)
+			var listCalls, importCalls atomic.Int32
+			client := httpClientForLegacyHubGenerationTest(
+				t, present, delivery.Items[0].Email, delivery.Items[0].WorkspaceID,
+				&listCalls, &importCalls,
+			)
+			adapter := mustCustomerHubHTTPAdapter(t, config, client)
+
+			first, err := fixture.repository.pushPickupOrderWithAdapter(
+				fixture.ctx, fixture.principal, order.PublicID, config, adapter,
+				fixture.now.Add(2*time.Second),
+			)
+			if err != nil || first.State != "uncertain" {
+				t.Fatalf("legacy first push=%#v err=%v, want uncertain", first, err)
+			}
+			if listCalls.Load() != 0 || importCalls.Load() != 0 {
+				t.Fatalf("legacy fail-closed reached hub: lists=%d imports=%d", listCalls.Load(), importCalls.Load())
+			}
+			var state, persistedDigest string
+			if err := fixture.database.pool.QueryRow(fixture.ctx, `
+				SELECT state, request_digest FROM supply_adapter_operations WHERE id=$1`,
+				operationID,
+			).Scan(&state, &persistedDigest); err != nil {
+				t.Fatal(err)
+			}
+			if state != string(supplyOperationUncertain) || persistedDigest != legacyDigest {
+				t.Fatalf("legacy first state/digest=%s/%s, want uncertain/original", state, persistedDigest)
+			}
+
+			second, err := fixture.repository.pushPickupOrderWithAdapter(
+				fixture.ctx, fixture.principal, order.PublicID, config,
+				mustCustomerHubHTTPAdapter(t, config, client), fixture.now.Add(3*time.Second),
+			)
+			if err != nil || second.State != "succeeded" {
+				t.Fatalf("legacy verified %s push=%#v err=%v", name, second, err)
+			}
+			currentDigest := pickupPushRequestDigest(config, delivery.Items[0])
+			if err := fixture.database.pool.QueryRow(fixture.ctx, `
+				SELECT state, request_digest FROM supply_adapter_operations WHERE id=$1`,
+				operationID,
+			).Scan(&state, &persistedDigest); err != nil {
+				t.Fatal(err)
+			}
+			if present {
+				if state != string(supplyOperationSucceeded) || persistedDigest != legacyDigest || importCalls.Load() != 0 {
+					t.Fatalf("legacy present state/digest/imports=%s/%s/%d, want succeeded/original/0", state, persistedDigest, importCalls.Load())
+				}
+			} else if state != string(supplyOperationSucceeded) || persistedDigest != currentDigest || importCalls.Load() != 1 {
+				t.Fatalf("legacy absent state/digest/imports=%s/%s/%d, want succeeded/current/1", state, persistedDigest, importCalls.Load())
+			}
+			if listCalls.Load() != 1 {
+				t.Fatalf("legacy %s verifier lists=%d, want 1", name, listCalls.Load())
+			}
+		})
+	}
 
 	t.Run("R-DELIV-04_and_R-DELIV-20_reserved_batch_recovers_after_restart", func(t *testing.T) {
 		fixture := newDeliveryRaceFixture(t, "r04-r20", 1000)

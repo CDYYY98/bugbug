@@ -42,30 +42,28 @@ func TestUncertainPickupReconcileOutcomeMatrix(t *testing.T) {
 	}
 }
 
-func TestUncertainPickupPushOpsAreReclaimable(t *testing.T) {
-	// Guard the claim switch contract: residual uncertain seats must be
-	// reclaimable on the next Push (reconcile may leave them uncertain when
-	// CPA list/verify fails). Succeeded stays skipped.
+func TestUncertainPickupPushOpsRequireReconciliation(t *testing.T) {
+	// Guard the claim switch contract: uncertain seats stay fail-closed until
+	// a provider-specific verifier proves the destination object is absent.
 	reclaimable := map[string]bool{
 		"succeeded": false,
-		"uncertain": true,
+		"uncertain": false,
 		"retryable": true,
 		"queued":    true,
 		"cancelled": false,
 		"running":   false, // only after lease expiry
 	}
 	for state, want := range reclaimable {
-		got := state == "uncertain" || state == "retryable" || state == "queued"
+		got := state == "retryable" || state == "queued"
 		if got != want {
 			t.Fatalf("state %q reclaimable=%v want %v", state, got, want)
 		}
 	}
 }
 
-func TestDigestFailClosedStillReclaimsRetryableUncertain(t *testing.T) {
+func TestDigestFailClosedOnlyReclaimsVerifiedRetryable(t *testing.T) {
 	// Compatibility still reports fail-closed on destination/payload rotation,
-	// but claim must reclaim retryable/uncertain (rewrite digest) instead of
-	// stranding seats in request_digest_changed forever.
+	// but claim may only reclaim retryable work. Uncertain remains fail-closed.
 	action := pickupPushGenerationCompatibility("uncertain", "old-digest", "new-digest", "legacy-miss")
 	if action != pickupPushGenerationFailClosed {
 		t.Fatalf("compatibility=%d, want fail-closed", action)

@@ -674,6 +674,8 @@ func TestHubAdapterProbePreservesQueryString(t *testing.T) {
 }
 
 func TestNormalizeHubBaseURLRejectsLocalTargets(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_ALLOW_INSECURE", "")
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "")
 	for _, raw := range []string{"https://localhost", "https://127.0.0.1:9443", "https://10.0.0.2", "https://[::1]"} {
 		if _, err := normalizeHubBaseURL(raw); err == nil {
 			t.Fatalf("accepted unsafe hub URL %s", raw)

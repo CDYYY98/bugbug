@@ -12,14 +12,22 @@ import (
 )
 
 var ErrPickupShelfStock = errors.New("selected shelf bucket lacks enough sellable inventory")
+var ErrPickupBudget = errors.New("pickup order exceeds authorized budget")
+var ErrAutoReplenishConfigChanged = errors.New("auto replenish configuration changed")
+
+type AutoReplenishOrderGuard struct {
+	RunID      string
+	RunVersion int64
+}
 
 type CreatePickupOrderInput struct {
-	ProductCode       string
-	Quantity          int
-	IdempotencyKey    string
-	ExpiryBucketStart *time.Time
-	Source            string
-	ImmediateSlotBuy  bool
+	ProductCode        string
+	Quantity           int
+	IdempotencyKey     string
+	ExpiryBucketStart  *time.Time
+	Source             string
+	ImmediateSlotBuy   bool
+	AutoReplenishGuard *AutoReplenishOrderGuard
 }
 
 func pickupOrderRequestHashEx(productCode string, quantity int, bucket *time.Time, source string) string {
@@ -128,6 +136,50 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		return CustomerPickupOrder{}, fmt.Errorf("load idempotent pickup: %w", err)
 	}
 
+	var guardedBudget int64
+	if input.AutoReplenishGuard != nil {
+		guard := input.AutoReplenishGuard
+		var runVersion int64
+		var runState, runProduct, runHubID, currentProduct, executionMode, currentHubID string
+		var runBudget, currentBudget int64
+		var enabled, runAutoPush, currentAutoPush, hubLivePush bool
+		var pickupOrderID *string
+		err := tx.QueryRow(ctx, `
+			SELECT run.run_version, run.state, run.product_code, run.hub_connection_id::text,
+			       run.max_budget_fen, run.auto_push_enabled, run.pickup_order_public_id,
+			       settings.enabled, settings.execution_mode, settings.product_code,
+			       COALESCE(settings.hub_connection_id::text, ''), settings.max_budget_fen,
+			       settings.auto_push_enabled, COALESCE(hub.live_push_enabled, FALSE)
+			FROM customer_auto_replenish_runs run
+			JOIN customer_auto_replenish_settings settings ON settings.organization_id=run.organization_id
+			LEFT JOIN customer_hub_connections hub ON hub.id=settings.hub_connection_id
+			WHERE run.id=$1 AND run.organization_id=$2
+			  AND settings.version=run.settings_version
+			FOR UPDATE OF run, settings`, guard.RunID, principal.OrganizationID).Scan(
+			&runVersion, &runState, &runProduct, &runHubID, &runBudget, &runAutoPush, &pickupOrderID,
+			&enabled, &executionMode, &currentProduct, &currentHubID, &currentBudget,
+			&currentAutoPush, &hubLivePush,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CustomerPickupOrder{}, ErrAutoReplenishConfigChanged
+		}
+		if err != nil {
+			return CustomerPickupOrder{}, fmt.Errorf("load auto-replenish order guard: %w", err)
+		}
+		if runVersion != guard.RunVersion || runState != "ordering" || pickupOrderID != nil {
+			return CustomerPickupOrder{}, ErrAutoReplenishConfigChanged
+		}
+		if !enabled || executionMode != "live" || !runAutoPush || !currentAutoPush || !hubLivePush ||
+			!strings.EqualFold(runProduct, productCode) || !strings.EqualFold(currentProduct, productCode) ||
+			runHubID == "" || runHubID != currentHubID {
+			return CustomerPickupOrder{}, ErrAutoReplenishConfigChanged
+		}
+		guardedBudget = runBudget
+		if currentBudget < guardedBudget {
+			guardedBudget = currentBudget
+		}
+	}
+
 	var productID, productName string
 	var catalogPrice int64
 	var billingBaseSeconds int
@@ -142,8 +194,14 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		orgRate = 1.0
 	}
 	unitPrice := agentDealUnitPriceFen(catalogPrice, orgRate)
-
-	total := unitPrice * int64(input.Quantity)
+	var total int64
+	if unitPrice > 0 && int64(input.Quantity) > (int64(^uint64(0)>>1)/unitPrice) {
+		return CustomerPickupOrder{}, ErrPickupBudget
+	}
+	total = unitPrice * int64(input.Quantity)
+	if input.AutoReplenishGuard != nil && (guardedBudget <= 0 || total > guardedBudget) {
+		return CustomerPickupOrder{}, ErrPickupBudget
+	}
 	var walletID string
 	var balance, held int64
 	if err := tx.QueryRow(ctx, `SELECT id, posted_balance_fen FROM customer_wallets WHERE organization_id = $1 FOR UPDATE`, principal.OrganizationID).Scan(&walletID, &balance); err != nil {

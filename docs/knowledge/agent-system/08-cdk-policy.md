@@ -4,9 +4,10 @@
 
 - `issuer_organization_id IS NULL`
 - Admin `CreateRedeemCodes` 继续造平台码
-- **仅** `is_top_agent=true` 的组织用户可兑
+- **仅** `is_top_agent=true` 的组织用户可兑（不要求 `parent IS NULL`）
 - 非顶级兑：拒绝，码保持 unused（R-CDK-01/07）
 - 鉴权看**兑入者**身份，不看谁复制了字符串
+- 收树后原顶级保留 `is_top_agent`，仍可兑平台码
 
 ## 代理自产码
 

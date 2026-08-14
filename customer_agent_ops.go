@@ -201,14 +201,21 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 	}
 	var meta AgentOrganizationPortalMeta
 	var defaultRate sql.NullFloat64
+	var parentUID sql.NullInt64
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT
-			COALESCE(rate::float8, 1),
-			COALESCE(is_top_agent, FALSE),
-			CASE WHEN invite_code_active THEN COALESCE(invite_code, '') ELSE '' END,
-			CASE WHEN invite_code_active THEN invite_default_rate::float8 ELSE NULL END
-		FROM customer_organizations
-		WHERE id=$1`, organizationID).Scan(&meta.Rate, &meta.IsTopAgent, &meta.InviteCode, &defaultRate)
+			COALESCE(org.uid, 0),
+			parent.uid,
+			COALESCE(org.rate::float8, 1),
+			COALESCE(org.is_top_agent, FALSE),
+			COALESCE(org.is_site_admin, FALSE),
+			COALESCE(org.allow_cross_topup, FALSE),
+			CASE WHEN org.invite_code_active THEN COALESCE(org.invite_code, '') ELSE '' END,
+			CASE WHEN org.invite_code_active THEN org.invite_default_rate::float8 ELSE NULL END
+		FROM customer_organizations org
+		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
+		WHERE org.id=$1`, organizationID).Scan(
+		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate)
 	if err != nil {
 		return AgentOrganizationPortalMeta{}, err
 	}
@@ -219,6 +226,7 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 		rate := defaultRate.Float64
 		meta.InviteDefaultRate = &rate
 	}
+	meta.ParentUid = parentUIDPointer(parentUID)
 	return meta, nil
 }
 
@@ -227,7 +235,8 @@ func (repository *CustomerRepository) ListDirectChildren(ctx context.Context, pr
 		return nil, errors.New("customer repository is not initialized")
 	}
 	rows, err := repository.database.pool.Query(ctx, `
-		SELECT org.public_id, org.display_name, COALESCE(u.login_normalized,''), org.rate::float8, org.is_top_agent,
+		SELECT org.uid, parent.uid, org.public_id, org.display_name, COALESCE(u.login_normalized,''),
+			org.rate::float8, org.is_top_agent, org.allow_cross_topup,
 			COALESCE(w.posted_balance_fen,0),
 			COALESCE(w.posted_balance_fen,0) - COALESCE((
 				SELECT SUM(CASE WHEN h.state IN ('held','uncertain') AND h.expires_at > $2
@@ -235,13 +244,14 @@ func (repository *CustomerRepository) ListDirectChildren(ctx context.Context, pr
 				FROM customer_wallet_holds h WHERE h.wallet_id = w.id
 			),0)
 		FROM customer_organizations org
+		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
 		LEFT JOIN LATERAL (
 			SELECT login_normalized FROM customer_users
 			WHERE organization_id = org.id AND role_code='customer_owner' ORDER BY created_at LIMIT 1
 		) u ON TRUE
 		LEFT JOIN customer_wallets w ON w.organization_id = org.id
 		WHERE org.parent_organization_id = $1 AND org.status='active'
-		ORDER BY org.created_at DESC`, principal.OrganizationID, now.UTC())
+		ORDER BY org.uid ASC, org.created_at DESC`, principal.OrganizationID, now.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -249,9 +259,11 @@ func (repository *CustomerRepository) ListDirectChildren(ctx context.Context, pr
 	out := make([]AgentChildSummary, 0)
 	for rows.Next() {
 		var child AgentChildSummary
-		if err := rows.Scan(&child.OrganizationPublic, &child.OrganizationName, &child.Account, &child.Rate, &child.IsTopAgent, &child.BalanceFen, &child.AvailableFen); err != nil {
+		var parentUID sql.NullInt64
+		if err := rows.Scan(&child.Uid, &parentUID, &child.OrganizationPublic, &child.OrganizationName, &child.Account, &child.Rate, &child.IsTopAgent, &child.AllowCrossTopup, &child.BalanceFen, &child.AvailableFen); err != nil {
 			return nil, err
 		}
+		child.ParentUid = parentUIDPointer(parentUID)
 		out = append(out, child)
 	}
 	return out, rows.Err()
@@ -294,15 +306,17 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	target, err := lookupAgentOrg(ctx, tx, childPublicID)
+	if err != nil {
+		return AgentTopupResult{}, err
+	}
 	var existingChildID string
 	var existingCredit, existingDebit int64
 	err = tx.QueryRow(ctx, `
 		SELECT child_organization_id::text, credit_fen, debit_fen FROM agent_topup_idempotency
 		WHERE organization_id=$1 AND idempotency_key=$2`, principal.OrganizationID, idempotencyKey).Scan(&existingChildID, &existingCredit, &existingDebit)
 	if err == nil {
-		var existingPublic string
-		_ = tx.QueryRow(ctx, `SELECT public_id FROM customer_organizations WHERE id=$1`, existingChildID).Scan(&existingPublic)
-		if existingPublic != childPublicID || existingCredit != creditFen {
+		if existingChildID != target.ID || existingCredit != creditFen {
 			return AgentTopupResult{}, ErrAgentIdempotencyConflict
 		}
 		if existingDebit != *expectedDebitFen {
@@ -316,7 +330,9 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 			return AgentTopupResult{}, err
 		}
 		return AgentTopupResult{
-			ChildOrganizationPublic: existingPublic,
+			ChildOrganizationPublic: target.PublicID,
+			Uid:                     target.UID,
+			Account:                 target.Account,
 			CreditFen:               existingCredit,
 			DebitFen:                existingDebit,
 			ParentAvailableFen:      parentPosted - parentHeld,
@@ -327,30 +343,26 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 		return AgentTopupResult{}, err
 	}
 
-	var childOrgID string
 	var childRate, parentRate float64
-	var parentID sql.NullString
 	if err := tx.QueryRow(ctx, `
 		SELECT rate::float8 FROM customer_organizations
 		WHERE id=$1 FOR SHARE`, principal.OrganizationID).Scan(&parentRate); err != nil {
 		return AgentTopupResult{}, err
 	}
-	if err := tx.QueryRow(ctx, `
-		SELECT id, rate::float8, parent_organization_id::text FROM customer_organizations
-		WHERE public_id=$1 AND status='active'
-		FOR SHARE`, childPublicID).Scan(&childOrgID, &childRate, &parentID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return AgentTopupResult{}, ErrAgentNotDirectChild
-		}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM customer_organizations WHERE id=$1 FOR SHARE`, target.ID); err != nil {
 		return AgentTopupResult{}, err
 	}
-	if childOrgID == principal.OrganizationID {
-		return AgentTopupResult{}, ErrAgentSelfTopup
+	_, payerAdmin, payerCross, err := loadPayerAgentFlags(ctx, tx, principal.OrganizationID)
+	if err != nil {
+		return AgentTopupResult{}, err
 	}
-	if !parentID.Valid || parentID.String != principal.OrganizationID {
-		return AgentTopupResult{}, ErrAgentNotDirectChild
+	cross, err := authorizeAgentTopup(principal.OrganizationID, payerAdmin, payerCross, target, childPublicID)
+	if err != nil {
+		return AgentTopupResult{}, err
 	}
-	if childRate < parentRate {
+	childOrgID := target.ID
+	childRate = target.Rate
+	if !cross && childRate < parentRate {
 		return AgentTopupResult{}, ErrAgentRateInvalid
 	}
 	debit := agentTopupDebitFen(creditFen, parentRate, childRate)
@@ -382,7 +394,7 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 	if err != nil {
 		return AgentTopupResult{}, err
 	}
-	note := fmt.Sprintf("agent_topup child=%s credit=%d", childPublicID, creditFen)
+	note := fmt.Sprintf("agent_topup uid=%d child=%s credit=%d cross=%t", target.UID, target.PublicID, creditFen, cross)
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_topup_debit',$3,$4,$5)`, debitLedger, parentWallet, -debit, note, now); err != nil {
 		return AgentTopupResult{}, err
 	}
@@ -399,11 +411,14 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 	}
 	repository.wakeBalanceBlockedAutoReplenish(ctx, childOrgID)
 	return AgentTopupResult{
-		ChildOrganizationPublic: childPublicID,
+		ChildOrganizationPublic: target.PublicID,
+		Uid:                     target.UID,
+		Account:                 target.Account,
 		CreditFen:               creditFen,
 		DebitFen:                debit,
 		ParentAvailableFen:      parentPosted - parentHeld - debit,
 		ChildAvailableFen:       childPosted - childHeld + creditFen,
+		Cross:                   cross,
 	}, nil
 }
 
@@ -570,11 +585,13 @@ func (repository *CustomerRepository) OpenAgentChild(ctx context.Context, princi
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerPrincipal{}, err
 	}
-	return CustomerPrincipal{
+	principalOut := CustomerPrincipal{
 		UserID: userID, OrganizationID: organizationID, OrganizationPublic: publicID, OrganizationName: orgName,
 		Account: login, Email: email, DisplayName: login, Role: "customer_owner", EmailVerified: true,
 		Rate: input.Rate, IsTopAgent: false,
-	}, nil
+	}
+	repository.attachAgentIdentity(ctx, &principalOut)
+	return principalOut, nil
 }
 
 func (repository *CustomerRepository) SetOwnInviteCode(ctx context.Context, principal CustomerPrincipal, defaultRate float64, rotate bool, now time.Time) (string, float64, error) {
@@ -768,7 +785,7 @@ func (repository *CustomerRepository) AdminSetTopAgent(ctx context.Context, acto
 		UPDATE customer_organizations SET is_top_agent=$2, updated_at=$3
 		WHERE public_id=$1`
 	if isTop {
-		query += ` AND rate=1.0 AND parent_organization_id IS NULL`
+		query += ` AND rate=1.0`
 	}
 	tag, err := repository.database.pool.Exec(ctx, query, organizationPublicID, isTop, now.UTC())
 	if err != nil {
@@ -785,31 +802,39 @@ func (repository *CustomerRepository) PreviewAgentTopup(ctx context.Context, pri
 	if err := assertAgentCreditFen(creditFen); err != nil {
 		return AgentTopupPreview{}, err
 	}
-	var childRate, parentRate float64
-	var parentID sql.NullString
-	var childOrgID string
-	if err := repository.database.pool.QueryRow(ctx, `
-		SELECT id, rate::float8, parent_organization_id::text FROM customer_organizations
-		WHERE public_id=$1 AND status='active'`, strings.TrimSpace(childPublicID)).Scan(&childOrgID, &childRate, &parentID); err != nil {
-		return AgentTopupPreview{}, ErrAgentNotDirectChild
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return AgentTopupPreview{}, errors.New("customer repository is not initialized")
 	}
-	if !parentID.Valid || parentID.String != principal.OrganizationID {
-		return AgentTopupPreview{}, ErrAgentNotDirectChild
+	target, err := lookupAgentOrg(ctx, repository.database.pool, childPublicID)
+	if err != nil {
+		return AgentTopupPreview{}, err
 	}
+	_, payerAdmin, payerCross, err := loadPayerAgentFlags(ctx, repository.database.pool, principal.OrganizationID)
+	if err != nil {
+		return AgentTopupPreview{}, err
+	}
+	cross, err := authorizeAgentTopup(principal.OrganizationID, payerAdmin, payerCross, target, childPublicID)
+	if err != nil {
+		return AgentTopupPreview{}, err
+	}
+	var parentRate float64
 	if err := repository.database.pool.QueryRow(ctx, `SELECT rate::float8 FROM customer_organizations WHERE id=$1`, principal.OrganizationID).Scan(&parentRate); err != nil {
 		return AgentTopupPreview{}, err
 	}
-	if childRate < parentRate {
+	if !cross && target.Rate < parentRate {
 		return AgentTopupPreview{}, ErrAgentRateInvalid
 	}
-	debit := agentTopupDebitFen(creditFen, parentRate, childRate)
+	debit := agentTopupDebitFen(creditFen, parentRate, target.Rate)
 	return AgentTopupPreview{
-		ChildOrganizationPublic: strings.TrimSpace(childPublicID),
+		ChildOrganizationPublic: target.PublicID,
+		Uid:                     target.UID,
+		Account:                 target.Account,
 		CreditFen:               creditFen,
 		DebitFen:                debit,
 		ParentRate:              parentRate,
-		ChildRate:               childRate,
+		ChildRate:               target.Rate,
 		EstimatedSpreadFen:      creditFen - debit,
+		Cross:                   cross,
 	}, nil
 }
 
@@ -852,15 +877,18 @@ func (repository *CustomerRepository) inspectChildRateChange(ctx context.Context
 		return agentRateChangeState{}, err
 	}
 
-	var childID string
-	var parentID sql.NullString
-	var currentRate float64
-	var isTop bool
-	if err := tx.QueryRow(ctx, `
-		SELECT id, parent_organization_id::text, rate::float8, is_top_agent
-		FROM customer_organizations
-		WHERE public_id=$1 AND status='active'`+lockClause, strings.TrimSpace(childPublicID)).Scan(&childID, &parentID, &currentRate, &isTop); err != nil {
-		return agentRateChangeState{}, ErrAgentNotDirectChild
+	target, lookupErr := lookupAgentOrg(ctx, tx, childPublicID)
+	if lookupErr != nil {
+		return agentRateChangeState{}, lookupErr
+	}
+	childID := target.ID
+	parentID := target.ParentID
+	currentRate := target.Rate
+	isTop := target.IsTop
+	if lock {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM customer_organizations WHERE id=$1 FOR UPDATE`, childID); err != nil {
+			return agentRateChangeState{}, err
+		}
 	}
 	if isTop || !parentID.Valid || parentID.String != principal.OrganizationID {
 		return agentRateChangeState{}, ErrAgentNotDirectChild
@@ -933,7 +961,8 @@ func (repository *CustomerRepository) inspectChildRateChange(ctx context.Context
 		}
 	}
 	preview := AgentRateChangePreview{
-		ChildOrganizationPublic: strings.TrimSpace(childPublicID),
+		ChildOrganizationPublic: target.PublicID,
+		Uid:                     target.UID,
 		CurrentRate:             currentRate,
 		NewRate:                 newRate,
 		PostedFen:               posted,
@@ -975,7 +1004,7 @@ func (repository *CustomerRepository) CommitChildRateChange(ctx context.Context,
 	if !agentSystemEnabled() {
 		return AgentRateChangeResult{}, ErrAgentDisabled
 	}
-	input.ChildOrganizationPublic = strings.TrimSpace(input.ChildOrganizationPublic)
+	input.ChildOrganizationPublic = agentTargetKey(input.Uid, input.ChildOrganizationPublic)
 	input.IdempotencyKey = strings.TrimSpace(input.IdempotencyKey)
 	if input.ChildOrganizationPublic == "" || len(input.IdempotencyKey) < 8 || len(input.IdempotencyKey) > 128 {
 		return AgentRateChangeResult{}, ErrAgentRateInvalid
@@ -1009,8 +1038,12 @@ func (repository *CustomerRepository) CommitChildRateChange(ctx context.Context,
 		&existing.ChildOrganizationPublic, &existingTarget, &existing.OldRate, &existing.NewRate,
 		&existing.OldAvailableFen, &existing.NewAvailableFen, &existing.BurnedFen)
 	if err == nil {
-		expectedChild = input.ChildOrganizationPublic
-		if existing.ChildOrganizationPublic != expectedChild ||
+		resolved, lookupErr := lookupAgentOrg(ctx, tx, input.ChildOrganizationPublic)
+		if lookupErr != nil {
+			return AgentRateChangeResult{}, lookupErr
+		}
+		expectedChild = resolved.ID
+		if existingTarget != expectedChild ||
 			rateToMicros(existing.NewRate) != rateToMicros(input.NewRate) {
 			return AgentRateChangeResult{}, ErrAgentIdempotencyConflict
 		}
@@ -1043,7 +1076,7 @@ func (repository *CustomerRepository) CommitChildRateChange(ctx context.Context,
 	}
 
 	result := AgentRateChangeResult{
-		ChildOrganizationPublic: input.ChildOrganizationPublic,
+		ChildOrganizationPublic: state.preview.ChildOrganizationPublic,
 		OldRate:                 state.preview.CurrentRate,
 		NewRate:                 input.NewRate,
 		OldAvailableFen:         state.preview.AvailableFen,
@@ -1139,13 +1172,18 @@ func (repository *CustomerRepository) ResetChildPassword(ctx context.Context, pr
 
 	var childOrgID, ownerUserID string
 	var parentID sql.NullString
+	target, lookupErr := lookupAgentOrg(ctx, tx, childPublicID)
+	if lookupErr != nil {
+		return "", lookupErr
+	}
+	childOrgID = target.ID
+	parentID = target.ParentID
 	if err := tx.QueryRow(ctx, `
-		SELECT org.id, org.parent_organization_id::text, u.id
-		FROM customer_organizations org
-		JOIN customer_users u ON u.organization_id = org.id AND u.role_code='customer_owner'
-		WHERE org.public_id=$1 AND org.status='active'
+		SELECT u.id
+		FROM customer_users u
+		WHERE u.organization_id=$1 AND u.role_code='customer_owner'
 		ORDER BY u.created_at ASC
-		LIMIT 1`, childPublicID).Scan(&childOrgID, &parentID, &ownerUserID); err != nil {
+		LIMIT 1`, childOrgID).Scan(&ownerUserID); err != nil {
 		return "", ErrAgentNotDirectChild
 	}
 	if childOrgID == principal.OrganizationID {

@@ -260,6 +260,7 @@ func (repository *CustomerRepository) PrincipalFromAPIToken(ctx context.Context,
 	if _, err := repository.database.pool.Exec(ctx, `UPDATE customer_api_credentials SET last_used_at = $2 WHERE id = $1`, credentialID, now); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("touch api credential: %w", err)
 	}
+	repository.attachAgentIdentity(ctx, &principal)
 	return principal, nil
 }
 

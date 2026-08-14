@@ -20,13 +20,13 @@ debit_fen = halfUp(M * parent.rate / child.rate)
 同一事务：
 
 1. `FOR UPDATE` 双方钱包（建议按 org id 排序锁，防死锁）
-2. 校验直属、`child.rate >= parent.rate`、幂等键
-3. `available(parent) >= debit`
-4. parent `posted -= debit`，ledger `agent_topup_debit`（amount 负）
-5. child `posted += M`，ledger `agent_topup_credit`（amount 正）
-6. 可选关联 `agent_topup_id` / note 含双方 public_id
+2. 直属始终允许；跨户需 `allow_cross_topup` 或前台站长，且请求只认 uid。跨户不校验树边，也不要求 `target.rate >= payer.rate`
+3. `available(payer) >= debit`
+4. payer `posted -= debit`，ledger `agent_topup_debit`（amount 负）
+5. target `posted += M`，ledger `agent_topup_credit`（amount 正）
+6. note / 审计带 uid、是否跨户、双方费率；幂等键仍是 `(付款组织, key)`
 
-购买力：`debit/parent.rate ≈ M/child.rate`（允许 1 fen ε）。
+购买力：`debit/payer.rate ≈ M/target.rate`（允许 1 fen ε）。跨户不走路经，1001 不抽成。
 
 ## 手动开户
 

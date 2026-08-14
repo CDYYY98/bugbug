@@ -33,6 +33,9 @@ var (
 	ErrAgentTopupExpectedConflict = errors.New("agent topup expected debit conflict")
 	ErrAgentCDKRateInversion      = errors.New("agent CDK is missing issuer rate snapshot")
 	ErrAgentCDKCreditTooSmall     = errors.New("agent CDK credit is less than one fen after rate conversion")
+	ErrAgentCrossTopupForbidden   = errors.New("cross-account topup is not allowed")
+	ErrAgentSiteAdminRequired     = errors.New("site admin permission required")
+	ErrAgentReparentInvalid       = errors.New("agent reparent is invalid")
 )
 
 type AgentRateTier struct {
@@ -47,6 +50,8 @@ type AgentRateTier struct {
 }
 
 type AgentChildSummary struct {
+	Uid                int64   `json:"uid"`
+	ParentUid          *int64  `json:"parent_uid"`
 	OrganizationPublic string  `json:"organization_id"`
 	OrganizationName   string  `json:"organization_name"`
 	Account            string  `json:"account"`
@@ -54,11 +59,16 @@ type AgentChildSummary struct {
 	BalanceFen         int64   `json:"balance_fen"`
 	AvailableFen       int64   `json:"available_fen"`
 	IsTopAgent         bool    `json:"is_top_agent"`
+	AllowCrossTopup    bool    `json:"allow_cross_topup"`
 }
 
 type AgentOrganizationPortalMeta struct {
+	Uid               int64    `json:"uid"`
+	ParentUid         *int64   `json:"parent_uid,omitempty"`
 	Rate              float64  `json:"rate"`
 	IsTopAgent        bool     `json:"is_top_agent"`
+	IsSiteAdmin       bool     `json:"is_site_admin"`
+	AllowCrossTopup   bool     `json:"allow_cross_topup"`
 	InviteCode        string   `json:"invite_code"`
 	InviteDefaultRate *float64 `json:"invite_default_rate"`
 }
@@ -70,23 +80,30 @@ type CustomerAgentChildrenResponse struct {
 
 type AgentTopupResult struct {
 	ChildOrganizationPublic string `json:"child_organization_id"`
+	Uid                     int64  `json:"uid"`
+	Account                 string `json:"account"`
 	CreditFen               int64  `json:"credit_fen"`
 	DebitFen                int64  `json:"debit_fen"`
 	ParentAvailableFen      int64  `json:"parent_available_fen"`
 	ChildAvailableFen       int64  `json:"child_available_fen"`
+	Cross                   bool   `json:"cross"`
 }
 
 type AgentTopupPreview struct {
 	ChildOrganizationPublic string  `json:"child_organization_id"`
+	Uid                     int64   `json:"uid"`
+	Account                 string  `json:"account"`
 	CreditFen               int64   `json:"credit_fen"`
 	DebitFen                int64   `json:"debit_fen"`
 	ParentRate              float64 `json:"parent_rate"`
 	ChildRate               float64 `json:"child_rate"`
 	EstimatedSpreadFen      int64   `json:"estimated_spread_fen"`
+	Cross                   bool    `json:"cross"`
 }
 
 type AgentRateChangePreview struct {
 	ChildOrganizationPublic string     `json:"child_organization_id"`
+	Uid                     int64      `json:"uid"`
 	CurrentRate             float64    `json:"current_rate"`
 	NewRate                 float64    `json:"new_rate"`
 	PostedFen               int64      `json:"posted_fen"`
@@ -101,6 +118,7 @@ type AgentRateChangePreview struct {
 }
 
 type AgentRateChangeInput struct {
+	Uid                     *int64  `json:"uid"`
 	ChildOrganizationPublic string  `json:"child_organization_id"`
 	NewRate                 float64 `json:"new_rate"`
 	ExpectedRate            float64 `json:"expected_rate"`
@@ -227,14 +245,30 @@ func (repository *CustomerRepository) resolveInviteCode(ctx context.Context, tx 
 		if rateToMicros(defaultRate) != agentMinimumRateMicros {
 			return inviteResolution{}, ErrAgentRateInvalid
 		}
-		return inviteResolution{
+		var rootID string
+		var rootRate float64
+		rootErr := tx.QueryRow(ctx, `
+			SELECT id::text, rate::float8
+			FROM customer_organizations
+			WHERE is_site_admin AND status='active'
+			ORDER BY uid
+			LIMIT 1`).Scan(&rootID, &rootRate)
+		if rootErr != nil && !errors.Is(rootErr, pgx.ErrNoRows) {
+			return inviteResolution{}, fmt.Errorf("lookup site admin root: %w", rootErr)
+		}
+		resolution := inviteResolution{
 			SourceKind:       "platform",
 			PlatformInviteID: platformID,
 			Rate:             defaultRate,
 			IsTopAgent:       true,
 			InviteCode:       code,
 			ParentRate:       0,
-		}, nil
+		}
+		if rootID != "" {
+			resolution.ParentOrganizationID = rootID
+			resolution.ParentRate = rootRate
+		}
+		return resolution, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return inviteResolution{}, fmt.Errorf("lookup platform invite: %w", err)

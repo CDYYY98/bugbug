@@ -44,6 +44,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"043_hub_account_priority.sql",
 		"044_hub_monitor_group.sql",
 		"045_customer_credential_recoveries.sql",
+		"046_agent_uid_site_admin.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

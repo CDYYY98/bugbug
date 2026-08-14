@@ -409,11 +409,13 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("commit customer registration: %w", err)
 	}
-	return CustomerPrincipal{
+	principal := CustomerPrincipal{
 		UserID: userID, OrganizationID: organizationID, OrganizationPublic: publicID, OrganizationName: organizationName,
 		Account: login, Email: normalizedEmail, DisplayName: login, Role: "customer_owner", EmailVerified: true,
 		Rate: rate, IsTopAgent: isTop,
-	}, nil
+	}
+	repository.attachAgentIdentity(ctx, &principal)
+	return principal, nil
 }
 
 func (repository *CustomerRepository) ResetPasswordWithEmailOTP(ctx context.Context, email, password, verifyCode string, now time.Time) (CustomerPrincipal, string, error) {

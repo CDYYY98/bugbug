@@ -158,9 +158,13 @@ func mustCreateAgentOrg(t *testing.T, repo *CustomerRepository, login string, ra
 		VALUES ($1,$2,'CNY',$3,$4,$4)`, walletID, orgID, balance, now); err != nil {
 		t.Fatal(err)
 	}
+	var uid int64
+	if err := repo.database.pool.QueryRow(ctx, `SELECT uid FROM customer_organizations WHERE id=$1`, orgID).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
 	return CustomerPrincipal{
 		UserID: userID, OrganizationID: orgID, OrganizationPublic: publicID, OrganizationName: login,
 		Account: login, Email: email, DisplayName: login, Role: "customer_owner", EmailVerified: true,
-		Rate: rate, IsTopAgent: isTop,
+		Rate: rate, IsTopAgent: isTop, Uid: uid,
 	}
 }

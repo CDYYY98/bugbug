@@ -6,9 +6,12 @@
 
 | 列 | 类型语义 |
 |----|----------|
-| `parent_organization_id` | NULL=无上级（仅迁移存量或平台种子）；新注册必有上级（admin 种子组织或邀请人） |
+| `uid` | BIGINT UNIQUE，从 1001 起；客户面主身份 |
+| `parent_organization_id` | NULL=唯一树根（前台站长）；新注册必有上级 |
 | `rate` | NUMERIC，严格命中 `1.0,1.2,...,3.0`；对应售价乘数 |
-| `is_top_agent` | BOOL；admin 种子邀请码注册为 true；顶级必须 `rate=1.0` 且 parent=NULL |
+| `is_top_agent` | BOOL；能兑平台码；必须 `rate=1.0`，允许挂在树根下 |
+| `is_site_admin` | BOOL；前台站长，不外授 |
+| `allow_cross_topup` | BOOL；可按 uid 跨户费率差充值 |
 | `invite_code` | TEXT UNIQUE NULL；开通后可填 |
 | `invite_default_rate` | NUMERIC NULL；邀请注册写入新户 rate；未设置则码不可用于注册 |
 | `invite_code_active` | BOOL；轮换时旧码失效 |

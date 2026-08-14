@@ -55,6 +55,7 @@ type credentialRepushJob struct {
 	Fingerprint    string
 	HubAccountID   string
 	AttemptCount   int
+	LeaseToken     string
 	Email          string
 	WorkspaceID    string
 	SecretRef      string
@@ -175,6 +176,7 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 				    verify_state='none',
 				    last_error='superseded by newer fingerprint',
 				    lease_until=NULL,
+				    lease_token=NULL,
 				    completed_at=$5,
 				    updated_at=$5
 				WHERE identity_id=$1::uuid
@@ -220,7 +222,7 @@ func (repository *CustomerRepository) ProcessCredentialRepushRound(ctx context.C
 	if !customerHubLiveAllowed() {
 		_, err := repository.database.pool.Exec(ctx, `
 			UPDATE customer_hub_credential_repush
-			SET state='deferred', lease_until=NULL, updated_at=$1,
+			SET state='deferred', lease_until=NULL, lease_token=NULL, updated_at=$1,
 			    last_error='live hub push gate disabled',
 			    next_attempt_at=$1
 			WHERE state IN ('queued', 'retryable', 'applying')
@@ -288,6 +290,7 @@ func (repository *CustomerRepository) deferIneligibleCredentialRepushJobs(ctx co
 		SET state='deferred',
 		    verify_state='none',
 		    lease_until=NULL,
+		    lease_token=NULL,
 		    last_error='customer live push or auto-repush gates closed',
 		    next_attempt_at=$1 + INTERVAL '5 minutes',
 		    updated_at=$1
@@ -324,6 +327,7 @@ func (repository *CustomerRepository) skipStaleCredentialRepushJobs(ctx context.
 		    verify_state='none',
 		    last_error='stale warranty or superseded fingerprint',
 		    lease_until=NULL,
+		    lease_token=NULL,
 		    completed_at=$1,
 		    updated_at=$1
 		WHERE job.state IN ('queued', 'retryable', 'deferred', 'applying')
@@ -363,6 +367,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		    verify_state='none',
 		    last_error='superseded or active credential revoked',
 		    lease_until=NULL,
+		    lease_token=NULL,
 		    completed_at=$1,
 		    updated_at=$1
 		WHERE job.state='applying'
@@ -466,14 +471,21 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for _, job := range jobs {
+	for index := range jobs {
+		leaseToken, err := newSupplyID()
+		if err != nil {
+			return nil, err
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE customer_hub_credential_repush
 			SET state='applying', attempt_count=attempt_count+1,
-			    lease_until=$2, updated_at=$1, last_error=''
-			WHERE id=$3::uuid`, now, now.Add(credentialRepushLease), job.ID); err != nil {
+			    lease_until=$2, lease_token=$4::uuid, updated_at=$1, last_error=''
+			WHERE id=$3::uuid`,
+			now, now.Add(credentialRepushLease), jobs[index].ID, leaseToken); err != nil {
 			return nil, err
 		}
+		jobs[index].LeaseToken = leaseToken
+		jobs[index].AttemptCount++
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
@@ -974,20 +986,25 @@ func (repository *CustomerRepository) commitCredentialRepushSuccess(
 		return err
 	}
 	if !strings.EqualFold(strings.TrimSpace(currentFP), strings.TrimSpace(job.Fingerprint)) {
-		_, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			UPDATE customer_hub_credential_repush
 			SET state='skipped',
 			    verify_state='none',
 			    hub_account_id=COALESCE(NULLIF($2,''), hub_account_id),
 			    last_error='superseded by newer fingerprint',
 			    lease_until=NULL,
+			    lease_token=NULL,
 			    completed_at=$3,
 			    updated_at=$3
 			WHERE id=$1::uuid
-			  AND state='applying'`,
-			job.ID, hubAccountID, now.UTC())
+			  AND state='applying'
+			  AND lease_token=$4::uuid`,
+			job.ID, hubAccountID, now.UTC(), job.LeaseToken)
 		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("credential repush %s lease was superseded", job.ID)
 		}
 		return tx.Commit(ctx)
 	}
@@ -1007,6 +1024,7 @@ func (repository *CustomerRepository) commitCredentialRepushSuccess(
 			    updated_at=$4,
 			    version=version+1
 			WHERE warranty.id=$1::uuid
+			  AND (warranty.lease_token IS NULL OR warranty.lease_until <= $4)
 			  AND EXISTS (
 			        SELECT 1
 			        FROM supply_identities identity
@@ -1022,7 +1040,7 @@ func (repository *CustomerRepository) commitCredentialRepushSuccess(
 		}
 	}
 
-	_, err = tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE customer_hub_credential_repush
 		SET state='succeeded',
 		    verify_state=$2,
@@ -1030,12 +1048,25 @@ func (repository *CustomerRepository) commitCredentialRepushSuccess(
 		    last_error='',
 		    next_attempt_at=$4,
 		    lease_until=NULL,
+		    lease_token=NULL,
 		    completed_at=$4,
 		    updated_at=$4
 		WHERE id=$1::uuid
-		  AND state='applying'`,
-		job.ID, verifyState, hubAccountID, now.UTC())
+		  AND state='applying'
+		  AND lease_token=$5::uuid`,
+		job.ID, verifyState, hubAccountID, now.UTC(), job.LeaseToken)
 	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("credential repush %s lost its applying lease", job.ID)
+	}
+	reauthKey := "credential:" + job.DeliveryItemID + ":" + job.Fingerprint
+	repushKey := "repush:" + job.DeliveryItemID + ":" + job.HubID + ":" + job.Fingerprint
+	if err := recordOrderAftercareEvent(ctx, tx, job.DeliveryItemID, job.HubID, "reauth_succeeded", reauthKey, now); err != nil {
+		return err
+	}
+	if err := recordOrderAftercareEvent(ctx, tx, job.DeliveryItemID, job.HubID, "repush_succeeded", repushKey, now); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -1052,7 +1083,7 @@ func (repository *CustomerRepository) finishCredentialRepush(
 		message = message[:500]
 	}
 	if state == "succeeded" || state == "failed" || state == "skipped" {
-		_, err := repository.database.pool.Exec(ctx, `
+		tag, err := repository.database.pool.Exec(ctx, `
 			UPDATE customer_hub_credential_repush
 			SET state=$2,
 			    verify_state=$3,
@@ -1060,14 +1091,19 @@ func (repository *CustomerRepository) finishCredentialRepush(
 			    last_error=$5,
 			    next_attempt_at=$6,
 			    lease_until=NULL,
+			    lease_token=NULL,
 			    updated_at=$7,
 			    completed_at=$7
 			WHERE id=$1::uuid
-			  AND state='applying'`,
-			job.ID, state, verifyState, hubAccountID, message, nextAttempt.UTC(), now.UTC())
+			  AND state='applying'
+			  AND lease_token=$8::uuid`,
+			job.ID, state, verifyState, hubAccountID, message, nextAttempt.UTC(), now.UTC(), job.LeaseToken)
+		if err == nil && tag.RowsAffected() != 1 {
+			return fmt.Errorf("credential repush %s lease was superseded", job.ID)
+		}
 		return err
 	}
-	_, err := repository.database.pool.Exec(ctx, `
+	tag, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_hub_credential_repush
 		SET state=$2,
 		    verify_state=$3,
@@ -1075,11 +1111,16 @@ func (repository *CustomerRepository) finishCredentialRepush(
 		    last_error=$5,
 		    next_attempt_at=$6,
 		    lease_until=NULL,
+		    lease_token=NULL,
 		    updated_at=$7,
 		    completed_at=NULL
 		WHERE id=$1::uuid
-		  AND state='applying'`,
-		job.ID, state, verifyState, hubAccountID, message, nextAttempt.UTC(), now.UTC())
+		  AND state='applying'
+		  AND lease_token=$8::uuid`,
+		job.ID, state, verifyState, hubAccountID, message, nextAttempt.UTC(), now.UTC(), job.LeaseToken)
+	if err == nil && tag.RowsAffected() != 1 {
+		return fmt.Errorf("credential repush %s lease was superseded", job.ID)
+	}
 	return err
 }
 

@@ -50,24 +50,11 @@ func (repository *CustomerRepository) ListPickupOrders(ctx context.Context, prin
 	cursorTime, cursorID, hasCursor := parseCreatedCursor(cursor)
 	args := []any{principal.OrganizationID, limit + 1}
 	query := `
-		SELECT pickup.public_id, product.code, product.name, pickup.quantity, pickup.quoted_total_fen, pickup.state,
+		SELECT pickup.id::text, pickup.public_id, product.code, product.name, pickup.quantity, pickup.quoted_total_fen, pickup.state,
 			pickup.requested_by_user_id, pickup.created_at, pickup.reservation_expires_at,
 			pickup.charged_fen, pickup.released_fen, pickup.completed_at,
 			COALESCE(pickup.source, 'manual'), COALESCE(pickup.delivered_quantity, 0),
-			COALESCE(pickup.outstanding_quantity, pickup.quantity), pickup.expiry_bucket_start,
-			COALESCE((
-				SELECT CASE
-					WHEN count(*) = 0 THEN ''
-					WHEN count(*) FILTER (WHERE operation.state = 'succeeded') = count(*) THEN 'succeeded'
-					WHEN count(*) FILTER (WHERE operation.state IN ('uncertain','running','queued')) > 0 THEN 'uncertain'
-					WHEN count(*) FILTER (WHERE operation.state = 'retryable') > 0 THEN 'retryable'
-					ELSE ''
-				END
-				FROM supply_adapter_operations operation
-				JOIN supply_delivery_items item ON item.id = operation.delivery_item_id
-				JOIN supply_delivery_batches batch ON batch.id = item.batch_id
-				WHERE batch.commerce_order_id = pickup.id AND operation.operation = 'import'
-			), '')
+			COALESCE(pickup.outstanding_quantity, pickup.quantity), pickup.expiry_bucket_start
 		FROM customer_pickup_orders pickup
 		JOIN customer_products product ON product.id = pickup.product_id
 		WHERE pickup.organization_id = $1`
@@ -87,9 +74,9 @@ func (repository *CustomerRepository) ListPickupOrders(ctx context.Context, prin
 	for rows.Next() {
 		var order CustomerPickupOrder
 		var charged, released int64
-		if err := rows.Scan(&order.PublicID, &order.ProductCode, &order.ProductName, &order.Quantity, &order.QuotedTotalFen, &order.State,
+		if err := rows.Scan(&order.InternalID, &order.PublicID, &order.ProductCode, &order.ProductName, &order.Quantity, &order.QuotedTotalFen, &order.State,
 			&order.RequestedBy, &order.CreatedAt, &order.ReservationExpiresAt, &charged, &released, &order.CompletedAt,
-			&order.Source, &order.DeliveredQuantity, &order.OutstandingQuantity, &order.ExpiryBucketStart, &order.HubPushState); err != nil {
+			&order.Source, &order.DeliveredQuantity, &order.OutstandingQuantity, &order.ExpiryBucketStart); err != nil {
 			return CustomerPage[CustomerPickupOrder]{}, fmt.Errorf("scan pickup order: %w", err)
 		}
 		order.ChargedFen = charged
@@ -97,6 +84,9 @@ func (repository *CustomerRepository) ListPickupOrders(ctx context.Context, prin
 		orders = append(orders, order)
 	}
 	if err := rows.Err(); err != nil {
+		return CustomerPage[CustomerPickupOrder]{}, err
+	}
+	if err := repository.hydratePickupOrderStatus(ctx, orders); err != nil {
 		return CustomerPage[CustomerPickupOrder]{}, err
 	}
 	page := CustomerPage[CustomerPickupOrder]{Items: orders, Limit: limit}

@@ -337,17 +337,13 @@ func (s *Server) customerPushPickupOrder(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	order, err := s.customers.PickupOrder(r.Context(), principal, r.PathValue("id"))
+	_, err := s.customers.PickupOrder(r.Context(), principal, r.PathValue("id"))
 	if errors.Is(err, ErrPickupNotFound) {
 		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
 		return
 	}
 	if err != nil {
 		writeError(w, errors.New("订单数据暂不可用"), http.StatusServiceUnavailable)
-		return
-	}
-	if order.Source != pickupSourceAutoReplenish {
-		writeError(w, errors.New("手动订单仅支持下载，不自动推送 Hub"), http.StatusForbidden)
 		return
 	}
 	var request struct {

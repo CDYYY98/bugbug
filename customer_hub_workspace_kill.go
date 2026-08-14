@@ -247,6 +247,7 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 		    verify_state='none',
 		    last_error=$3,
 		    lease_until=NULL,
+		    lease_token=NULL,
 		    completed_at=$4,
 		    updated_at=$4
 		FROM customer_delivery_warranties warranty

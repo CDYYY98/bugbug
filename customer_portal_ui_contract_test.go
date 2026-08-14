@@ -68,6 +68,15 @@ func TestCustomerPasswordFormsUseUnifiedCustomerBoundary(t *testing.T) {
 		`maxlength="72"`,
 		`8–72 个 UTF-8 字节`,
 		`validateCustomerPasswordInput`,
+		`validateCustomerUsernameInput`,
+		`validateCustomerLoginAccount`,
+		`applyAuthError`,
+		`不能用中文`,
+		`id="reset-form"`,
+		`id="show-reset"`,
+		`忘记密码`,
+		`/api/customer/auth/reset-password`,
+		`sendAuthOTP($('#reset-form'),'reset'`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("customer password UI missing %q", fragment)
@@ -85,6 +94,9 @@ func TestCustomerPasswordFormsUseUnifiedCustomerBoundary(t *testing.T) {
 	}
 	if !strings.Contains(admin, `新密码（≥10）`) {
 		t.Fatal("high-privilege Admin operator password rule was unexpectedly relaxed")
+	}
+	if strings.Contains(page, "注册信息无效") {
+		t.Fatal("customer portal still shows a generic registration error")
 	}
 }
 

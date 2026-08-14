@@ -17,13 +17,22 @@ import (
 )
 
 const (
-	customerSessionLifetime = time.Hour
-	customerSessionIdle     = 15 * time.Minute
+	// Logout is the only session expiry. Cookie/browser caps may still drop
+	// the token, but the server will not idle-kick or hour-kick a live login.
+	customerSessionLifetime = 10 * 365 * 24 * time.Hour
+	customerSessionIdle     = customerSessionLifetime
 )
 
 var (
-	ErrCustomerUnauthenticated = errors.New("customer session is invalid")
-	ErrCustomerCredentials     = errors.New("customer credentials are invalid")
+	ErrCustomerUnauthenticated  = errors.New("customer session is invalid")
+	ErrCustomerCredentials      = errors.New("customer credentials are invalid")
+	ErrCustomerAccountRequired  = errors.New("customer account is required")
+	ErrCustomerPasswordRequired = errors.New("customer password is required")
+	ErrCustomerEmailInvalid     = errors.New("customer email is invalid")
+	ErrCustomerLoginLength      = errors.New("customer account must be between 3 and 64 characters")
+	ErrCustomerLoginChars       = errors.New("customer account contains unsupported characters")
+	errCustomerUsernameTaken    = errors.New("customer username already registered")
+	errCustomerEmailTaken       = errors.New("customer email already registered")
 )
 
 type CustomerRepository struct {
@@ -191,12 +200,18 @@ func (repository *CustomerRepository) CreateCustomer(ctx context.Context, input 
 }
 
 func (repository *CustomerRepository) Authenticate(ctx context.Context, account, password string) (CustomerPrincipal, error) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil {
-		return CustomerPrincipal{}, errors.New("customer repository is not initialized")
+	if strings.TrimSpace(account) == "" {
+		return CustomerPrincipal{}, ErrCustomerAccountRequired
+	}
+	if password == "" {
+		return CustomerPrincipal{}, ErrCustomerPasswordRequired
 	}
 	normalized, err := normalizeCustomerLoginOrEmail(account)
-	if err != nil || password == "" {
-		return CustomerPrincipal{}, ErrCustomerCredentials
+	if err != nil {
+		return CustomerPrincipal{}, err
+	}
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return CustomerPrincipal{}, errors.New("customer repository is not initialized")
 	}
 	var principal CustomerPrincipal
 	var passwordHash string
@@ -267,10 +282,8 @@ func (repository *CustomerRepository) PrincipalFromSession(ctx context.Context, 
 		JOIN customer_organizations AS organization ON organization.id = user_account.organization_id
 		WHERE session.token_sha256 = $1
 			AND session.revoked_at IS NULL
-			AND session.expires_at > $2
-			AND session.idle_expires_at > $2
 			AND user_account.status = 'active'
-			AND organization.status = 'active'`, customerTokenDigest(token), now).Scan(
+			AND organization.status = 'active'`, customerTokenDigest(token)).Scan(
 		&sessionID, &principal.UserID, &principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,
 		&principal.Account, &principal.Email, &principal.DisplayName, &principal.Role,
 		&principal.Rate, &principal.IsTopAgent,
@@ -281,7 +294,7 @@ func (repository *CustomerRepository) PrincipalFromSession(ctx context.Context, 
 		}
 		return CustomerPrincipal{}, fmt.Errorf("load customer session: %w", err)
 	}
-	if _, err := repository.database.pool.Exec(ctx, `UPDATE customer_sessions SET last_seen_at = $2, idle_expires_at = LEAST(expires_at, $3) WHERE id = $1 AND revoked_at IS NULL`, sessionID, now, now.Add(customerSessionIdle)); err != nil {
+	if _, err := repository.database.pool.Exec(ctx, `UPDATE customer_sessions SET last_seen_at = $2 WHERE id = $1 AND revoked_at IS NULL`, sessionID, now); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("refresh customer session: %w", err)
 	}
 	return principal, nil
@@ -293,6 +306,13 @@ func (repository *CustomerRepository) RevokeSession(ctx context.Context, token s
 	}
 	if _, err := repository.database.pool.Exec(ctx, `UPDATE customer_sessions SET revoked_at = $2 WHERE token_sha256 = $1 AND revoked_at IS NULL`, customerTokenDigest(token), now.UTC()); err != nil {
 		return fmt.Errorf("revoke customer session: %w", err)
+	}
+	return nil
+}
+
+func (repository *CustomerRepository) revokeUserSessionsTx(ctx context.Context, tx pgx.Tx, userID string, now time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE customer_sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL`, userID, now.UTC()); err != nil {
+		return fmt.Errorf("revoke customer sessions: %w", err)
 	}
 	return nil
 }
@@ -357,7 +377,7 @@ func normalizeCustomerEmail(value string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	parsed, err := mail.ParseAddress(normalized)
 	if err != nil || parsed.Address != normalized || len(normalized) > 254 {
-		return "", errors.New("customer email is invalid")
+		return "", ErrCustomerEmailInvalid
 	}
 	return normalized, nil
 }
@@ -365,13 +385,13 @@ func normalizeCustomerEmail(value string) (string, error) {
 func normalizeCustomerLogin(value string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	if len(normalized) < 3 || len(normalized) > 64 {
-		return "", errors.New("customer account must be between 3 and 64 characters")
+		return "", ErrCustomerLoginLength
 	}
 	for _, character := range normalized {
 		if (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') || character == '.' || character == '_' || character == '-' {
 			continue
 		}
-		return "", errors.New("customer account contains unsupported characters")
+		return "", ErrCustomerLoginChars
 	}
 	return normalized, nil
 }

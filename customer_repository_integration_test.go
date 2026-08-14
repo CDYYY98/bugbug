@@ -66,7 +66,7 @@ func TestCustomerRepositoryPostgresSessionIsolation(t *testing.T) {
 	if _, err := database.pool.Exec(ctx, `INSERT INTO customer_products(id, code, name, fulfillment_kind, price_fen, enabled, created_at, updated_at) VALUES ($1, 'test-sub2', 'Test Sub2', 'sub2_bundle_v1', 100, TRUE, $2, $2)`, productID, now); err != nil {
 		t.Fatal(err)
 	}
-	fromSession, err := repository.PrincipalFromSession(ctx, token, now.Add(time.Minute))
+	fromSession, err := repository.PrincipalFromSession(ctx, token, now.Add(48*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

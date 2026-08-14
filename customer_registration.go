@@ -32,6 +32,13 @@ type customerSendVerifyCodeRequest struct {
 	Scene string `json:"scene"`
 }
 
+type customerResetPasswordRequest struct {
+	Email                string `json:"email"`
+	Password             string `json:"password"`
+	PasswordConfirmation string `json:"password_confirmation"`
+	VerifyCode           string `json:"verify_code"`
+}
+
 type customerRegistrationLimiter struct {
 	mu       sync.Mutex
 	attempts map[string][]time.Time
@@ -170,4 +177,33 @@ func (s *Server) customerRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	setCustomerSessionCookie(w, token, customerSessionLifetime)
 	writeJSON(w, map[string]any{"customer": principal}, http.StatusCreated)
+}
+
+func (s *Server) customerResetPassword(w http.ResponseWriter, r *http.Request) {
+	if !s.requireCustomerRepository(w) {
+		return
+	}
+	request, ok := decodeCustomerJSON[customerResetPasswordRequest](w, r)
+	if !ok {
+		return
+	}
+	if request.Password != request.PasswordConfirmation {
+		writeError(w, errors.New("两次输入的密码不一致"), http.StatusBadRequest)
+		return
+	}
+	principal, token, err := s.customers.ResetPasswordWithEmailOTP(r.Context(), request.Email, request.Password, request.VerifyCode, time.Now())
+	if errors.Is(err, ErrEmailOTPInvalid) || errors.Is(err, ErrEmailOTPExhausted) {
+		writeError(w, errors.New("验证码无效或已失效"), http.StatusBadRequest)
+		return
+	}
+	if errors.Is(err, ErrWeakPassword) {
+		writeError(w, errors.New("密码必须为 8–72 个 UTF-8 字节，不要求字符组合"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法重置密码"), http.StatusBadRequest)
+		return
+	}
+	setCustomerSessionCookie(w, token, customerSessionLifetime)
+	writeJSON(w, map[string]any{"customer": principal}, http.StatusOK)
 }

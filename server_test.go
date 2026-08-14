@@ -124,7 +124,7 @@ func TestCustomerPortalAndPublicStatus(t *testing.T) {
 	}
 	page := httptest.NewRecorder()
 	server.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "BUGTEAM ACCESS") || !strings.Contains(page.Body.String(), "自动补池") || !strings.Contains(page.Body.String(), "/api/customer/register") {
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "BUGTEAM ACCESS") || !strings.Contains(page.Body.String(), "自动补池") || !strings.Contains(page.Body.String(), "/api/customer/register") || !strings.Contains(page.Body.String(), "/api/customer/auth/reset-password") || !strings.Contains(page.Body.String(), "忘记密码") {
 		t.Fatalf("customer portal response = %d", page.Code)
 	}
 	status := httptest.NewRecorder()

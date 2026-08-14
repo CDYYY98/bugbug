@@ -68,6 +68,11 @@ func TestCustomerPasswordFormsUseUnifiedCustomerBoundary(t *testing.T) {
 		`maxlength="72"`,
 		`8–72 个 UTF-8 字节`,
 		`validateCustomerPasswordInput`,
+		`id="reset-form"`,
+		`id="show-reset"`,
+		`忘记密码`,
+		`/api/customer/auth/reset-password`,
+		`sendAuthOTP($('#reset-form'),'reset'`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("customer password UI missing %q", fragment)

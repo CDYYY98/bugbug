@@ -128,9 +128,6 @@ func (repository *CustomerRepository) SendEmailOTP(ctx context.Context, email, s
 	if scene != "register" && scene != "reset" {
 		return 0, ErrEmailOTPInvalid
 	}
-	if scene == "reset" {
-		return 0, ErrEmailOTPInvalid
-	}
 	cfg := loadEmailOTPConfig()
 	if mailer != nil && mailer.Enabled() {
 		if err := requireEmailOTPPepper(); err != nil {
@@ -145,6 +142,29 @@ func (repository *CustomerRepository) SendEmailOTP(ctx context.Context, email, s
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, otpAdvisoryKey(scene, normalized)); err != nil {
 		return 0, fmt.Errorf("otp advisory lock: %w", err)
+	}
+
+	if scene == "reset" {
+		var exists bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1
+				FROM customer_users AS user_account
+				JOIN customer_organizations AS organization ON organization.id = user_account.organization_id
+				WHERE user_account.email_normalized = $1
+					AND user_account.status = 'active'
+					AND organization.status = 'active'
+					AND user_account.email_verified_at IS NOT NULL
+					AND user_account.email_normalized NOT LIKE '%@customer.invalid'
+			)`, normalized).Scan(&exists); err != nil {
+			return 0, fmt.Errorf("check reset email: %w", err)
+		}
+		if !exists {
+			if err := tx.Commit(ctx); err != nil {
+				return 0, err
+			}
+			return cfg.IntervalSec, nil
+		}
 	}
 
 	var lastSent time.Time
@@ -198,6 +218,10 @@ func (repository *CustomerRepository) SendEmailOTP(ctx context.Context, email, s
 	}
 	subject := "【BugTeam】注册验证码"
 	body := fmt.Sprintf("您的验证码是 %s，%d 分钟内有效。如非本人操作请忽略。\n\n— BugTeam 爆炸车 Team 补货运营台", code, cfg.ExpireMinutes)
+	if scene == "reset" {
+		subject = "【BugTeam】找回密码验证码"
+		body = fmt.Sprintf("您正在找回密码，验证码是 %s，%d 分钟内有效。如非本人操作请忽略。\n\n— BugTeam 爆炸车 Team 补货运营台", code, cfg.ExpireMinutes)
+	}
 	if mailer == nil || !mailer.Enabled() {
 		if cfg.DevCodeCapture {
 			return cfg.IntervalSec, nil
@@ -387,6 +411,78 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 		Account: login, Email: normalizedEmail, DisplayName: login, Role: "customer_owner", EmailVerified: true,
 		Rate: rate, IsTopAgent: isTop,
 	}, nil
+}
+
+func (repository *CustomerRepository) ResetPasswordWithEmailOTP(ctx context.Context, email, password, verifyCode string, now time.Time) (CustomerPrincipal, string, error) {
+	if err := validateCustomerPassword(password); err != nil {
+		return CustomerPrincipal{}, "", err
+	}
+	normalizedEmail, err := normalizeCustomerEmail(email)
+	if err != nil {
+		return CustomerPrincipal{}, "", err
+	}
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return CustomerPrincipal{}, "", errors.New("customer repository is not initialized")
+	}
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return CustomerPrincipal{}, "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := repository.consumeEmailOTPTx(ctx, tx, normalizedEmail, "reset", verifyCode, now); err != nil {
+		_ = tx.Commit(ctx)
+		return CustomerPrincipal{}, "", err
+	}
+	var principal CustomerPrincipal
+	err = tx.QueryRow(ctx, `
+		SELECT user_account.id, organization.id, organization.public_id, organization.display_name,
+			user_account.login_normalized, user_account.email_normalized, user_account.display_name, user_account.role_code,
+			user_account.email_verified_at IS NOT NULL,
+			COALESCE(organization.rate::float8, 1), COALESCE(organization.is_top_agent, FALSE)
+		FROM customer_users AS user_account
+		JOIN customer_organizations AS organization ON organization.id = user_account.organization_id
+		WHERE user_account.email_normalized = $1
+			AND user_account.status = 'active'
+			AND organization.status = 'active'
+			AND user_account.email_verified_at IS NOT NULL
+			AND user_account.email_normalized NOT LIKE '%@customer.invalid'`, normalizedEmail).Scan(
+		&principal.UserID, &principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,
+		&principal.Account, &principal.Email, &principal.DisplayName, &principal.Role, &principal.EmailVerified,
+		&principal.Rate, &principal.IsTopAgent,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CustomerPrincipal{}, "", ErrEmailOTPInvalid
+		}
+		return CustomerPrincipal{}, "", fmt.Errorf("load customer for reset: %w", err)
+	}
+	passwordHash, err := hashPasswordForCustomer(password)
+	if err != nil {
+		return CustomerPrincipal{}, "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE customer_users SET password_hash = $2, updated_at = $3 WHERE id = $1`, principal.UserID, passwordHash, now.UTC()); err != nil {
+		return CustomerPrincipal{}, "", fmt.Errorf("update customer password: %w", err)
+	}
+	if err := repository.revokeUserSessionsTx(ctx, tx, principal.UserID, now); err != nil {
+		return CustomerPrincipal{}, "", err
+	}
+	sessionID, err := newSupplyID()
+	if err != nil {
+		return CustomerPrincipal{}, "", err
+	}
+	token, err := newCustomerSessionToken()
+	if err != nil {
+		return CustomerPrincipal{}, "", err
+	}
+	expiresAt := now.UTC().Add(customerSessionLifetime)
+	idleExpiresAt := now.UTC().Add(customerSessionIdle)
+	if _, err := tx.Exec(ctx, `INSERT INTO customer_sessions(id, user_id, token_sha256, expires_at, idle_expires_at, last_seen_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $6)`, sessionID, principal.UserID, customerTokenDigest(token), expiresAt, idleExpiresAt, now.UTC()); err != nil {
+		return CustomerPrincipal{}, "", fmt.Errorf("create customer session: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CustomerPrincipal{}, "", fmt.Errorf("commit password reset: %w", err)
+	}
+	return principal, token, nil
 }
 
 func hashPasswordForCustomer(password string) (string, error) {

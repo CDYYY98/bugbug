@@ -164,6 +164,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("POST /api/customer/login", server.customerLogin)
 	server.mux.HandleFunc("POST /api/customer/register", server.customerRegister)
 	server.mux.HandleFunc("POST /api/customer/auth/send-verify-code", server.customerSendVerifyCode)
+	server.mux.HandleFunc("POST /api/customer/auth/reset-password", server.customerResetPassword)
 	server.mux.HandleFunc("GET /api/customer/inventory", server.customerInventory)
 	server.mux.HandleFunc("GET /api/customer/inventory/shelves", server.customerInventoryShelves)
 	server.mux.HandleFunc("POST /api/customer/pickup/orders", server.customerCreatePickupOrder)

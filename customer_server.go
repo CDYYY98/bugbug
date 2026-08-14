@@ -37,22 +37,22 @@ type customerAPICredentialRequest struct {
 }
 
 type customerSettingsRequest struct {
-	Enabled                 *bool   `json:"enabled"`
-	ProductCode             *string `json:"product_code"`
-	LowWatermark            *int    `json:"low_watermark"`
-	ReplenishLimit          *int    `json:"replenish_limit"`
-	ReplenishOnETA          *bool   `json:"replenish_on_eta"`
-	ForecastLeadMinutes     *int    `json:"forecast_lead_minutes"`
-	ReplenishOnSchedule     *bool   `json:"replenish_on_schedule"`
-	ScheduleIntervalMinutes *int    `json:"schedule_interval_minutes"`
-	ScheduleQuantity        *int    `json:"schedule_quantity"`
-	PollIntervalSeconds     *int    `json:"poll_interval_seconds"`
-	ExecutionMode           *string `json:"execution_mode"`
-	HubID                   *string `json:"hub_id"`
-	LivePush                *bool   `json:"live_push"`
-	TargetWatermark         *int    `json:"target_watermark"`
-	CooldownMinutes         *int    `json:"cooldown_minutes"`
-	MaxBudgetFen            *int64  `json:"max_budget_fen"`
+	Enabled                      *bool   `json:"enabled"`
+	ProductCode                  *string `json:"product_code"`
+	LowWatermark                 *int    `json:"low_watermark"`
+	ReplenishLimit               *int    `json:"replenish_limit"`
+	ReplenishOnETA               *bool   `json:"replenish_on_eta"`
+	ForecastLeadMinutes          *int    `json:"forecast_lead_minutes"`
+	ReplenishOnSchedule          *bool   `json:"replenish_on_schedule"`
+	ScheduleIntervalMinutes      *int    `json:"schedule_interval_minutes"`
+	ScheduleQuantity             *int    `json:"schedule_quantity"`
+	PollIntervalSeconds          *int    `json:"poll_interval_seconds"`
+	ExecutionMode                *string `json:"execution_mode"`
+	HubID                        *string `json:"hub_id"`
+	LivePush                     *bool   `json:"live_push"`
+	TargetWatermark              *int    `json:"target_watermark"`
+	CooldownMinutes              *int    `json:"cooldown_minutes"`
+	MaxBudgetFen                 *int64  `json:"max_budget_fen"`
 	PreferFreshQueue             *bool   `json:"prefer_fresh_queue"`
 	FreshWindowMinutes           *int    `json:"fresh_window_minutes"`
 	AutoRepushOnCredentialUpdate *bool   `json:"auto_repush_on_credential_update"`
@@ -1149,6 +1149,7 @@ func (s *Server) requireCustomerSession(w http.ResponseWriter, r *http.Request) 
 		writeError(w, errors.New("客户会话暂不可用"), http.StatusServiceUnavailable)
 		return CustomerPrincipal{}, false
 	}
+	setCustomerSessionCookie(w, token, customerSessionLifetime)
 	return principal, true
 }
 

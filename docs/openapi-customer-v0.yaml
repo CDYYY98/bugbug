@@ -107,6 +107,25 @@ paths:
           $ref: "#/components/responses/Error"
         "429":
           $ref: "#/components/responses/Error"
+  /api/customer/auth/reset-password:
+    post:
+      tags: [auth]
+      summary: Reset password with email OTP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResetPasswordRequest"
+      responses:
+        "200":
+          description: Password updated and session cookie set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CustomerEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
   /api/customer/login:
     post:
       tags: [auth]
@@ -626,6 +645,28 @@ components:
           minLength: 3
           maxLength: 64
           pattern: "^[A-Za-z0-9._-]+$"
+        password:
+          type: string
+          minLength: 8
+          maxLength: 72
+          description: Valid UTF-8, 8–72 UTF-8 bytes; no composition requirement.
+        password_confirmation:
+          type: string
+          minLength: 8
+          maxLength: 72
+          description: Must exactly match password; same UTF-8 byte-length rule.
+        verify_code:
+          type: string
+          minLength: 6
+          maxLength: 6
+    ResetPasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password, password_confirmation, verify_code]
+      properties:
+        email:
+          type: string
+          format: email
         password:
           type: string
           minLength: 8

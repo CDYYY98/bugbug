@@ -573,6 +573,10 @@ components:
       type: apiKey
       in: cookie
       name: codexflow_customer_session
+    CustomerSessionHeader:
+      type: apiKey
+      in: header
+      name: X-Customer-Session
     CustomerToken:
       type: apiKey
       in: header
@@ -713,6 +717,9 @@ components:
       properties:
         customer:
           $ref: "#/components/schemas/Customer"
+        session:
+          type: string
+          description: Session token for X-Customer-Session when the cookie is not yet visible to the next request
     Wallet:
       type: object
       properties:

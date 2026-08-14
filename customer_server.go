@@ -88,7 +88,7 @@ func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setCustomerSessionCookie(w, token, customerSessionLifetime)
-	writeJSON(w, map[string]any{"customer": principal}, http.StatusOK)
+	writeJSON(w, map[string]any{"customer": principal, "session": token}, http.StatusOK)
 }
 
 func (s *Server) customerLogout(w http.ResponseWriter, r *http.Request) {
@@ -1176,6 +1176,9 @@ func decodeCustomerJSON[T any](w http.ResponseWriter, r *http.Request) (T, bool)
 }
 
 func customerSessionToken(r *http.Request) (string, error) {
+	if value := strings.TrimSpace(r.Header.Get("X-Customer-Session")); value != "" {
+		return value, nil
+	}
 	cookie, err := r.Cookie(customerSessionCookie)
 	if err != nil || cookie.Value == "" {
 		return "", ErrCustomerUnauthenticated
@@ -1203,6 +1206,6 @@ func setCustomerSessionCookie(w http.ResponseWriter, value string, lifetime time
 		Expires:  time.Now().Add(lifetime),
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 	})
 }

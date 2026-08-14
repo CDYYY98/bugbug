@@ -76,6 +76,16 @@ func TestAuthenticateRejectsChineseAccount(t *testing.T) {
 	}
 }
 
+func TestCustomerSessionTokenPrefersHeader(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/api/customer/me", nil)
+	request.Header.Set("X-Customer-Session", "header-session")
+	request.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: "cookie-session"})
+	got, err := customerSessionToken(request)
+	if err != nil || got != "header-session" {
+		t.Fatalf("session token = %q %v, want header-session", got, err)
+	}
+}
+
 func TestRequireCustomerSessionDoesNotClearCookieOnUnauthorized(t *testing.T) {
 	server := &Server{customers: &CustomerRepository{}}
 	request := httptest.NewRequest(http.MethodGet, "/api/customer/me", nil)

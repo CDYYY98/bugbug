@@ -24,6 +24,7 @@ import (
 var (
 	ErrCustomerHub                 = errors.New("customer hub configuration is invalid")
 	ErrCustomerHubLivePushDisabled = errors.New("customer hub live push is globally disabled")
+	ErrCustomerHubLiveReadDisabled = errors.New("customer hub live read is globally disabled")
 	ErrHubNotFound                 = errors.New("customer hub was not found")
 )
 
@@ -243,6 +244,13 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 				updated_at = $13
 			WHERE id = $1`, existingID, baseURL, apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("update hub connection: %w", err)
+		}
+	}
+	// A configuration change invalidates a prior aggregate capacity sample. The
+	// sampler will write a new one for the new endpoint/key/group configuration.
+	if existingID != "" {
+		if _, err := repository.database.pool.Exec(ctx, `DELETE FROM customer_hub_status_latest WHERE hub_connection_id=$1::uuid`, existingID); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("clear stale Hub status: %w", err)
 		}
 	}
 

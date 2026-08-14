@@ -45,6 +45,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"044_hub_monitor_group.sql",
 		"045_customer_credential_recoveries.sql",
 		"046_agent_uid_site_admin.sql",
+		"047_customer_hub_status.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -52,6 +53,30 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	for index := range want {
 		if requiredSupplyMigrations[index] != want[index] {
 			t.Fatalf("required migration[%d]=%q want %q", index, requiredSupplyMigrations[index], want[index])
+		}
+	}
+}
+
+func TestCustomerHubStatusMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/047_customer_hub_status.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"customer_hub_status_latest",
+		"schedulable_accounts",
+		"configured_capacity",
+		"error_code TEXT NOT NULL",
+		"ON DELETE CASCADE",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 047 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"base_url", "api_key", "admin_password", "workspace_id", "refresh_token"} {
+		if strings.Contains(source, forbidden) {
+			t.Fatalf("migration 047 must not persist %q", forbidden)
 		}
 	}
 }

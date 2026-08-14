@@ -3,12 +3,34 @@ package main
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
-func (s *Server) customerListHubs(w http.ResponseWriter, r *http.Request) {
+const (
+	customerHubStatusRefreshLimit  = 4
+	customerHubStatusRefreshWindow = time.Minute
+)
+
+func customerHubManager(principal CustomerPrincipal) bool {
+	return principal.Role == "customer_owner" || principal.Role == "customer_operator"
+}
+
+func (s *Server) requireCustomerHubManager(w http.ResponseWriter, r *http.Request) (CustomerPrincipal, bool) {
 	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return CustomerPrincipal{}, false
+	}
+	if !customerHubManager(principal) {
+		writeError(w, errors.New("当前账号无权管理 Hub 配置"), http.StatusForbidden)
+		return CustomerPrincipal{}, false
+	}
+	return principal, true
+}
+
+func (s *Server) customerListHubs(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerHubManager(w, r)
 	if !ok {
 		return
 	}
@@ -29,7 +51,7 @@ func (s *Server) customerListHubs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) customerUpsertHub(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.requireCustomerSession(w, r)
+	principal, ok := s.requireCustomerHubManager(w, r)
 	if !ok {
 		return
 	}
@@ -65,7 +87,7 @@ func (s *Server) customerUpsertHub(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) customerValidateHub(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.requireCustomerSession(w, r)
+	principal, ok := s.requireCustomerHubManager(w, r)
 	if !ok {
 		return
 	}
@@ -94,7 +116,7 @@ func (s *Server) customerValidateHub(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) customerHubGroups(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.requireCustomerSession(w, r)
+	principal, ok := s.requireCustomerHubManager(w, r)
 	if !ok {
 		return
 	}
@@ -120,4 +142,53 @@ func (s *Server) customerHubGroups(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusBadGateway
 	}
 	writeJSON(w, probe, status)
+}
+
+func (s *Server) customerHubStatus(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.customers.ListCustomerHubStatuses(r.Context(), principal, time.Now())
+	if err != nil {
+		writeError(w, errors.New("Hub 状态暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"hubs":                    items,
+		"live_read_enabled":       customerHubLiveReadAllowed(),
+		"sample_interval_seconds": int(customerHubStatusPollInterval.Seconds()),
+		"stale_after_seconds":     int(customerHubStatusStaleAfter.Seconds()),
+	}, http.StatusOK)
+}
+
+func (s *Server) customerRefreshHubStatus(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerHubManager(w, r)
+	if !ok {
+		return
+	}
+	if !customerHubLiveReadAllowed() {
+		writeError(w, errors.New("服务器尚未开启 Hub 状态读取"), http.StatusConflict)
+		return
+	}
+	limiterKey := "hub-status:" + principal.OrganizationID + ":" + strings.TrimSpace(r.PathValue("id"))
+	if allowed, retry := s.hubStatusLimiter.allowLimit(limiterKey, time.Now(), customerHubStatusRefreshWindow, customerHubStatusRefreshLimit); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		writeError(w, errors.New("Hub 状态刷新过于频繁，请稍后再试"), http.StatusTooManyRequests)
+		return
+	}
+	item, err := s.customers.RefreshCustomerHubStatus(r.Context(), principal, r.PathValue("id"), time.Now(), nil)
+	if errors.Is(err, ErrHubNotFound) {
+		writeError(w, errors.New("Hub 配置不存在"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrCustomerHubLiveReadDisabled) {
+		writeError(w, errors.New("服务器尚未开启 Hub 状态读取"), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("Hub 状态刷新暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, item, http.StatusOK)
 }

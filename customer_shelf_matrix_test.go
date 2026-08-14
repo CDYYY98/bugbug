@@ -12,11 +12,13 @@ import (
 // Static matrix coverage for plan §8 where logic can be asserted without PG.
 
 func TestMatrixRSH04ShelvesJSONHasNoSecrets(t *testing.T) {
+	depart := time.Date(2026, 8, 14, 13, 20, 0, 0, shelfLocation)
 	snap := CustomerShelfSnapshot{
 		ProductCode: "oauth",
 		AsOf:        time.Now().UTC(),
 		Buckets: []CustomerShelfBucket{{
 			BucketStart:             time.Now(),
+			DepartureAt:             depart,
 			Available:               3,
 			MinimumRemainingSeconds: 600,
 			MaximumRemainingSeconds: 3500,
@@ -31,6 +33,9 @@ func TestMatrixRSH04ShelvesJSONHasNoSecrets(t *testing.T) {
 		if strings.Contains(body, banned) {
 			t.Fatalf("shelves payload must not contain %q: %s", banned, body)
 		}
+	}
+	if !strings.Contains(string(raw), "+08:00") {
+		t.Fatalf("departure_at must serialize with Beijing offset +08:00: %s", raw)
 	}
 }
 

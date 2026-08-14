@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -71,5 +73,25 @@ func TestAuthenticateRejectsChineseAccount(t *testing.T) {
 	_, err := (&CustomerRepository{}).Authenticate(t.Context(), "天天亏本", "correct-horse")
 	if !errors.Is(err, ErrCustomerLoginChars) {
 		t.Fatalf("chinese login error = %v, want %v", err, ErrCustomerLoginChars)
+	}
+}
+
+func TestRequireCustomerSessionDoesNotClearCookieOnUnauthorized(t *testing.T) {
+	server := &Server{customers: &CustomerRepository{}}
+	request := httptest.NewRequest(http.MethodGet, "/api/customer/me", nil)
+	request.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: "stale-token"})
+	response := httptest.NewRecorder()
+	server.customerMe(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("stale session status = %d %s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "客户登录已失效") {
+		t.Fatalf("stale session still uses login-expired copy: %s", response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "请先登录") {
+		t.Fatalf("stale session body = %s", response.Body.String())
+	}
+	if cookies := response.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("unauthorized session must not Set-Cookie, got %#v", cookies)
 	}
 }

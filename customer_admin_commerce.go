@@ -243,6 +243,22 @@ func (repository *CustomerRepository) AdminTopup(ctx context.Context, input Admi
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id, wallet_id, kind, amount_fen, note, created_at) VALUES ($1,$2,'adjustment',$3,$4,$5)`, ledgerID, walletID, input.AmountFen, note, now.UTC()); err != nil {
 		return CustomerWalletSummary{}, fmt.Errorf("write topup ledger: %w", err)
 	}
+	// A balance-blocked auto-replenish run keeps its procurement slot and
+	// retries the same idempotent order. Wake it immediately after credit rather
+	// than waiting for a cooldown-sized idempotency bucket to roll over.
+	if _, err := tx.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=$2,
+		    updated_at=$2
+		WHERE organization_id=$1
+		  AND state='retryable'
+		  AND pickup_order_public_id IS NULL
+		  AND procurement_completed_at IS NULL
+		  AND last_error='余额不足，自动订单未创建'`,
+		organizationID, now.UTC(),
+	); err != nil {
+		return CustomerWalletSummary{}, fmt.Errorf("wake balance-blocked auto replenish: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerWalletSummary{}, fmt.Errorf("commit topup: %w", err)
 	}

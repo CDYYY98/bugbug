@@ -179,6 +179,54 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 
 	redacted, _ := json.Marshal(map[string]string{"reason": input.Reason})
 	if _, err := tx.Exec(ctx, `
+		SELECT run.id
+		FROM customer_auto_replenish_runs run
+		WHERE run.hub_connection_id=$1::uuid
+		  AND run.completed_at IS NULL
+		  AND EXISTS (
+		    SELECT 1
+		    FROM customer_pickup_orders pickup
+		    JOIN supply_delivery_batches batch ON batch.commerce_order_id=pickup.id
+		    JOIN supply_delivery_items item ON item.batch_id=batch.id
+		    LEFT JOIN supply_units unit ON unit.id=item.supply_unit_id
+		    LEFT JOIN supply_identities identity ON identity.id=unit.identity_id
+		    WHERE pickup.organization_id=run.organization_id
+		      AND pickup.public_id=run.pickup_order_public_id
+		      AND lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$2
+		  )
+		FOR UPDATE`, input.HubID, input.WorkspaceID); err != nil {
+		return fmt.Errorf("lock hub workspace auto-replenish runs: %w", err)
+	}
+	var scheduleDeficit int
+	var scheduleCycleStartedAt *time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*)::int, min(run.schedule_cycle_started_at)
+		FROM supply_delivery_items item
+		JOIN supply_delivery_batches batch ON batch.id=item.batch_id
+		JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
+		JOIN customer_auto_replenish_runs run
+		  ON run.pickup_order_public_id=pickup.public_id
+		 AND run.hub_connection_id=$1::uuid
+		LEFT JOIN supply_units unit ON unit.id=item.supply_unit_id
+		LEFT JOIN supply_identities identity ON identity.id=unit.identity_id
+		WHERE pickup.organization_id=$2::uuid
+		  AND item.state='delivered'
+		  AND run.schedule_cycle_started_at IS NOT NULL
+		  AND run.procurement_completed_at IS NOT NULL
+		  AND lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$3
+		  AND NOT EXISTS (
+		    SELECT 1
+		    FROM supply_adapter_operations operation
+		    WHERE operation.hub_id=$1::uuid
+		      AND operation.delivery_item_id=item.id
+		      AND operation.operation='import'
+		      AND operation.state IN ('succeeded', 'cancelled')
+		  )`,
+		input.HubID, organizationID, input.WorkspaceID,
+	).Scan(&scheduleDeficit, &scheduleCycleStartedAt); err != nil {
+		return fmt.Errorf("count killed schedule deficit: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
 		UPDATE supply_adapter_operations operation
 		SET state='cancelled', result_redacted=$3::jsonb, updated_at=$4
 		FROM supply_delivery_items item
@@ -213,17 +261,36 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 	if err := repository.insertKilledPickupSkipOps(ctx, tx, organizationID, input, redacted); err != nil {
 		return err
 	}
+	if scheduleDeficit > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE customer_auto_replenish_settings
+			SET schedule_remaining_quantity=LEAST(3000, schedule_remaining_quantity+$2),
+			    schedule_cycle_started_at=COALESCE(schedule_cycle_started_at, $3),
+			    policy_state='monitoring',
+			    last_trigger_reason='ws_killed_schedule_deficit',
+			    last_error=$4,
+			    next_evaluation_at=clock_timestamp(),
+			    updated_at=clock_timestamp(),
+			    version=version+1
+			WHERE organization_id=$1::uuid
+			  AND replenish_on_schedule`,
+			organizationID, scheduleDeficit, scheduleCycleStartedAt, input.Reason,
+		); err != nil {
+			return fmt.Errorf("restore killed schedule deficit: %w", err)
+		}
+	}
 
+	// Mixed orders keep the detached push run so healthy workspaces still push.
+	// Fence the current worker, then retry immediately for remaining seats.
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_runs run
-		SET state='cancelled',
-		    next_attempt_at=NULL,
-		    last_error=$3,
-		    completed_at=clock_timestamp(),
-		    updated_at=clock_timestamp()
+		SET next_attempt_at=clock_timestamp(),
+		    updated_at=clock_timestamp(),
+		    run_version=run_version+1
 		WHERE run.hub_connection_id=$1::uuid
 		  AND run.completed_at IS NULL
-		  AND run.state IN ('pushing', 'retryable', 'waiting_inventory')
+		  AND run.procurement_completed_at IS NOT NULL
+		  AND run.state IN ('pushing', 'retryable', 'blocked_hub')
 		  AND EXISTS (
 			SELECT 1
 			FROM customer_pickup_orders pickup
@@ -234,13 +301,77 @@ func (repository *CustomerRepository) killHubWorkspaceLocked(ctx context.Context
 			WHERE pickup.organization_id = run.organization_id
 			  AND pickup.public_id = run.pickup_order_public_id
 			  AND lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$2
+		  )
+		  AND EXISTS (
+			SELECT 1
+			FROM customer_pickup_orders pickup
+			JOIN supply_delivery_batches batch ON batch.commerce_order_id = pickup.id
+			JOIN supply_delivery_items item ON item.batch_id = batch.id
+			WHERE pickup.organization_id = run.organization_id
+			  AND pickup.public_id = run.pickup_order_public_id
+			  AND item.state='delivered'
+			  AND NOT EXISTS (
+			    SELECT 1
+			    FROM supply_adapter_operations operation
+			    WHERE operation.hub_id=$1::uuid
+			      AND operation.delivery_item_id=item.id
+			      AND operation.operation='import'
+			      AND operation.state IN ('succeeded', 'cancelled')
+			  )
+		  )`, input.HubID, input.WorkspaceID); err != nil {
+		return fmt.Errorf("retry hub workspace auto-replenish remainder: %w", err)
+	}
+
+	// Close detached push only when this kill cancelled the last unpushed seats.
+	if _, err := tx.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs run
+		SET state='cancelled',
+		    next_attempt_at=NULL,
+		    last_error=$3,
+		    completed_at=clock_timestamp(),
+		    updated_at=clock_timestamp(),
+		    run_version=run_version+1
+		WHERE run.hub_connection_id=$1::uuid
+		  AND run.completed_at IS NULL
+		  AND run.procurement_completed_at IS NOT NULL
+		  AND run.state IN ('pushing', 'retryable', 'blocked_hub')
+		  AND EXISTS (
+			SELECT 1
+			FROM customer_pickup_orders pickup
+			JOIN supply_delivery_batches batch ON batch.commerce_order_id = pickup.id
+			JOIN supply_delivery_items item ON item.batch_id = batch.id
+			LEFT JOIN supply_units unit ON unit.id = item.supply_unit_id
+			LEFT JOIN supply_identities identity ON identity.id = unit.identity_id
+			WHERE pickup.organization_id = run.organization_id
+			  AND pickup.public_id = run.pickup_order_public_id
+			  AND lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$2
+		  )
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM customer_pickup_orders pickup
+			JOIN supply_delivery_batches batch ON batch.commerce_order_id = pickup.id
+			JOIN supply_delivery_items item ON item.batch_id = batch.id
+			WHERE pickup.organization_id = run.organization_id
+			  AND pickup.public_id = run.pickup_order_public_id
+			  AND item.state='delivered'
+			  AND NOT EXISTS (
+			    SELECT 1
+			    FROM supply_adapter_operations operation
+			    WHERE operation.hub_id=$1::uuid
+			      AND operation.delivery_item_id=item.id
+			      AND operation.operation='import'
+			      AND operation.state IN ('succeeded', 'cancelled')
+			  )
 		  )`, input.HubID, input.WorkspaceID, input.Reason); err != nil {
 		return fmt.Errorf("close hub workspace auto-replenish: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_settings settings
-		SET policy_state='cooldown',
+		SET policy_state=CASE
+		      WHEN schedule_remaining_quantity > 0 THEN 'monitoring'
+		      ELSE 'cooldown'
+		    END,
 		    last_trigger_reason='ws_killed',
 		    last_error=$2,
 		    next_evaluation_at=clock_timestamp() + interval '5 seconds',

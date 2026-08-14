@@ -328,9 +328,38 @@ func TestPushBacklogUsesRunHubAndEffectiveExpiry(t *testing.T) {
 		"run.hub_connection_id",
 		"COALESCE(item.expires_at_snapshot, unit.expires_at) > clock_timestamp()",
 		"pickup.source=$3",
+		"operation.state IN ('succeeded', 'cancelled')",
 	} {
 		if !strings.Contains(sql, required) {
 			t.Fatalf("push backlog query missing %q", required)
+		}
+	}
+}
+
+func TestCancelledPushRestoresScheduleDeficit(t *testing.T) {
+	for _, file := range []string{
+		"customer_pickup_delivery.go",
+		"customer_hub_workspace_kill.go",
+	} {
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(source)
+		if !strings.Contains(text, "schedule_remaining_quantity") ||
+			!strings.Contains(text, "schedule_cycle_started_at") {
+			t.Fatalf("%s does not restore cancelled schedule work", file)
+		}
+		if file == "customer_hub_workspace_kill.go" &&
+			(!strings.Contains(text, "run.procurement_completed_at IS NOT NULL") ||
+				!strings.Contains(text, "run_version=run_version+1")) {
+			t.Fatal("workspace kill does not fence detached push runs")
+		}
+		if file == "customer_hub_workspace_kill.go" &&
+			(!strings.Contains(text, "retry hub workspace auto-replenish remainder") ||
+				!strings.Contains(text, "Close detached push only when this kill cancelled the last unpushed seats") ||
+				!strings.Contains(text, "AND NOT EXISTS (")) {
+			t.Fatal("workspace kill must keep mixed-order push runs alive")
 		}
 	}
 }

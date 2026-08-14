@@ -722,9 +722,15 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrPickupBalance):
-				return repository.finishAutoReplenishRun(ctx, run, "blocked_balance", "余额不足，自动订单未创建", now)
+				return repository.deferAutoReplenishOrderingRun(
+					ctx, run, "blocked_balance", "run_blocked_balance",
+					"余额不足，自动订单未创建", 15*time.Second,
+				)
 			case errors.Is(err, ErrPickupProduct):
-				return repository.finishAutoReplenishRun(ctx, run, "blocked_inventory", "商品不可用，自动订单未创建", now)
+				return repository.deferAutoReplenishOrderingRun(
+					ctx, run, "blocked_inventory", "run_blocked_inventory",
+					"商品不可用，自动订单未创建", time.Minute,
+				)
 			default:
 				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "创建自动订单失败"), now)
 			}
@@ -1000,7 +1006,7 @@ func (repository *CustomerRepository) countAutoReplenishPushBacklog(
 		    WHERE operation.hub_id=hub.id
 		      AND operation.delivery_item_id=item.id
 		      AND operation.operation='import'
-		      AND operation.state='succeeded'
+		      AND operation.state IN ('succeeded', 'cancelled')
 		  )`,
 		organizationID, hubPublicID, pickupSourceAutoReplenish,
 	).Scan(&pending)
@@ -1008,6 +1014,35 @@ func (repository *CustomerRepository) countAutoReplenishPushBacklog(
 		return 0, err
 	}
 	return pending, nil
+}
+
+func (repository *CustomerRepository) countCancelledDeliveredForHub(
+	ctx context.Context,
+	tx pgx.Tx,
+	organizationID, orderPublicID, hubPublicID string,
+) (int, error) {
+	var cancelled int
+	err := tx.QueryRow(ctx, `
+		SELECT count(DISTINCT item.id)::int
+		FROM customer_pickup_orders pickup
+		JOIN supply_delivery_batches batch ON batch.commerce_order_id=pickup.id
+		JOIN supply_delivery_items item
+		  ON item.batch_id=batch.id AND item.state='delivered'
+		JOIN customer_hub_connections hub
+		  ON hub.organization_id=pickup.organization_id AND hub.public_id=$3
+		JOIN supply_adapter_operations operation
+		  ON operation.hub_id=hub.id
+		 AND operation.delivery_item_id=item.id
+		 AND operation.operation='import'
+		 AND operation.state='cancelled'
+		WHERE pickup.organization_id=$1
+		  AND pickup.public_id=$2`,
+		organizationID, orderPublicID, hubPublicID,
+	).Scan(&cancelled)
+	if err != nil {
+		return 0, err
+	}
+	return cancelled, nil
 }
 
 func (repository *CustomerRepository) completeAutoReplenishProcurement(
@@ -1021,7 +1056,6 @@ func (repository *CustomerRepository) completeAutoReplenishProcurement(
 	if order.State != "completed" && order.State != "cancelled" {
 		return run, nil
 	}
-	delivered := min(max(order.DeliveredQuantity, 0), run.RequestedQuantity)
 	persistCtx, cancel := autoReplenishPersistContext(ctx)
 	defer cancel()
 	tx, err := repository.database.pool.BeginTx(persistCtx, pgx.TxOptions{})
@@ -1029,6 +1063,28 @@ func (repository *CustomerRepository) completeAutoReplenishProcurement(
 		return run, err
 	}
 	defer func() { _ = tx.Rollback(persistCtx) }()
+	var currentVersion int64
+	if err := tx.QueryRow(persistCtx, `
+		SELECT run_version
+		FROM customer_auto_replenish_runs
+		WHERE id=$1
+		FOR UPDATE`, run.InternalID).Scan(&currentVersion); err != nil {
+		return run, err
+	}
+	if currentVersion != run.RunVersion {
+		return run, ErrAutoReplenishLeaseLost
+	}
+	delivered := min(max(order.DeliveredQuantity, 0), run.RequestedQuantity)
+	scheduleDelivered := delivered
+	if run.ScheduleCycleStartedAt != nil && delivered > 0 {
+		cancelled, err := repository.countCancelledDeliveredForHub(
+			persistCtx, tx, run.Principal.OrganizationID, order.PublicID, run.HubID,
+		)
+		if err != nil {
+			return run, err
+		}
+		scheduleDelivered = max(delivered-cancelled, 0)
+	}
 
 	var completedAt time.Time
 	command, err := tx.Exec(persistCtx, `
@@ -1079,7 +1135,7 @@ func (repository *CustomerRepository) completeAutoReplenishProcurement(
 			WHERE organization_id=$1
 			  AND last_order_public_id=$2
 			  AND schedule_cycle_started_at IS NOT DISTINCT FROM $4`,
-			run.Principal.OrganizationID, order.PublicID, delivered,
+			run.Principal.OrganizationID, order.PublicID, scheduleDelivered,
 			run.ScheduleCycleStartedAt,
 		); err != nil {
 			return run, err
@@ -1158,6 +1214,78 @@ func autoReplenishPersistContext(ctx context.Context) (context.Context, context.
 		return context.WithTimeout(context.Background(), 15*time.Second)
 	}
 	return context.WithTimeout(ctx, 15*time.Second)
+}
+
+func (repository *CustomerRepository) deferAutoReplenishOrderingRun(
+	ctx context.Context,
+	run CustomerAutoReplenishRun,
+	policyState, trigger, message string,
+	delay time.Duration,
+) error {
+	persistCtx, cancel := autoReplenishPersistContext(ctx)
+	defer cancel()
+	if delay > 0 && delay < 5*time.Second {
+		delay = 5 * time.Second
+	}
+	tx, err := repository.database.pool.BeginTx(persistCtx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(persistCtx) }()
+	if policyState == "blocked_balance" {
+		var balance, held int64
+		if err := tx.QueryRow(persistCtx, `
+			SELECT wallet.posted_balance_fen
+			FROM customer_wallets wallet
+			WHERE wallet.organization_id=$1
+			FOR SHARE`,
+			run.Principal.OrganizationID,
+		).Scan(&balance); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(persistCtx, `
+			SELECT COALESCE(SUM(original_fen-captured_fen-released_fen), 0)
+			FROM customer_wallet_holds hold
+			JOIN customer_wallets wallet ON wallet.id=hold.wallet_id
+			WHERE wallet.organization_id=$1
+			  AND hold.state IN ('held','uncertain')
+			  AND hold.expires_at > clock_timestamp()`,
+			run.Principal.OrganizationID,
+		).Scan(&held); err != nil {
+			return err
+		}
+		if balance-held >= run.QuotedTotalFen {
+			delay = 0
+		}
+	}
+	command, err := tx.Exec(persistCtx, `
+		UPDATE customer_auto_replenish_runs
+		SET state='retryable',
+		    next_attempt_at=clock_timestamp()+$2::interval,
+		    last_error=$3,
+		    updated_at=clock_timestamp()
+		WHERE id=$1 AND run_version=$4
+		  AND pickup_order_public_id IS NULL
+		  AND procurement_completed_at IS NULL`,
+		run.InternalID, delay.String(), message, run.RunVersion,
+	)
+	if err := requireAutoReplenishRunLease(command, err); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(persistCtx, `
+		UPDATE customer_auto_replenish_settings
+		SET policy_state=$2,
+		    last_trigger_reason=$3,
+		    last_error=$4,
+		    next_evaluation_at=clock_timestamp()+$5::interval,
+		    updated_at=clock_timestamp(),
+		    version=version+1
+		WHERE organization_id=$1`,
+		run.Principal.OrganizationID, policyState, trigger, message, delay.String(),
+	); err != nil {
+		return err
+	}
+	return tx.Commit(persistCtx)
 }
 
 func (repository *CustomerRepository) retryAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, message string, now time.Time) error {

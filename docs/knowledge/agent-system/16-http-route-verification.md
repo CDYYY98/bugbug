@@ -24,6 +24,9 @@
 | POST | `/api/customer/agent/cdk/mint` |
 | GET | `/api/customer/agent/cdk/batches` |
 | POST | `/api/customer/agent/cdk/revoke` |
+| GET | `/api/customer/agent/directory` |
+| POST | `/api/customer/agent/permissions` |
+| POST | `/api/customer/agent/reparent` |
 
 ## Admin API
 

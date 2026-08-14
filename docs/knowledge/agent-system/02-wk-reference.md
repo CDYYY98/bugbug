@@ -40,7 +40,7 @@ BugTeam 对应：`unit_fen = halfUp(catalog_fen * org.rate)`，hold/capture 走�
 wk 历史例：上级 0.4、下级 0.8、M=100 → 上级扣 50，下级 +100。BugTeam 当前严格阶梯从 1.0 起，例如 1.0/1.2、M=120 → 扣 100。
 
 - `userjk`：仅直属下级（`uuid=我`）
-- `khcz`：需 `khqx=1` 且上级是站长直属；BugTeam **不做跨户充**，只做直属
+- `khcz`：需 `khqx=1`；BugTeam 用 `allow_cross_topup`（或前台站长）按 **uid** 给全站任意组织费率差充值
 
 ## 邀请 / 开户 / 改价 / 重置
 
@@ -57,7 +57,9 @@ wk 历史例：上级 0.4、下级 0.8、M=100 → 上级扣 50，下级 +100。
 
 | wk | BugTeam |
 |----|---------|
-| `uuid` | `customer_organizations.parent_organization_id` |
+| `uid` | `customer_organizations.uid`（从 1001 起） |
+| `uuid` | `parent_organization_id`（对外展示 `parent_uid`） |
+| `khqx` | `allow_cross_topup` |
 | `addprice` | `customer_organizations.rate` |
 | `yqm` / `yqprice` | `invite_code` / `invite_default_rate` |
 | `dengji` | `agent_rate_tiers` |

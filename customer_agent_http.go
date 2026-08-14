@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -87,6 +88,7 @@ func (s *Server) customerAgentTopup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, ok := decodeCustomerJSON[struct {
+		Uid                 *int64 `json:"uid"`
 		ChildOrganizationID string `json:"child_organization_id"`
 		CreditFen           int64  `json:"credit_fen"`
 		ExpectedDebitFen    *int64 `json:"expected_debit_fen"`
@@ -98,10 +100,10 @@ func (s *Server) customerAgentTopup(w http.ResponseWriter, r *http.Request) {
 	if body.IdempotencyKey == "" {
 		body.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
-	result, err := s.customers.AgentTopupWithExpectedDebit(r.Context(), principal, body.ChildOrganizationID, body.CreditFen, body.ExpectedDebitFen, body.IdempotencyKey, time.Now())
+	result, err := s.customers.AgentTopupWithExpectedDebit(r.Context(), principal, agentTargetKey(body.Uid, body.ChildOrganizationID), body.CreditFen, body.ExpectedDebitFen, body.IdempotencyKey, time.Now())
 	switch {
-	case errors.Is(err, ErrAgentNotDirectChild), errors.Is(err, ErrAgentSelfTopup):
-		writeError(w, errors.New("只能给直属下级充值"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentNotDirectChild), errors.Is(err, ErrAgentSelfTopup), errors.Is(err, ErrAgentCrossTopupForbidden), errors.Is(err, ErrAgentForbidden):
+		writeError(w, errors.New("只能给直属下级充值，或使用跨户权限按 UID 充值"), http.StatusForbidden)
 	case errors.Is(err, ErrAgentInsufficientBalance):
 		writeError(w, errors.New("可用余额不足"), http.StatusPaymentRequired)
 	case errors.Is(err, ErrAgentIdempotencyConflict):
@@ -194,18 +196,24 @@ func (s *Server) customerAgentTopupPreview(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	body, ok := decodeCustomerJSON[struct {
+		Uid                 *int64 `json:"uid"`
 		ChildOrganizationID string `json:"child_organization_id"`
 		CreditFen           int64  `json:"credit_fen"`
 	}](w, r)
 	if !ok {
 		return
 	}
-	preview, err := s.customers.PreviewAgentTopup(r.Context(), principal, body.ChildOrganizationID, body.CreditFen)
-	if err != nil {
+	preview, err := s.customers.PreviewAgentTopup(r.Context(), principal, agentTargetKey(body.Uid, body.ChildOrganizationID), body.CreditFen)
+	switch {
+	case errors.Is(err, ErrAgentNotDirectChild), errors.Is(err, ErrAgentSelfTopup), errors.Is(err, ErrAgentCrossTopupForbidden), errors.Is(err, ErrAgentForbidden):
+		writeError(w, errors.New("只能给直属下级充值，或使用跨户权限按 UID 充值"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentRateInvalid):
+		writeError(w, errors.New("充值参数无效"), http.StatusBadRequest)
+	case err != nil:
 		writeError(w, errors.New("无法预览充值"), http.StatusBadRequest)
-		return
+	default:
+		writeJSON(w, preview, http.StatusOK)
 	}
-	writeJSON(w, preview, http.StatusOK)
 }
 
 func (s *Server) customerAgentRateLegacy(w http.ResponseWriter, r *http.Request) {
@@ -228,13 +236,14 @@ func (s *Server) customerAgentRatePreview(w http.ResponseWriter, r *http.Request
 		return
 	}
 	body, ok := decodeCustomerJSON[struct {
+		Uid                 *int64  `json:"uid"`
 		ChildOrganizationID string  `json:"child_organization_id"`
 		Rate                float64 `json:"rate"`
 	}](w, r)
 	if !ok {
 		return
 	}
-	preview, err := s.customers.PreviewChildRateChange(r.Context(), principal, body.ChildOrganizationID, body.Rate, time.Now())
+	preview, err := s.customers.PreviewChildRateChange(r.Context(), principal, agentTargetKey(body.Uid, body.ChildOrganizationID), body.Rate, time.Now())
 	switch {
 	case errors.Is(err, ErrAgentRateInvalid), errors.Is(err, ErrAgentTierInvalid):
 		writeError(w, errors.New("费率无效、倒挂或不在等级表"), http.StatusBadRequest)
@@ -294,13 +303,14 @@ func (s *Server) customerAgentResetPassword(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	body, ok := decodeCustomerJSON[struct {
+		Uid                 *int64 `json:"uid"`
 		ChildOrganizationID string `json:"child_organization_id"`
 		NewPassword         string `json:"new_password"`
 	}](w, r)
 	if !ok {
 		return
 	}
-	temp, err := s.customers.ResetChildPassword(r.Context(), principal, body.ChildOrganizationID, body.NewPassword, time.Now())
+	temp, err := s.customers.ResetChildPassword(r.Context(), principal, agentTargetKey(body.Uid, body.ChildOrganizationID), body.NewPassword, time.Now())
 	switch {
 	case errors.Is(err, ErrAgentNotDirectChild), errors.Is(err, ErrAgentSelfTopup):
 		writeError(w, errors.New("只能重置直属下级密码"), http.StatusForbidden)
@@ -355,13 +365,97 @@ func (s *Server) adminSetTopAgent(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrAdminForbidden):
 			writeErrorContract(w, errors.New("仅 admin 可设置顶级代理"), http.StatusForbidden, "admin_role_required", "", nil)
 		case errors.Is(err, ErrAgentInviteInvalid):
-			writeFieldError(w, errors.New("组织不存在；设为顶级时还要求组织为根且费率为 1.0"), http.StatusConflict, "top_agent_precondition_failed", "organization_id")
+			writeFieldError(w, errors.New("组织不存在；设为顶级时还要求费率为 1.0"), http.StatusConflict, "top_agent_precondition_failed", "organization_id")
 		default:
 			writeFieldError(w, errors.New("组织 public_id 无效"), http.StatusBadRequest, "organization_id_invalid", "organization_id")
 		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) customerAgentDirectory(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	uid, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("uid")), 10, 64)
+	if err != nil || uid < 1001 {
+		writeError(w, errors.New("请输入有效 UID"), http.StatusBadRequest)
+		return
+	}
+	item, err := s.customers.LookupAgentDirectory(r.Context(), principal, uid)
+	switch {
+	case errors.Is(err, ErrAgentSiteAdminRequired):
+		writeError(w, errors.New("仅站长可检索全站代理"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentNotDirectChild):
+		writeError(w, errors.New("未找到该 UID"), http.StatusNotFound)
+	case err != nil:
+		writeError(w, errors.New("无法检索代理"), http.StatusBadRequest)
+	default:
+		writeJSON(w, item, http.StatusOK)
+	}
+}
+
+func (s *Server) customerAgentPermissions(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	body, ok := decodeCustomerJSON[struct {
+		Uid             int64 `json:"uid"`
+		AllowCrossTopup bool  `json:"allow_cross_topup"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	err := s.customers.SetAgentCrossTopup(r.Context(), principal, body.Uid, body.AllowCrossTopup, time.Now())
+	switch {
+	case errors.Is(err, ErrAgentSiteAdminRequired):
+		writeError(w, errors.New("仅站长可授予跨户充值"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentForbidden):
+		writeError(w, errors.New("不能修改站长权限"), http.StatusForbidden)
+	case err != nil:
+		writeError(w, errors.New("无法更新跨户权限"), http.StatusBadRequest)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (s *Server) customerAgentReparent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	body, ok := decodeCustomerJSON[struct {
+		ChildUID  int64 `json:"child_uid"`
+		ParentUID int64 `json:"parent_uid"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	err := s.customers.ReparentAgentByUID(r.Context(), principal, body.ChildUID, body.ParentUID, time.Now())
+	switch {
+	case errors.Is(err, ErrAgentSiteAdminRequired):
+		writeError(w, errors.New("仅站长可改上级"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentRateInvalid):
+		writeError(w, errors.New("改绑后会倒挂费率"), http.StatusBadRequest)
+	case errors.Is(err, ErrAgentReparentInvalid), errors.Is(err, ErrAgentForbidden):
+		writeError(w, errors.New("不能这样改上级"), http.StatusBadRequest)
+	case err != nil:
+		writeError(w, errors.New("改上级失败"), http.StatusBadRequest)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (s *Server) customerAgentTiers(w http.ResponseWriter, r *http.Request) {

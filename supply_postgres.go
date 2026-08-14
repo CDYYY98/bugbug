@@ -43,6 +43,7 @@ var requiredSupplyMigrations = []string{
 	"043_hub_account_priority.sql",
 	"044_hub_monitor_group.sql",
 	"045_customer_credential_recoveries.sql",
+	"046_agent_uid_site_admin.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -514,12 +515,30 @@ func (database *SupplyPostgres) ValidateAgentRateInvariants(ctx context.Context)
 			)`,
 		},
 		{
-			name: "top agent is not a root at rate 1.0",
+			name: "top agent is not rate 1.0",
 			query: `SELECT EXISTS(
 				SELECT 1 FROM customer_organizations
 				WHERE status='active' AND is_top_agent
-				  AND (rate<>1.0 OR parent_organization_id IS NOT NULL)
+				  AND rate<>1.0
 			)`,
+		},
+		{
+			name: "site admin is not the unique root at rate 1.0",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM customer_organizations
+				WHERE status='active' AND is_site_admin
+				  AND (rate<>1.0 OR parent_organization_id IS NOT NULL OR NOT is_top_agent)
+			)`,
+		},
+		{
+			name: "more than one tree root when site admin exists",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM customer_organizations
+				WHERE status='active' AND is_site_admin
+			) AND (
+				SELECT COUNT(*) FROM customer_organizations
+				WHERE status='active' AND parent_organization_id IS NULL
+			) <> 1`,
 		},
 		{
 			name: "agent tree rate inversion",

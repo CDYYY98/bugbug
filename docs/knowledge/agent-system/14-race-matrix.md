@@ -53,6 +53,12 @@
 | R-TOPUP-09 | Idempotency-Key | 不重复入账 |
 | R-TOPUP-10 | preview 后子级费率变化或提交缺少 expected debit | 409/400；双方余额和 ledger 均不变 |
 | R-TOPUP-ROUND | 舍入样例表 | 钉死 |
+| R-UID-01 | 回填 | 锚点 1001，其余按注册时间 +1 |
+| R-KHCZ-01 | 无跨户权给非直属 | 拒绝 |
+| R-KHCZ-02 | 有跨户权按 uid 充全站 | 成功；预览含账号 |
+| R-KHCZ-03 | 跨户给自己或树根 | 拒绝 |
+| R-REPARENT-01 | 站长按 uid 改上级 | 查环 + 不倒挂 |
+| R-SITEADMIN-01 | 非站长授跨户权 | 拒绝 |
 
 ## R-PRICE
 

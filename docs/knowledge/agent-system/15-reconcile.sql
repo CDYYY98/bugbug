@@ -58,11 +58,17 @@ WHERE o.status = 'active'
     WHERE t.status = 'active' AND t.rate = o.rate
   );
 
--- Top agents are roots fixed at 1.0.
-SELECT public_id, rate, parent_organization_id
+-- Top agents must stay on rate 1.0; they may hang under the unique root.
+SELECT public_id, uid, rate, parent_organization_id
 FROM customer_organizations
 WHERE status = 'active' AND is_top_agent
-  AND (rate <> 1.0 OR parent_organization_id IS NOT NULL);
+  AND rate <> 1.0;
+
+-- Site admin is the unique root at 1.0.
+SELECT public_id, uid, rate, parent_organization_id
+FROM customer_organizations
+WHERE status = 'active' AND is_site_admin
+  AND (rate <> 1.0 OR parent_organization_id IS NOT NULL OR NOT is_top_agent);
 
 -- Rate-revaluation audit must agree with the burn ledger written at the same
 -- wallet/time. Zero-burn (rate increase) audits intentionally have no ledger.

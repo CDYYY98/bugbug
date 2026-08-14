@@ -330,3 +330,18 @@ func TestAgent_R_TOPUP_09_idempotencySentinel(t *testing.T) {
 		t.Fatal("R-TOPUP-09")
 	}
 }
+
+func TestAgent_R_UID_KHCZ_SITEADMIN_sentinels(t *testing.T) {
+	if ErrAgentCrossTopupForbidden == nil {
+		t.Fatal("R-KHCZ-01 sentinel")
+	}
+	if ErrAgentSiteAdminRequired == nil {
+		t.Fatal("R-SITEADMIN-01 sentinel")
+	}
+	if ErrAgentReparentInvalid == nil {
+		t.Fatal("R-REPARENT-01 sentinel")
+	}
+	if ErrAgentSelfTopup == nil {
+		t.Fatal("R-KHCZ-03 self sentinel")
+	}
+}

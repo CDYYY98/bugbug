@@ -31,6 +31,15 @@ func TestAgentStrictRateMigrationsEmbedded(t *testing.T) {
 			"UNIQUE (actor_organization_id, idempotency_key)",
 			"historical agent CDK batches require manual handling before migration 030",
 		},
+		"046_agent_uid_site_admin.sql": {
+			"CREATE SEQUENCE IF NOT EXISTS customer_organization_uid_seq START WITH 1001",
+			"35844493@qq.com",
+			"is_site_admin",
+			"allow_cross_topup",
+			"NOT is_top_agent OR rate = 1.0",
+			"customer_organizations_site_admin_shape",
+			"parent_organization_id = anchor_id",
+		},
 	}
 	seen := make(map[string]bool, len(required))
 	for _, migration := range migrations {

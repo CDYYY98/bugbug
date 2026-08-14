@@ -63,6 +63,10 @@ type CustomerPrincipal struct {
 	Role               string  `json:"role"`
 	Rate               float64 `json:"rate"`
 	IsTopAgent         bool    `json:"is_top_agent"`
+	Uid                int64   `json:"uid"`
+	ParentUid          *int64  `json:"parent_uid,omitempty"`
+	IsSiteAdmin        bool    `json:"is_site_admin"`
+	AllowCrossTopup    bool    `json:"allow_cross_topup"`
 }
 
 type CustomerWalletSummary struct {
@@ -240,6 +244,7 @@ func (repository *CustomerRepository) Authenticate(ctx context.Context, account,
 	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil {
 		return CustomerPrincipal{}, ErrCustomerCredentials
 	}
+	repository.attachAgentIdentity(ctx, &principal)
 	return principal, nil
 }
 
@@ -297,6 +302,7 @@ func (repository *CustomerRepository) PrincipalFromSession(ctx context.Context, 
 	if _, err := repository.database.pool.Exec(ctx, `UPDATE customer_sessions SET last_seen_at = $2 WHERE id = $1 AND revoked_at IS NULL`, sessionID, now); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("refresh customer session: %w", err)
 	}
+	repository.attachAgentIdentity(ctx, &principal)
 	return principal, nil
 }
 
@@ -341,6 +347,7 @@ func (repository *CustomerRepository) Dashboard(ctx context.Context, principal C
 	}
 	principal.Rate = orgRate
 	principal.IsTopAgent = isTop
+	repository.attachAgentIdentity(ctx, &principal)
 	rows, err := repository.database.pool.Query(ctx, `SELECT code, name, fulfillment_kind, price_fen, billing_base_seconds FROM customer_products WHERE enabled ORDER BY code`)
 	if err != nil {
 		return CustomerDashboard{}, fmt.Errorf("list customer products: %w", err)

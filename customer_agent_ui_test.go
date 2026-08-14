@@ -34,6 +34,38 @@ func TestCustomerAgentRateUIHasRateControls(t *testing.T) {
 	}
 }
 
+func TestCustomerAgentUIDConsoleContracts(t *testing.T) {
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`uid：`,
+		`<th>UID</th><th>账号</th><th>费率</th><th>可用余额</th><th>上级UID</th><th>操作</th>`,
+		`<option value="uid" selected>UID</option>`,
+		`<option value="parent_uid">上级UID</option>`,
+		`id="agent-uid"`,
+		`id="agent-parent-uid"`,
+		`id="agent-admin-box"`,
+		`/api/customer/agent/directory?uid=`,
+		`/api/customer/agent/permissions`,
+		`/api/customer/agent/reparent`,
+		`function agentTargetPayload`,
+		`function sameAgentTarget`,
+		`function childMatches`,
+		`type==='uid'`,
+		`type==='parent_uid'`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("agent UID UI missing %q", fragment)
+		}
+	}
+	if strings.Contains(page, `<th>组织</th>`) {
+		t.Fatal("agent table must not keep the cus_ organization column")
+	}
+}
+
 func TestCustomerAgentMoneyAndInviteUIContracts(t *testing.T) {
 	payload, err := os.ReadFile("templates/customer.html")
 	if err != nil {

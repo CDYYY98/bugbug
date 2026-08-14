@@ -1129,14 +1129,15 @@ func (s *Server) requireCustomerSession(w http.ResponseWriter, r *http.Request) 
 	}
 	token, err := customerSessionToken(r)
 	if err != nil {
-		writeError(w, errors.New("客户登录已失效"), http.StatusUnauthorized)
+		writeError(w, errors.New("请先登录"), http.StatusUnauthorized)
 		return CustomerPrincipal{}, false
 	}
 	principal, err := s.customers.PrincipalFromSession(r.Context(), token, time.Now())
 	if err != nil {
 		if errors.Is(err, ErrCustomerUnauthenticated) {
-			setCustomerSessionCookie(w, "", -time.Hour)
-			writeError(w, errors.New("客户登录已失效"), http.StatusUnauthorized)
+			// Do not clear the cookie here. A late 401 from page-load dashboard
+			// would overwrite a cookie just set by login/reset.
+			writeError(w, errors.New("请先登录"), http.StatusUnauthorized)
 			return CustomerPrincipal{}, false
 		}
 		writeError(w, errors.New("客户会话暂不可用"), http.StatusServiceUnavailable)

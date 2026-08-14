@@ -330,10 +330,10 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
   </section>
 
   <section class="panel" id="api" role="tabpanel">
-    <div class="section-head"><div class="section-title"><span class="ico"><svg class="ui-icon" aria-hidden="true"><use href="#i-link"></use></svg></span><div><h2>取货 API 接入</h2><p class="sub">程序化预定 OAuth 账号，库存、锁款、自动发货和分钟计费规则与网页端一致</p></div></div><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="hint">JSON API · HTTPS</span><button class="ghost help-open" type="button" data-help="api">本页说明</button></div></div>
+    <div class="section-head"><div class="section-title"><span class="ico"><svg class="ui-icon" aria-hidden="true"><use href="#i-link"></use></svg></span><div><h2>取货与 401 修复 API 接入</h2><p class="sub">程序化预定 OAuth 账号，并单独领取有效期内已修复的 401 账号 JSON</p></div></div><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="hint">JSON API · HTTPS</span><button class="ghost help-open" type="button" data-help="api">本页说明</button></div></div>
     <div class="grid2"><div><div class="caps">BASE URL</div><h3 id="api-base"></h3></div><p class="hint">API 适合服务端调用。客户密码与 Token 不得写入网页、公开仓库或客户端安装包；<code>X-Customer-Token</code> 仅保存在服务端密钥配置中。</p></div>
     <div id="api-docs"></div>
-    <article class="card" style="margin-top:16px"><h3>商品、计费与状态码</h3><div class="grid2"><div class="table-wrap compact" tabindex="0" aria-label="商品计费配置，可横向滚动查看完整信息"><table class="table"><tbody id="api-products"><tr><td colspan="3" class="empty">商品计费配置加载中…</td></tr></tbody></table></div><div class="status-grid"><div><b>200</b> 查询成功或自动发货完成</div><div><b>201</b> 预定订单创建并已锁款</div><div><b>202</b> 订单仍在等待补货</div><div><b>400</b> 商品或数量参数无效</div><div><b>401</b> Token 缺失、错误或已过期</div><div><b>402</b> 可用余额不足，订单未创建</div><div><b>409</b> 订单已取消、锁定已释放 / 幂等冲突</div></div></div><div class="notice" style="margin-top:12px"><b>结算公式：</b>商品基准价 × 账号交付时剩余有效秒数 ÷ 商品 <code>billing_base_seconds</code>。每个账号的费用独立四舍五入到分，最终以 <code>order.charged_fen</code> 为准；未使用的冻结金额写入 <code>released_fen</code> 并立即释放。网页端和 API 订单都由系统按商品 FIFO 自动发货。</div></article>
+    <article class="card" style="margin-top:16px"><h3>商品、计费与状态码</h3><div class="grid2"><div class="table-wrap compact" tabindex="0" aria-label="商品计费配置，可横向滚动查看完整信息"><table class="table"><tbody id="api-products"><tr><td colspan="3" class="empty">商品计费配置加载中…</td></tr></tbody></table></div><div class="status-grid"><div><b>200</b> 查询、下载或领取成功</div><div><b>201</b> 预定订单创建并已锁款</div><div><b>202</b> 订单仍在等待补货</div><div><b>400</b> 查询参数无效、Ticket 缺失、幂等键缺失或格式无效</div><div><b>401</b> Token 缺失、错误或已过期</div><div><b>402</b> 可用余额不足，订单未创建</div><div><b>404</b> 修复记录不存在或不属于当前组织</div><div><b>409</b> 订单、票据或幂等状态冲突，重新查询</div><div><b>422</b> 修复凭据暂不能生成合法 Sub2，票据未消费</div><div><b>429 / 503</b> 按 Retry-After 或指数退避后重试</div></div></div><div class="notice" style="margin-top:12px"><b>结算公式：</b>商品基准价 × 账号交付时剩余有效秒数 ÷ 商品 <code>billing_base_seconds</code>。每个账号的费用独立四舍五入到分，最终以 <code>order.charged_fen</code> 为准；未使用的冻结金额写入 <code>released_fen</code> 并立即释放。网页端和 API 订单都由系统按商品 FIFO 自动发货。</div></article>
     <article class="card" style="margin-top:16px"><div class="section-head"><div><h3>服务端长期凭据</h3><p class="hint">Token 只在创建时显示一次；数据库仅保存哈希。</p></div></div><div class="grid2"><label class="field">标签<input id="credential-label" maxlength="64" placeholder="production"></label><button class="primary" id="create-credential" type="button">创建 API Token</button></div><div class="notice" id="token-once" hidden><b>此 Token 仅展示一次，不会再次显示</b><pre class="code" id="token-value"></pre></div><div class="table-wrap" tabindex="0" aria-label="API Token，可横向滚动查看完整信息" style="margin-top:12px"><table class="table"><thead><tr><th>标签</th><th>前缀</th><th>创建时间</th><th>过期</th><th>状态</th><th></th></tr></thead><tbody id="credential-rows"><tr><td colspan="6" class="empty">暂无 API 凭据</td></tr></tbody></table></div></article>
   </section>
 
@@ -355,6 +355,7 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
       <div class="agent-meta">
         <span>UID <b id="agent-uid">—</b></span><span class="sep" aria-hidden="true"></span>
         <span>上级UID <b id="agent-parent-uid">—</b></span><span class="sep" aria-hidden="true"></span>
+        <span>上级代理 <b id="agent-parent-name">加载中…</b></span><span class="sep" aria-hidden="true"></span>
         <span>当前费率 <b id="agent-rate">—</b></span><span class="sep" aria-hidden="true"></span>
         <span>顶级代理 <b id="agent-top">否</b></span><span class="sep" aria-hidden="true"></span>
         <span>可用余额 <b id="agent-available">¥0.00</b></span><span class="sep" aria-hidden="true"></span>
@@ -795,7 +796,33 @@ function docs(){
       '  -H "X-Customer-Token: <customer-token>"',
       '  -H "Content-Type: application/json"',
       '  -d \'{"code":"CDK-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"}\''
-    ].join(nl),'兑换成功后余额与 redeem 账本在同一事务内写入；同一张 CDK 并发提交只会成功一次。']
+    ].join(nl),'兑换成功后余额与 redeem 账本在同一事务内写入；同一张 CDK 并发提交只会成功一次。'],
+    ['09','get','查询 401 修复记录','GET','/api/customer/recoveries?state=claimable&limit=50',[
+      'curl "'+base+'/api/customer/recoveries?state=claimable&limit=50"',
+      '  -H "X-Customer-Token: <customer-token>"',
+      '',
+      '# 200: recoveries[] / next_before_id / limit',
+      '# state: repairing | claimable | claimed | manual_review | expired',
+      '# 只有 claimable 项返回 claim_url / claim_ticket / claim_expires_at',
+      '# 下一页追加 before_id=<next_before_id>',
+      '# 400 recovery_query_invalid · 401 unauthorized · 429 rate_limited'
+    ].join(nl),'仅接受客户 API Token，浏览器 Cookie 不能代替。每 30–60 秒查询本组织已交付账号的修复状态；claimable 表示凭据已修复，即使 Hub 自动重推失败也可以领取。票据最长 1 小时且不晚于权益到期；每次查询会签发新票据，同一记录最多保留 3 张未消费票据。Token、票据和账号 JSON 不得写入 URL、LocalStorage 或日志。'],
+    ['10','post','领取单个已修复账号','POST','/api/customer/recoveries/{recovery_id}/claim',[
+      'curl -OJ -X POST "'+base+'/api/customer/recoveries/RECOVERY_ID/claim"',
+      '  -H "X-Customer-Token: <customer-token>"',
+      '  -H "X-Recovery-Ticket: <claim-ticket>"',
+      '  -H "Idempotency-Key: UNIQUE_RETRY_KEY"',
+      '  -H "Accept: application/json"',
+      '',
+      '# 请求无 body，不发送 Content-Type',
+      '# 200: 标准 Sub2 JSON，accounts 数组严格只有 1 个账号',
+      '# JSON 顶层严格只有 accounts / exported_at / proxies',
+      '# 响应头: X-Recovery-ID / X-Credential-Version / X-Content-SHA256',
+      '# 400 recovery_ticket_required / idempotency_key_required / idempotency_key_invalid',
+      '# 404 recovery_not_found',
+      '# 409 recovery_not_claimable / recovery_ticket_invalid / idempotency_conflict',
+      '# 422 recovery_payload_invalid · 503 recovery_store_unavailable'
+    ].join(nl),'仅 delivery_status=claimable 时可领取。成功会消费票据并使同一记录的其他未消费票据失效；首次成功后最多 10 分钟且不超过 recovery_expires_at，同一网络请求重试必须复用原 Ticket 和同一个 Idempotency-Key，服务端会返回字节完全一致的文件。409 后重新查询；422/503 不消费票据；429 按 Retry-After 退避。']
   ];
   const box=$('#api-docs');
   box.replaceChildren();
@@ -839,8 +866,13 @@ function renderAgentChildren(kids){const rows=$('#agent-child-rows');if(!rows)re
   mk('btn-info','修改费率',()=>{$('#agent-rate-child').value=String(uid);$('#agent-rate-target').textContent=`下级 UID ${uid} · ${account} · 当前费率 ${Number(c.rate).toFixed(1)}`;fillRateOptions($('#agent-rate-value'),agentMyRate,Number(c.rate));setInlineError('#agent-rate-error',null);invalidateRatePreview();openAgentModal('#modal-agent-rate')}),
   mk('btn-danger-soft','重置密码',()=>{$('#agent-reset-child').value=String(uid);$('#agent-reset-target').textContent=`下级 UID ${uid} · ${account}`;$('#agent-reset-password').value='';$('#agent-reset-result').hidden=true;$('#agent-reset-copy').hidden=true;setInlineError('#agent-reset-error',null);openAgentModal('#modal-agent-reset')})
 );td.append(actions);rows.append(tr)}}
+function setAgentParentName(value){const node=$('#agent-parent-name');if(node)node.textContent=value}
 async function loadAgent(){
-  const data=await api('/api/customer/agent/children');
+  setAgentParentName('加载中…');
+  let data;
+  try{data=await api('/api/customer/agent/children')}catch(error){setAgentParentName('加载失败');throw error}
+  const parentAgentName=String(data.parent_agent_name||'').trim();
+  setAgentParentName(parentAgentName||(data.is_top_agent?'平台主管':'未配置'));
   const tiers=await api('/api/customer/agent/tiers');
   const dash=dashboard||{};
   agentMyRate=Number(data.rate||0);

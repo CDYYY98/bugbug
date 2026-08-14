@@ -65,6 +65,41 @@ func TestCustomerPortalDownloadsWithAuthenticatedFetchAndBlob(t *testing.T) {
 	}
 }
 
+func TestCustomerPortalDocuments401RecoveryAPI(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`取货与 401 修复 API 接入`,
+		`['09','get','查询 401 修复记录'`,
+		`/api/customer/recoveries?state=claimable&limit=50`,
+		`state: repairing | claimable | claimed | manual_review | expired`,
+		`claim_url / claim_ticket / claim_expires_at`,
+		`recovery_query_invalid · 401 unauthorized · 429 rate_limited`,
+		`仅接受客户 API Token，浏览器 Cookie 不能代替`,
+		`票据最长 1 小时且不晚于权益到期`,
+		`同一记录最多保留 3 张未消费票据`,
+		`['10','post','领取单个已修复账号'`,
+		`X-Recovery-Ticket: <claim-ticket>`,
+		`Idempotency-Key: UNIQUE_RETRY_KEY`,
+		`请求无 body，不发送 Content-Type`,
+		`accounts 数组严格只有 1 个账号`,
+		`JSON 顶层严格只有 accounts / exported_at / proxies`,
+		`X-Recovery-ID / X-Credential-Version / X-Content-SHA256`,
+		`recovery_ticket_required / idempotency_key_required / idempotency_key_invalid`,
+		`recovery_not_claimable / recovery_ticket_invalid / idempotency_conflict`,
+		`recovery_payload_invalid · 503 recovery_store_unavailable`,
+		`首次成功后最多 10 分钟且不超过 recovery_expires_at`,
+		`同一网络请求重试必须复用原 Ticket 和同一个 Idempotency-Key`,
+		`服务端会返回字节完全一致的文件`,
+		`422/503 不消费票据`,
+		`429 按 Retry-After 退避`,
+		`修复凭据暂不能生成合法 Sub2，票据未消费`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer recovery API docs missing %q", fragment)
+		}
+	}
+}
+
 func TestCustomerPasswordFormsUseUnifiedCustomerBoundary(t *testing.T) {
 	page := customerPortalPage(t)
 	for _, fragment := range []string{

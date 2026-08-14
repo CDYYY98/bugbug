@@ -202,6 +202,7 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 	var meta AgentOrganizationPortalMeta
 	var defaultRate sql.NullFloat64
 	var parentUID sql.NullInt64
+	var parentAgentName sql.NullString
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT
 			COALESCE(org.uid, 0),
@@ -211,11 +212,12 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 			COALESCE(org.is_site_admin, FALSE),
 			COALESCE(org.allow_cross_topup, FALSE),
 			CASE WHEN org.invite_code_active THEN COALESCE(org.invite_code, '') ELSE '' END,
-			CASE WHEN org.invite_code_active THEN org.invite_default_rate::float8 ELSE NULL END
+			CASE WHEN org.invite_code_active THEN org.invite_default_rate::float8 ELSE NULL END,
+			parent.display_name
 		FROM customer_organizations org
 		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
 		WHERE org.id=$1`, organizationID).Scan(
-		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate)
+		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate, &parentAgentName)
 	if err != nil {
 		return AgentOrganizationPortalMeta{}, err
 	}
@@ -227,6 +229,10 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 		meta.InviteDefaultRate = &rate
 	}
 	meta.ParentUid = parentUIDPointer(parentUID)
+	if parentAgentName.Valid {
+		name := parentAgentName.String
+		meta.ParentAgentName = &name
+	}
 	return meta, nil
 }
 

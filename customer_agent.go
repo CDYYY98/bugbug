@@ -71,6 +71,7 @@ type AgentOrganizationPortalMeta struct {
 	AllowCrossTopup   bool     `json:"allow_cross_topup"`
 	InviteCode        string   `json:"invite_code"`
 	InviteDefaultRate *float64 `json:"invite_default_rate"`
+	ParentAgentName   *string  `json:"parent_agent_name"`
 }
 
 type CustomerAgentChildrenResponse struct {

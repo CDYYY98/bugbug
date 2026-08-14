@@ -23,6 +23,7 @@ const (
 	sub2ImportContractVersion = "sub2-codex-session-v4"
 	sub2GroupsPath            = "/api/v1/admin/groups"
 	sub2HealthPath            = "/api/v1/admin/accounts"
+	sub2ConcurrencyPath       = "/api/v1/admin/ops/concurrency"
 	cpaAuthFilesPath          = "/v0/management/auth-files"
 	cpaAuthFilesStatusPath    = "/v0/management/auth-files/status"
 	cpaAuthNamesCacheTTL      = 15 * time.Second
@@ -45,19 +46,23 @@ func (err *CustomerHubResponseTooLargeError) Error() string {
 }
 
 type CustomerHubAdapterConfig struct {
-	InternalID          string
-	HubID               string
-	HubType             string
-	BaseURL             string
-	APIKey              string
-	GroupIDs            []int
-	MonitorGroupID      int
-	MonitorGroupName    string
-	AccountConcurrency  int
-	AccountPriority     int
-	UpdateExisting      bool
-	LivePushEnabled     bool
-	PersistMonitorGroup func(ctx context.Context, groupID int, name string) error
+	InternalID             string
+	HubID                  string
+	HubType                string
+	BaseURL                string
+	APIKey                 string
+	GroupIDs               []int
+	MonitorGroupID         int
+	MonitorGroupName       string
+	AccountConcurrency     int
+	AccountPriority        int
+	AccountLoadFactor      int
+	ImportModels           []string
+	OpenAIPassthrough      bool
+	MonitorIntervalSeconds int
+	UpdateExisting         bool
+	LivePushEnabled        bool
+	PersistMonitorGroup    func(ctx context.Context, groupID int, name string) error
 }
 
 type CustomerHubCapacitySnapshot struct {
@@ -66,6 +71,17 @@ type CustomerHubCapacitySnapshot struct {
 	Status      string    `json:"status"`
 	Note        string    `json:"note"`
 	Approximate bool      `json:"approximate"`
+}
+
+// CustomerHubConcurrencySnapshot contains a measurement returned by the Hub,
+// not the customer-configured per-account concurrency ceiling. Keeping those
+// concepts separate prevents a static configuration value from being presented
+// as live utilization.
+type CustomerHubConcurrencySnapshot struct {
+	Active             int       `json:"active"`
+	Capacity           int       `json:"capacity"`
+	UtilizationPercent int       `json:"utilization_percent"`
+	ObservedAt         time.Time `json:"observed_at"`
 }
 
 type CustomerHubGroup struct {
@@ -132,6 +148,12 @@ func NewCustomerHubHTTPAdapter(config CustomerHubAdapterConfig, client *http.Cli
 		config.AccountConcurrency = 20
 	}
 	config.AccountPriority = normalizeHubAccountPriority(config.AccountPriority)
+	config.AccountLoadFactor = normalizeCustomerHubAccountLoadFactor(config.AccountLoadFactor)
+	config.MonitorIntervalSeconds = normalizeCustomerHubMonitorInterval(config.MonitorIntervalSeconds)
+	var err error
+	if config.ImportModels, err = normalizeCustomerHubImportModels(config.ImportModels); err != nil {
+		return nil, ErrCustomerHub
+	}
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
@@ -243,6 +265,75 @@ func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now
 		Available: available, ObservedAt: now.UTC(), Status: "available",
 		Note: fmt.Sprintf("live %s capacity total=%d (ETA approximation)", adapter.config.HubType, available), Approximate: forecastLead > 0,
 	}, nil
+}
+
+// SnapshotConcurrency reads the optional Sub2 operations-concurrency endpoint.
+// It intentionally accepts only explicit active/capacity field pairs. If a Hub
+// does not implement this API or returns an unknown schema, callers must treat
+// utilization as unavailable instead of deriving it from local configuration.
+func (adapter *CustomerHubHTTPAdapter) SnapshotConcurrency(ctx context.Context, now time.Time) (CustomerHubConcurrencySnapshot, error) {
+	if adapter == nil {
+		return CustomerHubConcurrencySnapshot{}, errors.New("hub adapter is nil")
+	}
+	if adapter.config.HubType != "sub2api" {
+		return CustomerHubConcurrencySnapshot{}, errors.New("hub concurrency is unsupported")
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, sub2ConcurrencyPath, nil)
+	if err != nil {
+		return CustomerHubConcurrencySnapshot{}, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubConcurrencySnapshot{}, err
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return CustomerHubConcurrencySnapshot{}, fmt.Errorf("hub concurrency http_%d", response.StatusCode)
+	}
+	active, capacity, ok := parseSub2ConcurrencySnapshot(body)
+	if !ok {
+		return CustomerHubConcurrencySnapshot{}, errors.New("hub concurrency response did not include an explicit active/capacity pair")
+	}
+	// A total of zero or a count beyond capacity is not a trustworthy live
+	// metric. Reject it rather than clamping and triggering purchases on it.
+	if capacity < 1 || active < 0 || active > capacity {
+		return CustomerHubConcurrencySnapshot{}, errors.New("hub concurrency response is outside valid bounds")
+	}
+	return CustomerHubConcurrencySnapshot{
+		Active:             active,
+		Capacity:           capacity,
+		UtilizationPercent: (active*100 + capacity - 1) / capacity,
+		ObservedAt:         now.UTC(),
+	}, nil
+}
+
+func parseSub2ConcurrencySnapshot(body []byte) (active, capacity int, ok bool) {
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return 0, 0, false
+	}
+	objects := make([]map[string]any, 0, 2)
+	if root, valid := decoded.(map[string]any); valid {
+		objects = append(objects, root)
+		if data, valid := root["data"].(map[string]any); valid {
+			objects = append(objects, data)
+		}
+	}
+	for _, object := range objects {
+		for _, pair := range [][2]string{
+			{"active", "capacity"},
+			{"active_connections", "max_connections"},
+			{"in_use", "capacity"},
+			{"used", "total"},
+			{"current", "limit"},
+		} {
+			candidateActive, activeOK := nonNegativeIntFromAny(object[pair[0]])
+			candidateCapacity, capacityOK := nonNegativeIntFromAny(object[pair[1]])
+			if activeOK && capacityOK {
+				return candidateActive, candidateCapacity, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
@@ -493,7 +584,11 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	if !containsHubGroupID(groupIDs, monitorGroup.ID) {
 		return SupplyImportReceipt{}, retryableSub2MonitorGroupError(errors.New(errSub2MonitorGroupNotReady))
 	}
-	payload := BuildSub2ImportPayload(content, name, groupIDs, adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting)
+	payload := BuildSub2ImportPayloadWithHubSettings(
+		content, name, groupIDs,
+		adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting,
+		adapter.config.AccountLoadFactor, adapter.config.ImportModels, adapter.config.OpenAIPassthrough,
+	)
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2ImportPath, payload)
 	if err != nil {
 		return SupplyImportReceipt{}, err

@@ -49,8 +49,20 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload["concurrency"].(float64) != 77 || payload["priority"].(float64) != 4 || payload["schedulable"] != true || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
+		if payload["concurrency"].(float64) != 77 || payload["priority"].(float64) != 4 || payload["load_factor"].(float64) != 81 || payload["schedulable"] != true || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
 			t.Fatalf("unexpected payload flags: %#v", payload)
+		}
+		credentialExtras, ok := payload["credential_extras"].(map[string]any)
+		if !ok {
+			t.Fatalf("credential_extras = %#v", payload["credential_extras"])
+		}
+		modelMapping, ok := credentialExtras["model_mapping"].(map[string]any)
+		if !ok || len(modelMapping) != 2 || modelMapping["gpt-5.6-sol"] != "gpt-5.6-sol" || modelMapping["gpt-5.4"] != "gpt-5.4" {
+			t.Fatalf("model mapping = %#v", credentialExtras)
+		}
+		extra, ok := payload["extra"].(map[string]any)
+		if !ok || extra["openai_passthrough"] != true {
+			t.Fatalf("extra = %#v", payload["extra"])
 		}
 		wantName := "Team Sub2 一小时--1小时--workspace"
 		if payload["name"] != wantName {
@@ -79,7 +91,12 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0,"account_id":123}`))
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_adapter_contract", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, MonitorGroupID: 12, AccountConcurrency: 77, AccountPriority: 4, UpdateExisting: false}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_adapter_contract", BaseURL: server.URL, APIKey: "sub2-secret",
+		GroupIDs: []int{7, 8}, MonitorGroupID: 12, AccountConcurrency: 77, AccountPriority: 4,
+		AccountLoadFactor: 81, ImportModels: []string{"gpt-5.6-sol", "gpt-5.4"}, OpenAIPassthrough: true,
+		UpdateExisting: false,
+	}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

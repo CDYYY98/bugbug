@@ -46,6 +46,7 @@ var requiredSupplyMigrations = []string{
 	"046_agent_uid_site_admin.sql",
 	"047_customer_hub_status.sql",
 	"048_sub2_account_binding.sql",
+	"049_customer_auto_replenish_triggers.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -225,6 +226,18 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 			)`,
 		},
 		{
+			label: "customer_auto_replenish_settings independent triggers",
+			query: `SELECT count(*)=5
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_auto_replenish_settings'
+				  AND column_name IN (
+				    'replenish_minimum', 'projected_interruption_enabled',
+				    'interruption_lead_minutes', 'utilization_trigger_enabled',
+				    'utilization_threshold_percent'
+				  )`,
+		},
+		{
 			label: "customer_auto_replenish_settings 3000 quantity limits",
 			query: `SELECT
 				pg_get_constraintdef(replenish.oid) LIKE '%3000%'
@@ -274,6 +287,17 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				WHERE table_schema=current_schema()
 				  AND table_name='customer_hub_connections' AND column_name='account_priority'
 			)`,
+		},
+		{
+			label: "customer_hub_connections import controls",
+			query: `SELECT count(*)=4
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_hub_connections'
+				  AND column_name IN (
+				    'account_load_factor', 'import_models_json',
+				    'openai_passthrough', 'monitor_interval_seconds'
+				  )`,
 		},
 		{
 			label: "customer_hub_status_latest",

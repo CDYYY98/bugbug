@@ -42,7 +42,7 @@ func TestCustomerHubStatusJSONIsSanitized(t *testing.T) {
 	allowed := map[string]bool{
 		"hub_id": true, "hub_type": true, "label": true, "state": true,
 		"observed_at": true, "schedulable_accounts": true, "account_concurrency": true,
-		"configured_capacity": true, "approximate": true, "error_code": true,
+		"configured_capacity": true, "monitor_interval_seconds": true, "approximate": true, "error_code": true,
 		"monitor_group_configured": true,
 	}
 	for field := range fields {
@@ -63,6 +63,18 @@ func TestCustomerHubStatusJSONIsSanitized(t *testing.T) {
 	}
 	if got := string(fields["configured_capacity"]); got != "0" {
 		t.Fatalf("zero configured capacity must remain visible, got %s", got)
+	}
+}
+
+func TestCustomerHubStatusStaleAfterHonorsConfiguredMonitorInterval(t *testing.T) {
+	if got, want := customerHubStatusStaleAfter(5), 15*time.Second; got != want {
+		t.Fatalf("five-second monitor stale delay=%s want %s", got, want)
+	}
+	if got, want := customerHubStatusStaleAfter(60), 3*time.Minute; got != want {
+		t.Fatalf("minute monitor stale delay=%s want %s", got, want)
+	}
+	if got, want := customerHubStatusStaleAfter(0), 15*time.Second; got != want {
+		t.Fatalf("zero monitor interval must normalize to five seconds, got %s want %s", got, want)
 	}
 }
 

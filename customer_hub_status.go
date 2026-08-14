@@ -16,13 +16,16 @@ import (
 )
 
 const (
-	customerHubStatusPollInterval         = time.Minute
-	customerHubStatusRequestTimeout       = 15 * time.Second
-	customerHubStatusRoundTimeout         = 45 * time.Second
-	customerHubStatusStaleAfter           = 3 * customerHubStatusPollInterval
-	customerHubStatusRoundLimit           = 50
-	customerHubStatusMaxConcurrent        = 4
-	customerHubStatusAdvisoryLock   int64 = 746314903
+	// The actual per-Hub interval is stored on customer_hub_connections. This
+	// small worker tick only makes the shortest supported five-second interval
+	// observable without turning every connection into a five-second poll.
+	customerHubStatusWorkerTick            = 5 * time.Second
+	customerHubStatusStaleMultiplier       = 3
+	customerHubStatusRequestTimeout        = 15 * time.Second
+	customerHubStatusRoundTimeout          = 45 * time.Second
+	customerHubStatusRoundLimit            = 50
+	customerHubStatusMaxConcurrent         = 4
+	customerHubStatusAdvisoryLock    int64 = 746314903
 )
 
 // CustomerHubStatus is the customer-safe projection of a Hub capacity sample.
@@ -38,6 +41,7 @@ type CustomerHubStatus struct {
 	SchedulableAccounts    *int64     `json:"schedulable_accounts,omitempty"`
 	AccountConcurrency     int        `json:"account_concurrency"`
 	ConfiguredCapacity     *int64     `json:"configured_capacity,omitempty"`
+	MonitorIntervalSeconds int        `json:"monitor_interval_seconds"`
 	Approximate            bool       `json:"approximate"`
 	ErrorCode              string     `json:"error_code,omitempty"`
 	MonitorGroupConfigured bool       `json:"monitor_group_configured"`
@@ -98,6 +102,18 @@ func customerHubConfiguredCapacity(available int, concurrency int) *int64 {
 // SnapshotCapacity for Sub2. SnapshotCapacity bootstraps a monitor group when
 // one is absent, which is a write. The monitoring path must be GET-only.
 func snapshotCustomerHubReadOnlyCapacity(ctx context.Context, adapter *CustomerHubHTTPAdapter, now time.Time) (CustomerHubCapacitySnapshot, error) {
+	return snapshotCustomerHubReadOnlyCapacityAtLead(ctx, adapter, now, 0)
+}
+
+func customerHubStatusStaleAfter(intervalSeconds int) time.Duration {
+	intervalSeconds = normalizeCustomerHubMonitorInterval(intervalSeconds)
+	return time.Duration(customerHubStatusStaleMultiplier*intervalSeconds) * time.Second
+}
+
+// snapshotCustomerHubReadOnlyCapacityAtLead is the GET-only form used by
+// policy previews. In particular, it must not call EnsureMonitorGroup: a
+// customer pressing “test policy” must not create or mutate Hub resources.
+func snapshotCustomerHubReadOnlyCapacityAtLead(ctx context.Context, adapter *CustomerHubHTTPAdapter, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
 	if adapter == nil {
 		return CustomerHubCapacitySnapshot{}, errors.New("hub adapter is nil")
 	}
@@ -105,12 +121,12 @@ func snapshotCustomerHubReadOnlyCapacity(ctx context.Context, adapter *CustomerH
 		if adapter.config.MonitorGroupID <= 0 {
 			return CustomerHubCapacitySnapshot{}, errors.New(errSub2MonitorGroupNotReady)
 		}
-		return adapter.snapshotSub2Capacity(ctx, now, 0)
+		return adapter.snapshotSub2Capacity(ctx, now, forecastLead)
 	}
-	return adapter.SnapshotCapacity(ctx, now, 0)
+	return adapter.SnapshotCapacity(ctx, now, forecastLead)
 }
 
-func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.Context, olderThan time.Time, limit int) ([]customerHubStatusTarget, error) {
+func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.Context, now time.Time, limit int) ([]customerHubStatusTarget, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return nil, errors.New("customer repository is not initialized")
 	}
@@ -125,9 +141,14 @@ func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.C
 		  ON status.hub_connection_id = connection.id
 		WHERE connection.api_key_cipher IS NOT NULL
 		  AND length(connection.api_key_cipher) > 0
-		  AND (status.observed_at IS NULL OR status.observed_at <= $1)
+		  AND (
+			status.observed_at IS NULL
+			OR status.observed_at <= $1 - (
+				GREATEST(COALESCE(connection.monitor_interval_seconds, 5), 5) * INTERVAL '1 second'
+			)
+		  )
 		ORDER BY status.observed_at NULLS FIRST, connection.updated_at, connection.id
-		LIMIT $2`, olderThan.UTC(), limit)
+		LIMIT $2`, now.UTC(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("list due Hub status targets: %w", err)
 	}
@@ -330,7 +351,7 @@ func (repository *CustomerRepository) ProcessCustomerHubStatusRound(ctx context.
 		_, _ = connection.Exec(unlockContext, `SELECT pg_advisory_unlock($1)`, customerHubStatusAdvisoryLock)
 	}()
 
-	targets, err := repository.listCustomerHubStatusTargets(ctx, now.Add(-customerHubStatusPollInterval), limit)
+	targets, err := repository.listCustomerHubStatusTargets(ctx, now, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -393,7 +414,8 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT connection.public_id, connection.hub_type, connection.label,
 		       connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0,
-		       connection.account_concurrency, COALESCE(connection.monitor_group_id, 0),
+		       connection.account_concurrency, COALESCE(connection.monitor_interval_seconds, 5),
+		       COALESCE(connection.monitor_group_id, 0),
 		       status.state, status.observed_at, status.schedulable_accounts,
 		       status.account_concurrency, status.configured_capacity,
 		       COALESCE(status.approximate, FALSE), COALESCE(status.error_code, '')
@@ -415,7 +437,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 		var savedConcurrency *int
 		if err := rows.Scan(
 			&item.HubID, &item.HubType, &item.Label, &configured,
-			&item.AccountConcurrency, &monitorGroupID,
+			&item.AccountConcurrency, &item.MonitorIntervalSeconds, &monitorGroupID,
 			&savedState, &item.ObservedAt, &item.SchedulableAccounts,
 			&savedConcurrency, &item.ConfiguredCapacity,
 			&item.Approximate, &savedError,
@@ -423,6 +445,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 			return nil, fmt.Errorf("scan Hub status: %w", err)
 		}
 		item.AccountConcurrency = normalizeCustomerHubConcurrency(item.AccountConcurrency)
+		item.MonitorIntervalSeconds = normalizeCustomerHubMonitorInterval(item.MonitorIntervalSeconds)
 		if savedConcurrency != nil && *savedConcurrency > 0 {
 			item.AccountConcurrency = *savedConcurrency
 		}
@@ -448,7 +471,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 			if savedError != nil {
 				item.ErrorCode = *savedError
 			}
-			if (item.State == "healthy" || item.State == "degraded") && item.ObservedAt != nil && now.UTC().Sub(*item.ObservedAt) > customerHubStatusStaleAfter {
+			if (item.State == "healthy" || item.State == "degraded") && item.ObservedAt != nil && now.UTC().Sub(*item.ObservedAt) > customerHubStatusStaleAfter(item.MonitorIntervalSeconds) {
 				item.State = "stale"
 			}
 		}

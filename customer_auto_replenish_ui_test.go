@@ -16,33 +16,50 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`<input name="execution_mode" value="live" hidden>`,
 		`name="hub_id"`,
 		`name="live_push"`,
-		`name="target_watermark"`,
 		`name="max_budget_yuan"`,
 		`name="cooldown_minutes"`,
 		`name="live_push_enabled"`,
-		`name="trigger_mode"`,
 		`name="replenish_on_schedule" type="checkbox"`,
 		`name="replenish_on_eta" type="checkbox"`,
+		`name="replenish_minimum"`,
+		`name="projected_interruption_enabled"`,
+		`name="interruption_lead_minutes"`,
+		`name="utilization_trigger_enabled"`,
+		`name="utilization_threshold_percent"`,
+		`name="account_load_factor"`,
+		`name="monitor_interval_seconds"`,
+		`name="openai_passthrough"`,
+		`id="model-tags"`,
+		`id="model-input"`,
 		`id="mode-schedule-fields"`,
-		`id="mode-watermark-fields"`,
 		`id="runtime-last-execution"`,
 		`id="runtime-next-evaluation"`,
 		`id="runtime-error"`,
+		`id="runtime-reason"`,
+		`id="settings-evaluation"`,
+		`id="settings-evaluation-facts"`,
 		`max_budget_fen:budgetFen`,
-		`target_watermark:target`,
-		`trigger_mode:triggerMode`,
-		`replenish_on_eta:watermarkEnabled`,
+		`replenish_minimum:replenishMinimum`,
+		`projected_interruption_enabled:projectedEnabled`,
+		`interruption_lead_minutes:interruptionLead`,
+		`utilization_trigger_enabled:utilizationEnabled`,
+		`utilization_threshold_percent:utilizationThreshold`,
+		`replenish_on_eta:projectedEnabled`,
 		`replenish_on_schedule:scheduleEnabled`,
+		`account_load_factor:loadFactor`,
+		`monitor_interval_seconds:monitorInterval`,
+		`openai_passthrough:!!f.openai_passthrough.checked`,
+		`import_models:modelTags`,
 		`function triggerSelectionFromSettings`,
-		`return 'both'`,
-		`if(!scheduleEnabled&&!watermarkEnabled)`,
-		`const replenishLimit=Math.max(configuredReplenishLimit,scheduleEnabled?scheduleQty:1);`,
+		`if(!scheduleEnabled&&!projectedEnabled&&!utilizationEnabled)`,
+		`if(replenishMinimum>replenishLimit)`,
 		`function syncTriggerModeUI`,
 		`<details class="advanced-settings">`,
-		`<summary>高级设置`,
-		`>保存并测试规则</button>`,
+		`<summary>高级策略设置`,
+		`>测试当前草稿</button>`,
 		`测试规则只预览当前条件和预计补货数量，不会直接创建订单或扣款。`,
-		`await saveAutoReplenishSettings($('#settings-form'),false)`,
+		`function autoReplenishSettingsDraft`,
+		`body:JSON.stringify(draft)`,
 		`execution_mode:mode`,
 		`live_push:true`,
 		`active=!!s.enabled&&s.execution_mode==='live'`,
@@ -52,9 +69,15 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`delete_cpa_ws_on_402:form.delete_cpa_ws_on_402`,
 		`席位 TTL 到期后从 CPA 删除对应文件`,
 		`工作区出现 402/停用时删除该工作区在 CPA 上的全部席位`,
-		`按开车时刻硬间隔补固定数量`,
+		`按硬间隔补指定数量`,
 		`到点释放未完成采购`,
 		`已交付继续异步推送`,
+		`function renderSettingsEvaluation`,
+		`const evaluationBlockedReasons`,
+		`hub_capacity_unavailable`,
+		`function settingsEvaluationMessage`,
+		`lastSettingsEvaluation=ev`,
+		`renderSettingsEvaluation(ev)`,
 	}
 	for _, fragment := range required {
 		if !strings.Contains(page, fragment) {
@@ -68,6 +91,79 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		t.Fatal("customer UI still exposes the internal shadow/live mode selector")
 	}
 	if strings.Contains(page, `<input type="radio" name="trigger_mode"`) {
-		t.Fatal("customer UI still makes schedule and watermark mutually exclusive")
+		t.Fatal("customer UI still makes replenish triggers mutually exclusive")
+	}
+	if strings.Count(page, `id="settings-reason"`) != 1 {
+		t.Fatal("customer UI must keep the evaluation reason ID unique")
+	}
+	for _, forbidden := range []string{
+		`name="trigger_mode"`,
+		`trigger_mode:triggerMode`,
+	} {
+		if strings.Contains(page, forbidden) {
+			t.Fatalf("customer UI still sends obsolete trigger state %q", forbidden)
+		}
+	}
+	if !strings.Contains(page, `name="projected_interruption_enabled" type="checkbox" checked`) {
+		t.Fatal("customer UI must enable projected interruption by default")
+	}
+	if strings.Contains(page, `name="replenish_on_schedule" type="checkbox" checked`) {
+		t.Fatal("customer UI must not enable scheduled replenishment by default")
+	}
+	for _, forbidden := range []string{
+		`>水位补齐<`,
+		`Admin 邮箱`,
+		`Admin 密码`,
+	} {
+		if strings.Contains(page, forbidden) {
+			t.Fatalf("customer UI still exposes deprecated control %q", forbidden)
+		}
+	}
+}
+
+func TestCustomerSettingsDraftPreviewDoesNotSave(t *testing.T) {
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	start := strings.Index(page, "$('#evaluate-settings').onclick")
+	if start < 0 {
+		t.Fatal("customer draft preview handler is missing")
+	}
+	end := strings.Index(page[start:], "if($('#restore-models'))")
+	if end < 0 {
+		t.Fatal("customer draft preview handler terminator is missing")
+	}
+	handler := page[start : start+end]
+	if strings.Contains(handler, "saveAutoReplenishSettings") {
+		t.Fatal("draft preview must not persist settings before evaluation")
+	}
+	if !strings.Contains(handler, "JSON.stringify(draft)") {
+		t.Fatal("draft preview must send the current form draft")
+	}
+	if !strings.Contains(handler, "settingsEvaluationMessage(ev)") {
+		t.Fatal("draft preview must distinguish unavailable Hub data from no replenishment")
+	}
+
+	serverSource, err := os.ReadFile("customer_server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := string(serverSource)
+	start = strings.Index(server, "func (s *Server) customerEvaluateSettings")
+	if start < 0 {
+		t.Fatal("customer draft preview endpoint is missing")
+	}
+	end = strings.Index(server[start:], "func (s *Server) customerListAutoReplenishRuns")
+	if end < 0 {
+		t.Fatal("customer draft preview endpoint terminator is missing")
+	}
+	handler = server[start : start+end]
+	if strings.Contains(handler, "SaveAutoReplenishSettings(") {
+		t.Fatal("draft preview endpoint must not persist settings")
+	}
+	if !strings.Contains(handler, "evaluateAutoReplenishPreviewWithSettings") {
+		t.Fatal("draft preview endpoint must evaluate its in-memory draft")
 	}
 }

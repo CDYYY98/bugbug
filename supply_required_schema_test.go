@@ -45,6 +45,29 @@ func TestSub2AccountBindingMigrationContract(t *testing.T) {
 	}
 }
 
+func TestAutoReplenishTriggersMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/049_customer_auto_replenish_triggers.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"replenish_minimum",
+		"projected_interruption_enabled",
+		"interruption_lead_minutes",
+		"utilization_trigger_enabled",
+		"utilization_threshold_percent",
+		"account_load_factor",
+		"import_models_json",
+		"openai_passthrough",
+		"monitor_interval_seconds",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 049 missing %q", required)
+		}
+	}
+}
+
 func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	want := []string{
 		"028_strict_agent_rate_ladder.sql",
@@ -68,6 +91,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"046_agent_uid_site_admin.sql",
 		"047_customer_hub_status.sql",
 		"048_sub2_account_binding.sql",
+		"049_customer_auto_replenish_triggers.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

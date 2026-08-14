@@ -307,7 +307,7 @@ func (hub *deliveryWarrantyIntegrationHub) serveHTTP(w http.ResponseWriter, requ
 		hub.handleImport(w, request)
 	case request.Method == http.MethodPost && request.URL.Path == fmt.Sprintf("%s/%d/apply-oauth-credentials", sub2HealthPath, hub.accountID):
 		hub.handleApplyOAuthCredentials(w, request)
-	case request.Method == http.MethodPut && request.URL.Path == fmt.Sprintf("%s/%d", sub2HealthPath, hub.accountID):
+	case request.Method == http.MethodPost && request.URL.Path == fmt.Sprintf("%s/%d/schedulable", sub2HealthPath, hub.accountID):
 		hub.handleEnableSchedulable(w, request)
 	case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
 		w.Header().Set("Content-Type", "application/json")

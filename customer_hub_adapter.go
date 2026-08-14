@@ -524,7 +524,23 @@ func (adapter *CustomerHubHTTPAdapter) updateSub2AccountName(ctx context.Context
 }
 
 func (adapter *CustomerHubHTTPAdapter) enableSub2AccountScheduling(ctx context.Context, accountID int64) error {
-	return adapter.patchSub2Account(ctx, accountID, map[string]any{"schedulable": true}, "enable_schedulable")
+	if accountID <= 0 {
+		return errors.New("sub2 account id must be positive")
+	}
+	// Sub2's PUT /accounts/:id UpdateAccountRequest has no schedulable field.
+	// The dedicated toggle is POST /accounts/:id/schedulable.
+	request, err := adapter.newJSONRequest(ctx, http.MethodPost, fmt.Sprintf("%s/%d/schedulable", sub2HealthPath, accountID), map[string]any{"schedulable": true})
+	if err != nil {
+		return err
+	}
+	response, _, err := adapter.do(request)
+	if err != nil {
+		return fmt.Errorf("%w: sub2 account enable_schedulable request failed", ErrSupplyOperationUncertain)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("%w: sub2 account enable_schedulable http_%d", ErrSupplyOperationUncertain, response.StatusCode)
+	}
+	return nil
 }
 
 func (adapter *CustomerHubHTTPAdapter) patchSub2Account(ctx context.Context, accountID int64, payload map[string]any, operation string) error {

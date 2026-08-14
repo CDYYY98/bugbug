@@ -30,7 +30,7 @@ func TestNormalizeHubBaseURL(t *testing.T) {
 }
 
 func TestBuildSub2ImportPayload(t *testing.T) {
-	payload := BuildSub2ImportPayload(`{"email":"a@b.c"}`, "a@b.c", []int{8}, 20, true)
+	payload := BuildSub2ImportPayload(`{"email":"a@b.c"}`, "a@b.c", []int{8}, 20, 3, true)
 	raw, _ := json.Marshal(payload)
 	if !json.Valid(raw) {
 		t.Fatal("invalid json")
@@ -40,6 +40,53 @@ func TestBuildSub2ImportPayload(t *testing.T) {
 	}
 	if payload["content"] != `{"email":"a@b.c"}` {
 		t.Fatalf("content = %#v", payload["content"])
+	}
+	if payload["concurrency"] != 20 {
+		t.Fatalf("concurrency = %#v", payload["concurrency"])
+	}
+	if payload["priority"] != 3 {
+		t.Fatalf("priority = %#v, must stay independent of concurrency", payload["priority"])
+	}
+	if payload["schedulable"] != true {
+		t.Fatalf("schedulable = %#v, import must default to true", payload["schedulable"])
+	}
+}
+
+func TestBuildSub2ImportPayloadDefaultsPriorityAndSchedulable(t *testing.T) {
+	payload := BuildSub2ImportPayload(`{"email":"a@b.c"}`, "a@b.c", nil, 0, -8, false)
+	if payload["concurrency"] != 20 {
+		t.Fatalf("default concurrency = %#v", payload["concurrency"])
+	}
+	if payload["priority"] != 0 {
+		t.Fatalf("negative priority should clamp to 0, got %#v", payload["priority"])
+	}
+	if payload["schedulable"] != true {
+		t.Fatal("schedulable must stay true even when omitted from Hub settings")
+	}
+	high := BuildSub2ImportPayload("{}", "n", []int{}, 30, 5000, true)
+	if high["priority"] != 1000 {
+		t.Fatalf("priority above 1000 should clamp, got %#v", high["priority"])
+	}
+	if high["concurrency"] == high["priority"] {
+		t.Fatal("priority must not copy concurrency")
+	}
+}
+
+func TestNormalizeHubAccountPriority(t *testing.T) {
+	if got := normalizeHubAccountPriority(-1); got != 0 {
+		t.Fatalf("negative = %d", got)
+	}
+	if got := normalizeHubAccountPriority(0); got != 0 {
+		t.Fatalf("zero = %d", got)
+	}
+	if got := normalizeHubAccountPriority(7); got != 7 {
+		t.Fatalf("passthrough = %d", got)
+	}
+	if got := normalizeHubAccountPriority(1000); got != 1000 {
+		t.Fatalf("max = %d", got)
+	}
+	if got := normalizeHubAccountPriority(1001); got != 1000 {
+		t.Fatalf("clamp = %d", got)
 	}
 }
 

@@ -160,7 +160,7 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 		       COALESCE(warranty.current_credential_fingerprint, ''),
 		       pickup.public_id, item.ordinal, identity.id,
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
-		       hub.group_ids_json, hub.account_concurrency
+		       hub.group_ids_json, hub.account_concurrency, hub.account_priority
 		FROM customer_delivery_warranties warranty
 		JOIN customer_hub_connections hub ON hub.id = warranty.hub_id
 		JOIN supply_delivery_items item ON item.id = warranty.delivery_item_id
@@ -196,12 +196,12 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 		var item deliveryWarrantyRecord
 		var hubPublicID, hubType, baseURL string
 		var apiKeyCipher, groupRaw []byte
-		var concurrency int
+		var concurrency, priority int
 		if err := rows.Scan(
 			&item.ID, &item.DeliveryItemID, &item.HubID, &item.OrganizationID, &item.HubAccountID,
 			&item.Email, &item.WorkspaceID, &item.WarrantyExpiresAt, &item.State, &item.RepairCount,
 			&item.CurrentCredentialFingerprint, &item.PublicOrderID, &item.Ordinal, &item.IdentityID,
-			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &concurrency,
+			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &concurrency, &priority,
 		); err != nil {
 			return nil, fmt.Errorf("scan due delivery warranty: %w", err)
 		}
@@ -214,7 +214,7 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 			config := CustomerHubAdapterConfig{
 				InternalID: item.HubID, HubID: hubPublicID, HubType: hubType,
 				BaseURL: baseURL, APIKey: apiKey, AccountConcurrency: concurrency,
-				UpdateExisting: true, LivePushEnabled: true,
+				AccountPriority: priority, UpdateExisting: true, LivePushEnabled: true,
 			}
 			if err := json.Unmarshal(groupRaw, &config.GroupIDs); err != nil {
 				config.GroupIDs = []int{}

@@ -170,6 +170,9 @@ func TestPickupPushGenerationBindsPayloadOptions(t *testing.T) {
 		"account_concurrency": func(config *CustomerHubAdapterConfig) {
 			config.AccountConcurrency = 31
 		},
+		"account_priority": func(config *CustomerHubAdapterConfig) {
+			config.AccountPriority = 9
+		},
 		"update_existing": func(config *CustomerHubAdapterConfig) {
 			config.UpdateExisting = false
 		},

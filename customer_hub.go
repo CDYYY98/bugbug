@@ -37,6 +37,7 @@ type CustomerHubConnection struct {
 	AdminPasswordConfigured bool       `json:"admin_password_configured"`
 	GroupIDs                []int      `json:"group_ids"`
 	AccountConcurrency      int        `json:"account_concurrency"`
+	AccountPriority         int        `json:"account_priority"`
 	UpdateExisting          bool       `json:"update_existing"`
 	LivePushEnabled         bool       `json:"live_push_enabled"`
 	LivePushAllowed         bool       `json:"live_push_allowed"`
@@ -58,6 +59,7 @@ type CustomerHubUpsertInput struct {
 	AdminPassword      string `json:"admin_password"`
 	GroupIDs           []int  `json:"group_ids"`
 	AccountConcurrency int    `json:"account_concurrency"`
+	AccountPriority    int    `json:"account_priority"`
 	UpdateExisting     *bool  `json:"update_existing"`
 	// LivePushEnabled is a customer-level switch and still requires the global
 	// CODEXFLOW_HUB_LIVE_PUSH gate before it can be enabled.
@@ -77,7 +79,7 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 			api_key_cipher IS NOT NULL AND length(api_key_cipher) > 0,
 			admin_email,
 			admin_password_cipher IS NOT NULL AND length(admin_password_cipher) > 0,
-			group_ids_json, account_concurrency, update_existing, live_push_enabled,
+			group_ids_json, account_concurrency, account_priority, update_existing, live_push_enabled,
 			last_validated_at, last_validation_status, last_validation_note, updated_at
 		FROM customer_hub_connections
 		WHERE organization_id = $1
@@ -94,7 +96,7 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 		if err := rows.Scan(
 			&item.PublicID, &item.HubType, &item.Label, &item.BaseURL,
 			&item.APIKeyConfigured, &item.AdminEmail, &item.AdminPasswordConfigured,
-			&groupRaw, &item.AccountConcurrency, &item.UpdateExisting, &item.LivePushEnabled,
+			&groupRaw, &item.AccountConcurrency, &item.AccountPriority, &item.UpdateExisting, &item.LivePushEnabled,
 			&item.LastValidatedAt, &item.LastValidationStatus, &item.LastValidationNote, &item.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -134,6 +136,13 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 	}
 	if concurrency < 1 || concurrency > 500 {
 		return CustomerHubConnection{}, ErrCustomerHub
+	}
+	priority := 0
+	if hubType == "sub2api" {
+		if input.AccountPriority < 0 || input.AccountPriority > 1000 {
+			return CustomerHubConnection{}, ErrCustomerHub
+		}
+		priority = input.AccountPriority
 	}
 	updateExisting := true
 	if input.UpdateExisting != nil {
@@ -201,12 +210,12 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 			INSERT INTO customer_hub_connections(
 				id, organization_id, public_id, hub_type, label, base_url,
 				api_key_cipher, api_key_fingerprint, admin_email, admin_password_cipher,
-				group_ids_json, account_concurrency, update_existing, live_push_enabled,
+				group_ids_json, account_concurrency, account_priority, update_existing, live_push_enabled,
 				last_validation_status, last_validation_note, created_at, updated_at
 			) VALUES (
-				$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,'saved',$15,$16,$16
+				$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'saved',$16,$17,$17
 			)`, id, principal.OrganizationID, publicID, hubType, label, baseURL,
-			apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, updateExisting, livePush, liveNote, now.UTC()); err != nil {
+			apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("insert hub connection: %w", err)
 		}
 	} else {
@@ -219,12 +228,13 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 				admin_password_cipher = $6,
 				group_ids_json = $7::jsonb,
 				account_concurrency = $8,
-				update_existing = $9,
-				live_push_enabled = $10,
+				account_priority = $9,
+				update_existing = $10,
+				live_push_enabled = $11,
 				last_validation_status = 'saved',
-				last_validation_note = $11,
-				updated_at = $12
-			WHERE id = $1`, existingID, baseURL, apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, updateExisting, livePush, liveNote, now.UTC()); err != nil {
+				last_validation_note = $12,
+				updated_at = $13
+			WHERE id = $1`, existingID, baseURL, apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("update hub connection: %w", err)
 		}
 	}
@@ -396,12 +406,24 @@ func fingerprintSecretBytes(value []byte) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// BuildSub2ImportPayload documents the offline-observed Sub2 admin import shape.
-// It is used by tests and future live adapters; it does not perform network I/O.
-func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, concurrency int, updateExisting bool) map[string]any {
+func normalizeHubAccountPriority(priority int) int {
+	if priority < 0 {
+		return 0
+	}
+	if priority > 1000 {
+		return 1000
+	}
+	return priority
+}
+
+// BuildSub2ImportPayload documents the Sub2 admin import shape.
+// priority is independent of concurrency (lower number is scheduled first).
+// schedulable is always true on import/create/re-add; it is not a Hub settings field.
+func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, concurrency, priority int, updateExisting bool) map[string]any {
 	if concurrency < 1 {
 		concurrency = 20
 	}
+	priority = normalizeHubAccountPriority(priority)
 	if groupIDs == nil {
 		groupIDs = []int{}
 	}
@@ -410,6 +432,8 @@ func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, con
 		"name":                       name,
 		"group_ids":                  groupIDs,
 		"concurrency":                concurrency,
+		"priority":                   priority,
+		"schedulable":                true,
 		"update_existing":            updateExisting,
 		"confirm_mixed_channel_risk": true,
 	}

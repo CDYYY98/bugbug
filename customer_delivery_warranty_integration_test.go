@@ -307,6 +307,8 @@ func (hub *deliveryWarrantyIntegrationHub) serveHTTP(w http.ResponseWriter, requ
 		hub.handleImport(w, request)
 	case request.Method == http.MethodPost && request.URL.Path == fmt.Sprintf("%s/%d/apply-oauth-credentials", sub2HealthPath, hub.accountID):
 		hub.handleApplyOAuthCredentials(w, request)
+	case request.Method == http.MethodPut && request.URL.Path == fmt.Sprintf("%s/%d", sub2HealthPath, hub.accountID):
+		hub.handleEnableSchedulable(w, request)
 	case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"data":{"items":[{"id":%d,"name":%q,"status":"error","schedulable":false,"email":%q,"error_message":"API returned 401: Unauthorized","has_refresh_token":true}],"total":1,"pages":1}}`, hub.accountID, hub.email, hub.email)
@@ -402,6 +404,22 @@ func (hub *deliveryWarrantyIntegrationHub) handleApplyOAuthCredentials(w http.Re
 	hub.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = fmt.Fprintf(w, `{"data":{"id":%d,"updated":true}}`, hub.accountID)
+}
+
+func (hub *deliveryWarrantyIntegrationHub) handleEnableSchedulable(w http.ResponseWriter, request *http.Request) {
+	var payload map[string]any
+	if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+		hub.fail("decode enable-schedulable payload: %v", err)
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+	if payload["schedulable"] != true {
+		hub.fail("enable-schedulable omitted schedulable=true: %#v", payload)
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"data":{"id":%d,"schedulable":true}}`, hub.accountID)
 }
 
 func (hub *deliveryWarrantyIntegrationHub) handleRefresh(w http.ResponseWriter, request *http.Request) {

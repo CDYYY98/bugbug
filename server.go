@@ -29,6 +29,7 @@ type Server struct {
 	mux                 *http.ServeMux
 	auth                *serverBasicAuth
 	customers           *CustomerRepository
+	localHubPreview     *LocalHubPreviewSnapshot
 	registrationLimiter *customerRegistrationLimiter
 	apiLimiter          *customerAPILimiter
 	mailer              *SMTPMailer
@@ -53,6 +54,14 @@ type requestConfigPatch struct {
 }
 
 func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error) {
+	return newServer(store, nil, supplyDatabases...)
+}
+
+func NewLocalHubPreviewServer(snapshot LocalHubPreviewSnapshot) (*Server, error) {
+	return newServer(nil, &snapshot)
+}
+
+func newServer(store *Store, localHubPreview *LocalHubPreviewSnapshot, supplyDatabases ...*SupplyPostgres) (*Server, error) {
 	auth, err := loadServerBasicAuth()
 	if err != nil {
 		return nil, err
@@ -79,6 +88,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	workerContext, cancelWorkers := context.WithCancel(context.Background())
 	server := &Server{
 		store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers,
+		localHubPreview:     localHubPreview,
 		registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv(),
 		workerContext: workerContext, cancelWorkers: cancelWorkers,
 	}
@@ -179,6 +189,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("GET /api/customer/ledger", server.customerListLedger)
 	server.mux.HandleFunc("POST /api/customer/logout", server.customerLogout)
 	server.mux.HandleFunc("GET /api/customer/me", server.customerMe)
+	server.mux.HandleFunc("GET /api/customer/local-hub-preview", server.customerLocalHubPreview)
 	server.mux.HandleFunc("GET /api/customer/dashboard", server.customerDashboard)
 	server.mux.HandleFunc("GET /api/customer/products", server.customerProducts)
 	server.mux.HandleFunc("GET /api/customer/balance", server.customerBalance)
@@ -200,7 +211,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("GET /api/supplier/v1/uploads/{id}/items", server.supplierListSupplyUploadItems)
 	server.mux.HandleFunc("GET /api/supplier/v1/stats", server.supplierSupplyStats)
 	server.mux.HandleFunc("GET /{$}", server.customerIndex)
-	if customerDatabase != nil {
+	if customerDatabase != nil && localHubPreview == nil {
 		server.startWorker(server.runCommerceOutboxWorker)
 		server.startWorker(server.runShadowAutoReplenishWorker)
 		server.startWorker(server.runPickupFulfillmentWorker)
@@ -254,6 +265,16 @@ func (s *Server) Handler() http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Vary", "Authorization, X-Admin-Token")
 		}
+		if s.localHubPreview != nil {
+			if unsafeMethod(r.Method) {
+				writeError(w, errors.New("本机 Hub 预览为只读模式"), http.StatusMethodNotAllowed)
+				return
+			}
+			if r.URL.Path != "/" && r.URL.Path != "/api/customer/local-hub-preview" {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		if unsafeMethod(r.Method) && !sameOriginWrite(r) && customerAPITokenFromRequest(r) == "" && adminAPITokenFromRequest(r) == "" {
 			writeError(w, errors.New("跨站写请求被拒绝"), http.StatusForbidden)
 			return
@@ -292,6 +313,14 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.mux.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) customerLocalHubPreview(w http.ResponseWriter, r *http.Request) {
+	if s.localHubPreview == nil || !localHubPreviewRequestAllowed(r) {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, newLocalHubPreviewPayload(*s.localHubPreview), http.StatusOK)
 }
 
 func unsafeMethod(method string) bool {

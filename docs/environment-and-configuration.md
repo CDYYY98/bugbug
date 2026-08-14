@@ -57,6 +57,10 @@
 | `-migrate-only` | 只跑 PG migrations 后退出（需 `CODEXFLOW_DATABASE_URL`） |
 | `-verify-r2` | 检查 bucket 可达后退出 |
 | `-smoke-test-r2` | 加密上传/下载/删除探针后退出 |
+| `-export-local-hub-preview <file\|->` | 读取已保存 Hub 的容量汇总，输出脱敏快照；`-` 写到 stdout |
+| `-local-hub-preview-file <file>` | 加载脱敏快照并开启本机只读预览；仅允许监听 `127.0.0.1`、`::1` 或 `localhost` |
+| `-local-hub-preview-customer <login\|email>` | 导出 Hub 快照时的客户登录名或邮箱；导出命令必填 |
+| `-local-hub-preview-hub <id>` | 多个已保存 Hub 时选择要读取的 Hub |
 
 生产 BT 命令：
 
@@ -151,6 +155,29 @@ $env:CODEXFLOW_ADMIN_USERNAME = 'admin'
 $env:CODEXFLOW_ADMIN_PASSWORD_HASH = '<bcrypt>'
 go run . -host 127.0.0.1 -port 8000
 ```
+
+### 5.1 本机只读 Hub 容量预览
+
+该流程只用于查看当前 Hub 的脱敏容量汇总。导出代码只执行 PostgreSQL 查询和 Hub `GET /api/v1/admin/accounts`，不会创建订单、写余额、保存配置或触发推送。
+
+1. 在持有已保存 Hub 配置和解密材料的受控环境导出快照：
+
+```text
+codex-flow-linux -export-local-hub-preview - -local-hub-preview-customer <customer-login>
+```
+
+   Sub2 必须已有保存的监控分组；导出器缺少该分组时会拒绝，而不会创建分组、写回配置或触发任何 Hub 写操作。
+
+2. 将 stdout 保存为本机 `runs/local-preview/hub-snapshot.json`。快照 schema 会拒绝未知字段，且只含 Hub 类型、可调度账号数、配置并发、采样时间和状态；不含 Hub 地址、密钥、密文、分组、客户身份或任何账号明细。
+3. 本机启动预览。即使 shell 中有 `CODEXFLOW_DATABASE_URL`，预览模式也会忽略它：
+
+```powershell
+go run . -host 127.0.0.1 -port 8000 -local-hub-preview-file runs/local-preview/hub-snapshot.json
+```
+
+4. 打开 `http://127.0.0.1:8000/?local_hub_preview=1`。这个专用模式只允许本机客户端读取预览接口；其他客户 API 返回 404，写请求返回 405，且不会启动后台 worker。
+
+快照写入使用私有临时文件再替换目标文件；在 POSIX 系统上模式为 `0600`。Windows 上不要仅依赖 Unix mode 断言 ACL，仍应把文件保存在当前用户的受控目录。OAuth 美元额度、消耗速率、实时并发占用与连续供给预测没有可靠数据源时必须明确显示为“未提供”，不能显示成 `$0`。
 
 集成测试：
 

@@ -384,7 +384,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 		       connection.account_concurrency, COALESCE(connection.monitor_group_id, 0),
 		       status.state, status.observed_at, status.schedulable_accounts,
 		       status.account_concurrency, status.configured_capacity,
-		       status.approximate, status.error_code
+		       COALESCE(status.approximate, FALSE), COALESCE(status.error_code, '')
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status
 		  ON status.hub_connection_id=connection.id

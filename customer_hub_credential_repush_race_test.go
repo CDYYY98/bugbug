@@ -197,9 +197,13 @@ func TestCredentialRepushRaceMatrix(t *testing.T) {
 		enqueued, err := fx.repository.EnqueueCredentialRepushForUpdatedIdentities(fx.ctx, []credentialRepushIdentity{
 			{IdentityID: fx.identityID, Fingerprint: fx.fp2},
 		}, "", now.Add(9*time.Second))
-		if err != nil || enqueued != 0 {
+		if err != nil || enqueued != 1 {
 			t.Fatalf("gate off enqueue=%d err=%v", enqueued, err)
 		}
+		if _, err := fx.repository.ProcessCredentialRepushRound(fx.ctx, now.Add(10*time.Second), fx.hubServer.Client()); err != nil {
+			t.Fatal(err)
+		}
+		assertRepushJobState(t, fx.ctx, fx.database, fx.fp2, "deferred")
 	})
 
 	t.Run("live_push_gate_off_enqueue", func(t *testing.T) {
@@ -217,8 +221,91 @@ func TestCredentialRepushRaceMatrix(t *testing.T) {
 		enqueued, err := fx.repository.EnqueueCredentialRepushForUpdatedIdentities(fx.ctx, []credentialRepushIdentity{
 			{IdentityID: fx.identityID, Fingerprint: fx.fp2},
 		}, "", now.Add(9*time.Second))
-		if err != nil || enqueued != 0 {
+		if err != nil || enqueued != 1 {
 			t.Fatalf("live push off enqueue=%d err=%v", enqueued, err)
+		}
+		if _, err := fx.repository.ProcessCredentialRepushRound(fx.ctx, now.Add(10*time.Second), fx.hubServer.Client()); err != nil {
+			t.Fatal(err)
+		}
+		assertRepushJobState(t, fx.ctx, fx.database, fx.fp2, "deferred")
+	})
+
+	t.Run("manual_request_bypasses_auto_repush_gate", func(t *testing.T) {
+		fx := newCredentialRepushRaceFixture(t, databaseURL, "manual-gate")
+		defer fx.cleanup()
+		now := fx.now
+		settings, err := fx.repository.AutoReplenishSettings(fx.ctx, fx.principal, now.Add(7*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings.AutoRepushOnCredentialUpdate = false
+		if _, err := fx.repository.SaveAutoReplenishSettings(fx.ctx, fx.principal, settings, now.Add(7*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		rotateRepushCredential(t, fx.ctx, fx.database, fx.store, fx.identityID, fx.workspaceID, fx.email,
+			fx.access2, fx.refresh2, fx.id2, fx.fp2, now.Add(8*time.Second))
+		enqueued, err := fx.repository.enqueueCredentialRepushForUpdatedIdentities(
+			fx.ctx, fx.database.pool, []credentialRepushIdentity{{IdentityID: fx.identityID, Fingerprint: fx.fp2}},
+			"", now.Add(9*time.Second), true,
+		)
+		if err != nil || enqueued != 1 {
+			t.Fatalf("manual enqueue=%d err=%v", enqueued, err)
+		}
+		if _, err := fx.repository.processManualCredentialRepushIdentities(
+			fx.ctx, now.Add(10*time.Second), fx.hubServer.Client(), []string{fx.identityID},
+		); err != nil {
+			t.Fatal(err)
+		}
+		assertRepushJobState(t, fx.ctx, fx.database, fx.fp2, "succeeded")
+	})
+
+	t.Run("accepted_before_expiry_completes_after_expiry", func(t *testing.T) {
+		fx := newCredentialRepushRaceFixture(t, databaseURL, "accepted-expiry")
+		defer fx.cleanup()
+		now := fx.now
+		acceptedAt := now.Add(8 * time.Second)
+		expiresAt := acceptedAt.Add(time.Second)
+		const warrantyLeaseToken = "00000000-0000-4000-8000-000000000091"
+		var warrantyID string
+		if err := fx.database.pool.QueryRow(fx.ctx, `
+			UPDATE customer_delivery_warranties
+			SET warranty_expires_at=$1, lease_token=$2::uuid, lease_until=$3,
+			    updated_at=$4, version=version+1
+			RETURNING id::text`,
+			expiresAt, warrantyLeaseToken, expiresAt.Add(time.Minute), now.Add(7*time.Second),
+		).Scan(&warrantyID); err != nil {
+			t.Fatal(err)
+		}
+		rotateRepushCredential(t, fx.ctx, fx.database, fx.store, fx.identityID, fx.workspaceID, fx.email,
+			fx.access2, fx.refresh2, fx.id2, fx.fp2, now.Add(7*time.Second))
+		enqueued, err := fx.repository.EnqueueCredentialRepushForUpdatedIdentities(fx.ctx, []credentialRepushIdentity{
+			{IdentityID: fx.identityID, Fingerprint: fx.fp2},
+		}, "", acceptedAt)
+		if err != nil || enqueued != 1 {
+			t.Fatalf("enqueue before expiry=%d err=%v", enqueued, err)
+		}
+		if expired, err := fx.repository.markDeliveryWarrantiesExpired(
+			fx.ctx, []string{warrantyID}, expiresAt.Add(time.Second),
+		); err != nil || expired != 1 {
+			t.Fatalf("expire warranty=%d err=%v", expired, err)
+		}
+		if _, err := fx.repository.ProcessCredentialRepushRound(
+			fx.ctx, expiresAt.Add(2*time.Second), fx.hubServer.Client(),
+		); err != nil {
+			t.Fatal(err)
+		}
+		assertRepushJobState(t, fx.ctx, fx.database, fx.fp2, "succeeded")
+		assertWarrantyFingerprint(t, fx.ctx, fx.database, fx.fp2)
+		var state string
+		var leaseToken *string
+		if err := fx.database.pool.QueryRow(fx.ctx, `
+			SELECT state, lease_token::text
+			FROM customer_delivery_warranties
+			WHERE id=$1::uuid`, warrantyID).Scan(&state, &leaseToken); err != nil {
+			t.Fatal(err)
+		}
+		if state != "expired" || leaseToken != nil {
+			t.Fatalf("warranty state=%s lease_token=%v want expired/nil", state, leaseToken)
 		}
 	})
 

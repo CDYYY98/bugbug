@@ -36,6 +36,7 @@ var (
 	ErrAgentCrossTopupForbidden   = errors.New("cross-account topup is not allowed")
 	ErrAgentSiteAdminRequired     = errors.New("site admin permission required")
 	ErrAgentReparentInvalid       = errors.New("agent reparent is invalid")
+	ErrAgentListQueryInvalid      = errors.New("agent list query is invalid")
 )
 
 type AgentRateTier struct {
@@ -60,6 +61,24 @@ type AgentChildSummary struct {
 	AvailableFen       int64   `json:"available_fen"`
 	IsTopAgent         bool    `json:"is_top_agent"`
 	AllowCrossTopup    bool    `json:"allow_cross_topup"`
+	Depth              int     `json:"depth"`
+	TotalTopupFen      int64   `json:"total_topup_fen"`
+	ChildCount         int64   `json:"child_count"`
+	Direct             bool    `json:"direct"`
+}
+
+type AgentChildListQuery struct {
+	Page     int
+	PageSize int
+	Type     string
+	Q        string
+}
+
+type AgentTopupHistoryEntry struct {
+	CreatedAt time.Time `json:"created_at"`
+	PayerUid  *int64    `json:"payer_uid"`
+	CreditFen int64     `json:"credit_fen"`
+	Cross     bool      `json:"cross"`
 }
 
 type AgentOrganizationPortalMeta struct {
@@ -76,6 +95,10 @@ type AgentOrganizationPortalMeta struct {
 
 type CustomerAgentChildrenResponse struct {
 	Children []AgentChildSummary `json:"children"`
+	Page     int                 `json:"page"`
+	PageSize int                 `json:"page_size"`
+	Total    int64               `json:"total"`
+	LastPage int                 `json:"last_page"`
 	AgentOrganizationPortalMeta
 }
 

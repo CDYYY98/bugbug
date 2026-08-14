@@ -127,6 +127,44 @@ func TestCustomerPortalInlineJavaScriptSyntax(t *testing.T) {
 	}
 }
 
+func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`function renderAftercareSummary`,
+		`function renderHubPushSummaries`,
+		`function ensurePushStatusPolling`,
+		`function cancelPushPollTimer`,
+		`function pushPollCanRetry`,
+		`pushPollGeneration`,
+		`body:JSON.stringify({hub_id:hubID})`,
+		`识别 401`,
+		`重授权成功`,
+		`重推成功`,
+		`正在推送`,
+		`结果核实中`,
+		`核实并继续`,
+		`待重试`,
+		`推送成功`,
+		`已跳过`,
+		`暂无已配置密钥的 Sub2/CPA Hub`,
+		`/api/customer/pickup/orders/${encodeURIComponent(id)}`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer order status UI missing %q", fragment)
+		}
+	}
+	for _, stale := range []string{
+		`order.source==='auto_replenish'`,
+		`compatibleHub()`,
+		`pushPickupOrder(orderID,button)`,
+		`/api/customer/orders?limit=100`,
+	} {
+		if strings.Contains(page, stale) {
+			t.Fatalf("customer order status UI still contains legacy push gate %q", stale)
+		}
+	}
+}
+
 func TestCustomerPortalModuleHelpFirstVisit(t *testing.T) {
 	page := customerPortalPage(t)
 	for _, fragment := range []string{

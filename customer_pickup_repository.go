@@ -37,23 +37,26 @@ type CustomerPickupInventory struct {
 }
 
 type CustomerPickupOrder struct {
-	PublicID             string     `json:"order_id"`
-	ProductCode          string     `json:"product"`
-	ProductName          string     `json:"product_name"`
-	Quantity             int        `json:"quantity"`
-	QuotedTotalFen       int64      `json:"quoted_total_fen"`
-	ChargedFen           int64      `json:"charged_fen,omitempty"`
-	ReleasedFen          int64      `json:"released_fen,omitempty"`
-	State                string     `json:"state"`
-	RequestedBy          string     `json:"-"`
-	CreatedAt            time.Time  `json:"created_at"`
-	ReservationExpiresAt time.Time  `json:"reservation_expires_at"`
-	CompletedAt          *time.Time `json:"completed_at,omitempty"`
-	HubPushState         string     `json:"hub_push_state,omitempty"`
-	Source               string     `json:"source,omitempty"`
-	DeliveredQuantity    int        `json:"delivered_quantity,omitempty"`
-	OutstandingQuantity  int        `json:"outstanding_quantity,omitempty"`
-	ExpiryBucketStart    *time.Time `json:"expiry_bucket_start,omitempty"`
+	InternalID           string                   `json:"-"`
+	PublicID             string                   `json:"order_id"`
+	ProductCode          string                   `json:"product"`
+	ProductName          string                   `json:"product_name"`
+	Quantity             int                      `json:"quantity"`
+	QuotedTotalFen       int64                    `json:"quoted_total_fen"`
+	ChargedFen           int64                    `json:"charged_fen,omitempty"`
+	ReleasedFen          int64                    `json:"released_fen,omitempty"`
+	State                string                   `json:"state"`
+	RequestedBy          string                   `json:"-"`
+	CreatedAt            time.Time                `json:"created_at"`
+	ReservationExpiresAt time.Time                `json:"reservation_expires_at"`
+	CompletedAt          *time.Time               `json:"completed_at,omitempty"`
+	HubPushState         string                   `json:"hub_push_state,omitempty"`
+	Source               string                   `json:"source,omitempty"`
+	DeliveredQuantity    int                      `json:"delivered_quantity,omitempty"`
+	OutstandingQuantity  int                      `json:"outstanding_quantity,omitempty"`
+	ExpiryBucketStart    *time.Time               `json:"expiry_bucket_start,omitempty"`
+	HubPushSummaries     []CustomerHubPushSummary `json:"hub_push_summaries"`
+	AftercareSummary     CustomerAftercareSummary `json:"aftercare_summary"`
 }
 
 func (repository *CustomerRepository) PickupInventory(ctx context.Context, productCode string, quantity int, now time.Time) (CustomerPickupInventory, error) {
@@ -157,32 +160,18 @@ func (repository *CustomerRepository) PickupOrder(ctx context.Context, principal
 	}
 	var order CustomerPickupOrder
 	err := repository.database.pool.QueryRow(ctx, `
-		SELECT pickup.public_id, product.code, product.name, pickup.quantity, pickup.quoted_total_fen, pickup.state,
+		SELECT pickup.id::text, pickup.public_id, product.code, product.name, pickup.quantity, pickup.quoted_total_fen, pickup.state,
 		       pickup.requested_by_user_id, pickup.created_at, pickup.reservation_expires_at,
 		       pickup.charged_fen, pickup.released_fen, pickup.completed_at,
 		       COALESCE(pickup.source, 'manual'), COALESCE(pickup.delivered_quantity, 0),
-		       COALESCE(pickup.outstanding_quantity, pickup.quantity), pickup.expiry_bucket_start,
-		       COALESCE((
-		           SELECT CASE
-		               WHEN count(*) = 0 THEN ''
-		               WHEN count(*) FILTER (WHERE operation.state = 'succeeded') = count(*) THEN 'succeeded'
-		               WHEN count(*) FILTER (WHERE operation.state IN ('uncertain','running','queued')) > 0 THEN 'uncertain'
-		               WHEN count(*) FILTER (WHERE operation.state = 'retryable') > 0 THEN 'retryable'
-		               ELSE ''
-		           END
-		           FROM supply_adapter_operations operation
-		           JOIN supply_delivery_items item ON item.id = operation.delivery_item_id
-		           JOIN supply_delivery_batches batch ON batch.id = item.batch_id
-		           WHERE batch.commerce_order_id = pickup.id AND operation.operation = 'import'
-		       ), '')
+		       COALESCE(pickup.outstanding_quantity, pickup.quantity), pickup.expiry_bucket_start
 		FROM customer_pickup_orders pickup
 		JOIN customer_products product ON product.id=pickup.product_id
 		WHERE pickup.public_id=$1 AND pickup.organization_id=$2`, publicID, principal.OrganizationID).Scan(
-		&order.PublicID, &order.ProductCode, &order.ProductName, &order.Quantity, &order.QuotedTotalFen, &order.State,
+		&order.InternalID, &order.PublicID, &order.ProductCode, &order.ProductName, &order.Quantity, &order.QuotedTotalFen, &order.State,
 		&order.RequestedBy, &order.CreatedAt, &order.ReservationExpiresAt,
 		&order.ChargedFen, &order.ReleasedFen, &order.CompletedAt,
 		&order.Source, &order.DeliveredQuantity, &order.OutstandingQuantity, &order.ExpiryBucketStart,
-		&order.HubPushState,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CustomerPickupOrder{}, ErrPickupNotFound
@@ -190,5 +179,10 @@ func (repository *CustomerRepository) PickupOrder(ctx context.Context, principal
 	if err != nil {
 		return CustomerPickupOrder{}, fmt.Errorf("load pickup order: %w", err)
 	}
+	orders := []CustomerPickupOrder{order}
+	if err := repository.hydratePickupOrderStatus(ctx, orders); err != nil {
+		return CustomerPickupOrder{}, err
+	}
+	order = orders[0]
 	return order, nil
 }

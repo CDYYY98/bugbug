@@ -24,6 +24,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"039_chatgpt_workspace_probe.sql",
 		"040_auto_replenish_pipeline.sql",
 		"041_auto_replenish_recovery_hardening.sql",
+		"042_customer_order_aftercare.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -31,6 +32,26 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	for index := range want {
 		if requiredSupplyMigrations[index] != want[index] {
 			t.Fatalf("required migration[%d]=%q want %q", index, requiredSupplyMigrations[index], want[index])
+		}
+	}
+}
+
+func TestCustomerOrderAftercareMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/042_customer_order_aftercare.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"customer_pickup_order_aftercare_events",
+		"'401_detected'",
+		"'reauth_succeeded'",
+		"'repush_succeeded'",
+		"UNIQUE (event_kind, source_key)",
+		"supply_adapter_operations_item_hub_idx",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 042 missing %q", required)
 		}
 	}
 }

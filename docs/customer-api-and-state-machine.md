@@ -124,7 +124,7 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 | `POST` | `/api/customer/pickup/orders/{id}/cancel` | `200` | 释放未捕获 hold |
 | `GET` | `/api/customer/pickup/orders/{id}/download?format=sub2` | `200` | 下载标准 Sub2 JSON；省略 `format` 时默认 Sub2 |
 | `GET` | `/api/customer/pickup/orders/{id}/download?format=cpa` | `200` | 下载 CPA ZIP：`manifest.json` + `accounts/item-NNNN.json` |
-| `POST` | `/api/customer/pickup/orders/{id}/push` | `200` | 按 Hub 类型推送 Sub2 或转换后的 CPA auth-file |
+| `POST` | `/api/customer/pickup/orders/{id}/push` | `200` | 请求体 `{"hub_id":"…"}`；手动/自动订单均可按指定 Hub 推送 Sub2 或 CPA |
 | `GET` | `/api/customer/ledger` | `200` | `{"entries":[...]}` |
 
 **创建请求**
@@ -148,9 +148,32 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
   "released_fen": 0,
   "state": "waiting_inventory",
   "created_at": "…",
-  "reservation_expires_at": "2026-07-31T12:30:00Z"
+  "reservation_expires_at": "2026-07-31T12:30:00Z",
+  "hub_push_summaries": [{
+    "hub_id": "…",
+    "hub_type": "sub2api",
+    "state": "partial",
+    "total": 10,
+    "succeeded": 7,
+    "pending": 3,
+    "running": 0,
+    "retryable": 0,
+    "uncertain": 0,
+    "cancelled": 0
+  }],
+  "aftercare_summary": {
+    "detected_401": 1,
+    "reauthorized": 1,
+    "repushed": 1
+  }
 }
 ```
+
+`hub_push_summaries` 按 Sub2/CPA Hub 独立聚合；`running` 与结果未知的
+`uncertain` 不得合并。`aftercare_summary` 来自无凭据的幂等审计事件，
+分别表示 401 识别、重授权成功和重推成功，不能互相替代。当前 workspace
+kill 后的补货缺口是组织级排程，尚无可靠的原订单归属，因此订单 API 不伪造
+“补号完成”计数。
 
 **创建副作用（同一事务）**
 

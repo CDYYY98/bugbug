@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func deliveryWarrantyEnabled() bool {
@@ -125,9 +127,14 @@ func (repository *CustomerRepository) processDeliveryWarranty(ctx context.Contex
 	if normalizedEmail(detail.Email) != normalizedEmail(warranty.Email) || strings.TrimSpace(detail.WorkspaceID) != warranty.WorkspaceID {
 		return repository.markDeliveryWarranty(ctx, warranty.ID, "manual_review", accountID, "Hub account email/workspace does not match delivered identity", http.StatusUnauthorized, warranty.WarrantyExpiresAt, now, false)
 	}
-	claimed, err := repository.claimDeliveryWarrantyRepair(ctx, warranty.ID, now)
-	if err != nil || !claimed {
+	leaseToken, err := repository.claimDeliveryWarrantyRepair(ctx, warranty.ID, now)
+	if err != nil || leaseToken == "" {
 		return err
+	}
+	markClaimed := func(state, message string, status int, next time.Time, reset bool) error {
+		return repository.markDeliveryWarrantyWithLease(
+			ctx, warranty.ID, state, accountID, message, status, next, now, reset, leaseToken,
+		)
 	}
 	repair, err := repository.refreshDeliveryWarrantyCredential(ctx, warranty, refresher, now)
 	if err != nil {
@@ -137,11 +144,11 @@ func (repository *CustomerRepository) processDeliveryWarranty(ctx context.Contex
 			state = "manual_review"
 		}
 		_ = repository.recordFailedWarrantyRefresh(ctx, warranty, repair.SourceFingerprint, err, state, now)
-		return repository.markDeliveryWarranty(ctx, warranty.ID, state, accountID, err.Error(), http.StatusUnauthorized, now.Add(deliveryWarrantyPollInterval), now, false)
+		return markClaimed(state, err.Error(), http.StatusUnauthorized, now.Add(deliveryWarrantyPollInterval), false)
 	}
 	idempotencyKey, err := repository.beginWarrantyHubUpdate(ctx, warranty, repair, now)
 	if err != nil {
-		return repository.markDeliveryWarranty(ctx, warranty.ID, "retry_wait", accountID, err.Error(), 0, now.Add(deliveryWarrantyPollInterval), now, false)
+		return markClaimed("retry_wait", err.Error(), 0, now.Add(deliveryWarrantyPollInterval), false)
 	}
 	applyErr := adapter.ApplySub2OAuthCredentials(ctx, account.ID, repair.Account, idempotencyKey)
 	if applyErr != nil {
@@ -149,8 +156,8 @@ func (repository *CustomerRepository) processDeliveryWarranty(ctx context.Contex
 		if errors.Is(applyErr, ErrSupplyOperationUncertain) {
 			repairState = "uncertain"
 		}
-		_ = repository.finishWarrantyRepair(ctx, warranty.ID, repair.TargetFingerprint, repairState, accountID, applyErr.Error(), false, now)
-		return repository.markDeliveryWarranty(ctx, warranty.ID, "retry_wait", accountID, applyErr.Error(), 0, now.Add(deliveryWarrantyPollInterval), now, false)
+		_ = repository.finishWarrantyRepair(ctx, warranty.ID, repair.TargetFingerprint, repairState, accountID, applyErr.Error(), false, leaseToken, now)
+		return markClaimed("retry_wait", applyErr.Error(), 0, now.Add(deliveryWarrantyPollInterval), false)
 	}
 	_ = repository.markWarrantyRepairVerifying(ctx, warranty.ID, repair.TargetFingerprint, accountID, now)
 	verify, verifyErr := adapter.TestSub2Account(ctx, account.ID)
@@ -166,13 +173,13 @@ func (repository *CustomerRepository) processDeliveryWarranty(ctx context.Contex
 				status = verify.HubStatusCode
 			}
 		}
-		_ = repository.finishWarrantyRepair(ctx, warranty.ID, repair.TargetFingerprint, "retryable", accountID, message, false, now)
-		return repository.markDeliveryWarranty(ctx, warranty.ID, "retry_wait", accountID, message, status, now.Add(deliveryWarrantyPollInterval), now, false)
+		_ = repository.finishWarrantyRepair(ctx, warranty.ID, repair.TargetFingerprint, "retryable", accountID, message, false, leaseToken, now)
+		return markClaimed("retry_wait", message, status, now.Add(deliveryWarrantyPollInterval), false)
 	}
-	if err := repository.finishWarrantyRepair(ctx, warranty.ID, repair.TargetFingerprint, "succeeded", accountID, "", true, now); err != nil {
+	if err := repository.finishWarrantyRepair(ctx, warranty.ID, repair.TargetFingerprint, "succeeded", accountID, "", true, leaseToken, now); err != nil {
 		return err
 	}
-	return repository.markDeliveryWarranty(ctx, warranty.ID, "healthy", accountID, "", http.StatusOK, now.Add(deliveryWarrantyPollInterval), now, true)
+	return markClaimed("healthy", "", http.StatusOK, now.Add(deliveryWarrantyPollInterval), true)
 }
 
 func matchDeliveryWarrantyAccount(ctx context.Context, adapter *CustomerHubHTTPAdapter, accounts []CustomerHubAccountHealth, warranty deliveryWarrantyRecord) (CustomerHubAccountHealth, error) {
@@ -299,50 +306,112 @@ func (repository *CustomerRepository) markWarrantyRepairVerifying(ctx context.Co
 	return err
 }
 
-func (repository *CustomerRepository) finishWarrantyRepair(ctx context.Context, warrantyID, fingerprint, state, externalReference, message string, succeeded bool, now time.Time) error {
+func (repository *CustomerRepository) finishWarrantyRepair(ctx context.Context, warrantyID, fingerprint, state, externalReference, message string, succeeded bool, leaseToken string, now time.Time) error {
 	var completedAt *time.Time
 	if state == "succeeded" || state == "failed" || state == "uncertain" {
 		completed := now.UTC()
 		completedAt = &completed
 	}
-	if _, err := repository.database.pool.Exec(ctx, `
-		UPDATE customer_delivery_warranty_repairs
-		SET state=$3, hub_external_reference=COALESCE(NULLIF($4,''), hub_external_reference),
-		    last_error=$5, updated_at=$6, completed_at=$7
-		WHERE warranty_id=$1 AND target_credential_fingerprint=$2
-		  AND state IN ('refreshing','updating_hub','verifying','retryable','uncertain')`,
-		warrantyID, fingerprint, state, strings.TrimSpace(externalReference), safeWarrantyError(message), now.UTC(), completedAt); err != nil {
+	tx, err := repository.database.pool.Begin(ctx)
+	if err != nil {
 		return err
 	}
-	if succeeded {
-		_, err := repository.database.pool.Exec(ctx, `
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
+		UPDATE customer_delivery_warranty_repairs repair
+		SET state=$3, hub_external_reference=COALESCE(NULLIF($4,''), hub_external_reference),
+		    last_error=$5, updated_at=$6, completed_at=$7
+		FROM customer_delivery_warranties warranty
+		WHERE repair.warranty_id=$1 AND repair.target_credential_fingerprint=$2
+		  AND repair.state IN ('refreshing','updating_hub','verifying','retryable','uncertain')
+		  AND warranty.id=repair.warranty_id
+		  AND warranty.lease_token=$8::uuid`,
+		warrantyID, fingerprint, state, strings.TrimSpace(externalReference), safeWarrantyError(message), now.UTC(), completedAt, leaseToken)
+	if err != nil {
+		return err
+	}
+	if succeeded && tag.RowsAffected() > 0 {
+		var deliveryItemID, hubID string
+		err = tx.QueryRow(ctx, `
 			UPDATE customer_delivery_warranties
 			SET last_repaired_at=$2,
 			    current_credential_fingerprint=$3, lease_until=NULL,
 			    updated_at=$2, version=version+1
-			WHERE id=$1`, warrantyID, now.UTC(), fingerprint)
-		return err
+			WHERE id=$1
+			  AND lease_token=$4::uuid
+			RETURNING delivery_item_id::text, hub_id::text`,
+			warrantyID, now.UTC(), fingerprint, leaseToken).Scan(&deliveryItemID, &hubID)
+		if err != nil {
+			return err
+		}
+		reauthKey := "credential:" + deliveryItemID + ":" + fingerprint
+		repushKey := "repush:" + deliveryItemID + ":" + hubID + ":" + fingerprint
+		if err := recordOrderAftercareEvent(ctx, tx, deliveryItemID, hubID, "reauth_succeeded", reauthKey, now); err != nil {
+			return err
+		}
+		if err := recordOrderAftercareEvent(ctx, tx, deliveryItemID, hubID, "repush_succeeded", repushKey, now); err != nil {
+			return err
+		}
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (repository *CustomerRepository) completeActiveWarrantyRepair(ctx context.Context, warrantyID, externalReference string, now time.Time) error {
-	command, err := repository.database.pool.Exec(ctx, `
-		UPDATE customer_delivery_warranty_repairs
-		SET state='succeeded', hub_external_reference=COALESCE(NULLIF($2,''), hub_external_reference),
-		    last_error='', updated_at=$3, completed_at=$3
-		WHERE warranty_id=$1 AND state IN ('updating_hub','verifying','retryable','uncertain')`, warrantyID, externalReference, now.UTC())
+	tx, err := repository.database.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if command.RowsAffected() > 0 {
-		_, err = repository.database.pool.Exec(ctx, `
-			UPDATE customer_delivery_warranties
-			SET last_repaired_at=$2,
-			    lease_until=NULL, updated_at=$2, version=version+1
-			WHERE id=$1`, warrantyID, now.UTC())
+	defer func() { _ = tx.Rollback(ctx) }()
+	var repairID, fingerprint string
+	err = tx.QueryRow(ctx, `
+		WITH candidate AS (
+			SELECT repair.id
+			FROM customer_delivery_warranty_repairs repair
+			JOIN customer_delivery_warranties warranty ON warranty.id=repair.warranty_id
+			WHERE repair.warranty_id=$1
+			  AND repair.state IN ('updating_hub','verifying','retryable','uncertain')
+			  AND (warranty.lease_token IS NULL OR warranty.lease_until <= $3)
+			ORDER BY repair.updated_at DESC, repair.id DESC
+			LIMIT 1
+			FOR UPDATE OF repair
+		)
+		UPDATE customer_delivery_warranty_repairs repair
+		SET state='succeeded', hub_external_reference=COALESCE(NULLIF($2,''), hub_external_reference),
+		    last_error='', updated_at=$3, completed_at=$3
+		WHERE repair.id=(SELECT id FROM candidate)
+		RETURNING repair.id::text, COALESCE(repair.target_credential_fingerprint, '')`,
+		warrantyID, externalReference, now.UTC()).Scan(&repairID, &fingerprint)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tx.Commit(ctx)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	var deliveryItemID, hubID string
+	err = tx.QueryRow(ctx, `
+		UPDATE customer_delivery_warranties
+		SET last_repaired_at=$2,
+		    lease_until=NULL, updated_at=$2, version=version+1
+		WHERE id=$1
+		  AND (lease_token IS NULL OR lease_until <= $2)
+		RETURNING delivery_item_id::text, hub_id::text`,
+		warrantyID, now.UTC()).Scan(&deliveryItemID, &hubID)
+	if err != nil {
+		return err
+	}
+	reauthKey := "warranty-repair:" + repairID
+	repushKey := reauthKey
+	if fingerprint != "" {
+		reauthKey = "credential:" + deliveryItemID + ":" + fingerprint
+		repushKey = "repush:" + deliveryItemID + ":" + hubID + ":" + fingerprint
+	}
+	if err := recordOrderAftercareEvent(ctx, tx, deliveryItemID, hubID, "reauth_succeeded", reauthKey, now); err != nil {
+		return err
+	}
+	if err := recordOrderAftercareEvent(ctx, tx, deliveryItemID, hubID, "repush_succeeded", repushKey, now); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (repository *CustomerRepository) recordWarrantyHubFailure(ctx context.Context, batch deliveryWarrantyHubBatch, failure error, now time.Time) {

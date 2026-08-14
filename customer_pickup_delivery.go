@@ -1463,6 +1463,14 @@ func hubPushClaimLimit() int {
 	return clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", 40), 0, 512)
 }
 
+func pickupPushRunningTimeout() time.Duration {
+	return clampDuration(
+		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 2*time.Minute),
+		30*time.Second,
+		30*time.Minute,
+	)
+}
+
 func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Context, delivery pickupSub2Delivery, config CustomerHubAdapterConfig, now time.Time, skipItemIDs map[string]struct{}) ([]pickupPushClaim, int, error) {
 	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -1562,11 +1570,7 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 		reclaim := false
 		switch state {
 		case "running":
-			runningTimeout := clampDuration(
-				supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 2*time.Minute),
-				30*time.Second,
-				30*time.Minute,
-			)
+			runningTimeout := pickupPushRunningTimeout()
 			if operationUpdatedAt.Add(runningTimeout).After(now.UTC()) {
 				skipped++
 				continue

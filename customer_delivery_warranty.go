@@ -228,21 +228,34 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 	return groups, rows.Err()
 }
 
-func (repository *CustomerRepository) claimDeliveryWarrantyRepair(ctx context.Context, warrantyID string, now time.Time) (bool, error) {
+func (repository *CustomerRepository) claimDeliveryWarrantyRepair(ctx context.Context, warrantyID string, now time.Time) (string, error) {
+	leaseToken, err := newSupplyID()
+	if err != nil {
+		return "", err
+	}
 	command, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_delivery_warranties
-		SET state='refreshing', lease_until=$2, last_error='', updated_at=$1, version=version+1
+		SET state='refreshing', lease_until=$2, lease_token=$4::uuid,
+		    last_error='', updated_at=$1, version=version+1
 		WHERE id=$3
 		  AND warranty_expires_at > $1
 		  AND state NOT IN ('manual_review','expired')
-		  AND (lease_until IS NULL OR lease_until <= $1)`, now.UTC(), now.UTC().Add(deliveryWarrantyLease), warrantyID)
+		  AND (lease_until IS NULL OR lease_until <= $1)`,
+		now.UTC(), now.UTC().Add(deliveryWarrantyLease), warrantyID, leaseToken)
 	if err != nil {
-		return false, fmt.Errorf("claim delivery warranty repair: %w", err)
+		return "", fmt.Errorf("claim delivery warranty repair: %w", err)
 	}
-	return command.RowsAffected() == 1, nil
+	if command.RowsAffected() != 1 {
+		return "", nil
+	}
+	return leaseToken, nil
 }
 
 func (repository *CustomerRepository) markDeliveryWarranty(ctx context.Context, warrantyID, state, hubAccountID, message string, httpStatus int, next time.Time, now time.Time, resetUnauthorized bool) error {
+	return repository.markDeliveryWarrantyWithLease(ctx, warrantyID, state, hubAccountID, message, httpStatus, next, now, resetUnauthorized, "")
+}
+
+func (repository *CustomerRepository) markDeliveryWarrantyWithLease(ctx context.Context, warrantyID, state, hubAccountID, message string, httpStatus int, next time.Time, now time.Time, resetUnauthorized bool, leaseToken string) error {
 	message = safeWarrantyError(message)
 	if next.IsZero() {
 		next = now.Add(deliveryWarrantyPollInterval)
@@ -260,16 +273,30 @@ func (repository *CustomerRepository) markDeliveryWarranty(ctx context.Context, 
 		    last_checked_at=$6,
 		    next_check_at=$7,
 		    lease_until=NULL,
+		    lease_token=NULL,
 		    consecutive_unauthorized=%s,
 		    updated_at=$6,
 		    version=version+1
-		WHERE id=$1`, unauthorizedSQL)
-	_, err := repository.database.pool.Exec(ctx, query, warrantyID, state, hubAccountID, message, httpStatus, now.UTC(), next.UTC())
+		WHERE id=$1
+		  AND (
+		      (NULLIF($8,'') IS NULL AND (lease_token IS NULL OR lease_until <= $6))
+		      OR lease_token=NULLIF($8,'')::uuid
+		  )`, unauthorizedSQL)
+	tag, err := repository.database.pool.Exec(ctx, query, warrantyID, state, hubAccountID, message, httpStatus, now.UTC(), next.UTC(), strings.TrimSpace(leaseToken))
+	if err == nil && leaseToken != "" && tag.RowsAffected() != 1 {
+		return fmt.Errorf("delivery warranty %s lease was superseded", warrantyID)
+	}
 	return err
 }
 
 func (repository *CustomerRepository) incrementDeliveryWarrantyUnauthorized(ctx context.Context, warrantyID, hubAccountID, message string, httpStatus int, now time.Time) error {
-	_, err := repository.database.pool.Exec(ctx, `
+	tx, err := repository.database.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin unauthorized warranty event: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var deliveryItemID, hubID string
+	err = tx.QueryRow(ctx, `
 		UPDATE customer_delivery_warranties
 		SET state='suspected_401',
 		    hub_account_id=COALESCE(NULLIF($2,''), hub_account_id),
@@ -280,8 +307,18 @@ func (repository *CustomerRepository) incrementDeliveryWarrantyUnauthorized(ctx 
 		    next_check_at=$5,
 		    updated_at=$5,
 		    version=version+1
-		WHERE id=$1`, warrantyID, hubAccountID, safeWarrantyError(message), httpStatus, now.UTC())
-	return err
+		WHERE id=$1
+		RETURNING delivery_item_id::text, hub_id::text`,
+		warrantyID, hubAccountID, safeWarrantyError(message), httpStatus, now.UTC()).Scan(&deliveryItemID, &hubID)
+	if err != nil {
+		return err
+	}
+	if err := recordOrderAftercareEvent(
+		ctx, tx, deliveryItemID, hubID, "401_detected", "warranty:"+warrantyID, now,
+	); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx context.Context, warranty deliveryWarrantyRecord, refresher *CodexRefreshClient, now time.Time) (result credentialRepairResult, err error) {

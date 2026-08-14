@@ -206,7 +206,7 @@ func TestApplySub2OAuthCredentialsEnablesScheduling(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == sub2HealthPath+"/21/apply-oauth-credentials":
 			applyCalls++
 			_, _ = w.Write([]byte(`{"success":true}`))
-		case r.Method == http.MethodPut && r.URL.Path == sub2HealthPath+"/21":
+		case r.Method == http.MethodPost && r.URL.Path == sub2HealthPath+"/21/schedulable":
 			enableCalls++
 			var payload map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -216,6 +216,8 @@ func TestApplySub2OAuthCredentialsEnablesScheduling(t *testing.T) {
 				t.Fatalf("enable payload = %#v", payload)
 			}
 			_, _ = w.Write([]byte(`{"success":true}`))
+		case r.Method == http.MethodPut && r.URL.Path == sub2HealthPath+"/21":
+			t.Fatalf("enable must not use PUT /accounts/:id; Sub2 Update ignores schedulable")
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
 		}

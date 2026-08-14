@@ -22,7 +22,8 @@ func TestHubWorkspaceLockOrderSourceL0(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(payload)
-	if !strings.Contains(source, "withHubWorkspaceThenOrderLock") {
+	if !strings.Contains(source, "withHubWorkspaceLocks(ctx, config.HubID, workspaces") ||
+		!strings.Contains(source, "withPickupPushOrderLock(workspaceCtx, publicID") {
 		t.Fatal("L0: Push must take hub_ws before order lock")
 	}
 	if strings.Contains(source, "withPickupPushOrderLock(ctx, publicID, func(lockCtx context.Context) error {\n\t\tvar pushErr error\n\t\tresult, pushErr = repository.pushPickupOrderWithAdapter") {
@@ -61,14 +62,16 @@ func TestFinishCredentialRepushDoesNotOverrideSkippedR13(t *testing.T) {
 	}
 }
 
-func TestPushReleasesWorkspaceLockBeforeHTTPL7(t *testing.T) {
+func TestPushKeepsWorkspaceLockAcrossHTTPL7(t *testing.T) {
 	payload, err := os.ReadFile("customer_pickup_delivery.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := string(payload)
-	if !strings.Contains(source, "preparePickupPushSession") || !strings.Contains(source, "executePickupPushSession") {
-		t.Fatal("L7: Push must claim under hub_ws then HTTP after release")
+	if !strings.Contains(source, "withHubWorkspaceLocks") ||
+		!strings.Contains(source, "withPickupPushOrderLock(workspaceCtx") ||
+		!strings.Contains(source, "executePickupPushSession(workspaceCtx") {
+		t.Fatal("L7: Push must hold hub_ws across remote import/finalize while limiting the order lock to prepare/claim")
 	}
 }
 

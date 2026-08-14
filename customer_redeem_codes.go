@@ -315,6 +315,7 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerRedeemResult{}, fmt.Errorf("commit redeem code transaction: %w", err)
 	}
+	repository.wakeBalanceBlockedAutoReplenish(ctx, principal.OrganizationID)
 	newBalance := balanceFen + amountFen
 	return CustomerRedeemResult{
 		BatchID: batchPublicID, AmountFen: amountFen, BalanceFen: newBalance, HeldFen: heldFen,

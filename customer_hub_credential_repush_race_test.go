@@ -206,12 +206,10 @@ func TestCredentialRepushRaceMatrix(t *testing.T) {
 		fx := newCredentialRepushRaceFixture(t, databaseURL, "live-push-off")
 		defer fx.cleanup()
 		now := fx.now
-		settings, err := fx.repository.AutoReplenishSettings(fx.ctx, fx.principal, now.Add(7*time.Second))
-		if err != nil {
-			t.Fatal(err)
-		}
-		settings.LivePush = false
-		if _, err := fx.repository.SaveAutoReplenishSettings(fx.ctx, fx.principal, settings, now.Add(7*time.Second)); err != nil {
+		if _, err := fx.database.pool.Exec(fx.ctx, `
+			UPDATE customer_auto_replenish_settings
+			SET auto_push_enabled=FALSE, updated_at=$2, version=version+1
+			WHERE organization_id=$1`, fx.principal.OrganizationID, now.Add(7*time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		rotateRepushCredential(t, fx.ctx, fx.database, fx.store, fx.identityID, fx.workspaceID, fx.email,
@@ -235,12 +233,10 @@ func TestCredentialRepushRaceMatrix(t *testing.T) {
 		}, "", now.Add(8*time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		settings, err := fx.repository.AutoReplenishSettings(fx.ctx, fx.principal, now.Add(9*time.Second))
-		if err != nil {
-			t.Fatal(err)
-		}
-		settings.LivePush = false
-		if _, err := fx.repository.SaveAutoReplenishSettings(fx.ctx, fx.principal, settings, now.Add(9*time.Second)); err != nil {
+		if _, err := fx.database.pool.Exec(fx.ctx, `
+			UPDATE customer_auto_replenish_settings
+			SET auto_push_enabled=FALSE, updated_at=$2, version=version+1
+			WHERE organization_id=$1`, fx.principal.OrganizationID, now.Add(9*time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := fx.repository.ProcessCredentialRepushRound(fx.ctx, now.Add(10*time.Second), fx.hubServer.Client()); err != nil {
@@ -322,21 +318,21 @@ func TestCredentialRepushRaceMatrix(t *testing.T) {
 }
 
 type credentialRepushRaceFixture struct {
-	t                                          *testing.T
-	ctx                                        context.Context
-	database                                   *SupplyPostgres
-	store                                      *Store
-	repository                                 *CustomerRepository
-	principal                                  CustomerPrincipal
-	hub                                        *credentialRepushIntegrationHub
-	hubServer                                  *httptest.Server
-	now                                        time.Time
-	identityID                                 string
-	email, workspaceID                         string
-	access1, access2, access3                  string
-	refresh1, refresh2, refresh3               string
-	id1, id2, id3                              string
-	fp1, fp2, fp3                              string
+	t                            *testing.T
+	ctx                          context.Context
+	database                     *SupplyPostgres
+	store                        *Store
+	repository                   *CustomerRepository
+	principal                    CustomerPrincipal
+	hub                          *credentialRepushIntegrationHub
+	hubServer                    *httptest.Server
+	now                          time.Time
+	identityID                   string
+	email, workspaceID           string
+	access1, access2, access3    string
+	refresh1, refresh2, refresh3 string
+	id1, id2, id3                string
+	fp1, fp2, fp3                string
 }
 
 func newCredentialRepushRaceFixture(t *testing.T, databaseURL, suffix string) *credentialRepushRaceFixture {
@@ -393,7 +389,7 @@ func newCredentialRepushRaceFixture(t *testing.T, databaseURL, suffix string) *c
 		OrganizationName: "Repush Race " + suffix,
 		Email:            fmt.Sprintf("repush-%s-customer@example.test", suffix),
 		DisplayName:      "Race",
-		Password:         "correct-horse-battery-staple",
+		Password:         "integration-test-password-123",
 	}, now)
 	if err != nil {
 		hubServer.Close()

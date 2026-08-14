@@ -38,7 +38,8 @@ var requiredSupplyMigrations = []string{
 	"038_hub_workspace_probe_states.sql",
 	"039_chatgpt_workspace_probe.sql",
 	"040_auto_replenish_pipeline.sql",
-	"041_customer_order_aftercare.sql",
+	"041_auto_replenish_recovery_hardening.sql",
+	"042_customer_order_aftercare.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -201,12 +202,43 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 			)`,
 		},
 		{
+			label: "customer_auto_replenish_runs schedule debit accounting",
+			query: `SELECT count(*)=2
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_auto_replenish_runs'
+				  AND column_name IN ('schedule_debit_quantity','schedule_restored_quantity')`,
+		},
+		{
 			label: "customer_auto_replenish_settings.next_schedule_at",
 			query: `SELECT EXISTS(
 				SELECT 1 FROM information_schema.columns
 				WHERE table_schema=current_schema()
 				  AND table_name='customer_auto_replenish_settings'
 				  AND column_name='next_schedule_at'
+			)`,
+		},
+		{
+			label: "customer_auto_replenish_settings 3000 quantity limits",
+			query: `SELECT
+				pg_get_constraintdef(replenish.oid) LIKE '%3000%'
+				AND pg_get_constraintdef(schedule.oid) LIKE '%3000%'
+				AND pg_get_constraintdef(target.oid) LIKE '%3000%'
+			FROM pg_constraint replenish, pg_constraint schedule, pg_constraint target
+			WHERE replenish.conrelid='customer_auto_replenish_settings'::regclass
+			  AND replenish.conname='customer_auto_replenish_settings_replenish_limit_check'
+			  AND schedule.conrelid='customer_auto_replenish_settings'::regclass
+			  AND schedule.conname='customer_auto_replenish_settings_schedule_quantity_check'
+			  AND target.conrelid='customer_auto_replenish_settings'::regclass
+			  AND target.conname='customer_auto_replenish_settings_target_watermark_check'`,
+		},
+		{
+			label: "customer_pickup_orders 3000 quantity limit",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM pg_constraint
+				WHERE conrelid='customer_pickup_orders'::regclass
+				  AND conname='customer_pickup_orders_quantity_check'
+				  AND pg_get_constraintdef(oid) LIKE '%3000%'
 			)`,
 		},
 		{

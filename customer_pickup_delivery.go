@@ -658,19 +658,42 @@ func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, 
 			workspaces = append(workspaces, ws)
 		}
 	}
-	var session *pickupPushSession
-	err = repository.withHubWorkspaceThenOrderLock(ctx, config.HubID, workspaces, publicID, func(lockCtx context.Context) error {
-		var prepErr error
-		session, prepErr = repository.preparePickupPushSession(lockCtx, principal, publicID, config, adapter, now)
+	var result CustomerPickupPushResult
+	executeUnderOrderLock := func(lockCtx context.Context) error {
+		session, prepErr := repository.preparePickupPushSession(lockCtx, principal, publicID, config, adapter, now)
+		if prepErr != nil || session == nil {
+			return prepErr
+		}
+		result, prepErr = repository.executePickupPushSession(lockCtx, principal, config, adapter, now, session)
 		return prepErr
-	})
+	}
+	if len(sortHubWorkspaceLockKeys(config.HubID, workspaces)) == 0 {
+		// A malformed/empty delivery has no workspace fence. Keep the order lock
+		// for the complete operation so concurrent retries cannot overlap.
+		err = repository.withPickupPushOrderLock(ctx, publicID, executeUnderOrderLock)
+	} else {
+		// Hold one workspace-lock connection across prepare, remote POST and local
+		// finalize. The order lock only protects prepare/claim; retaining both
+		// advisory-lock connections during slow Hub I/O can exhaust the default
+		// PostgreSQL pool under ordinary multi-order concurrency.
+		err = repository.withHubWorkspaceLocks(ctx, config.HubID, workspaces, func(workspaceCtx context.Context) error {
+			var session *pickupPushSession
+			if lockErr := repository.withPickupPushOrderLock(workspaceCtx, publicID, func(orderCtx context.Context) error {
+				var prepErr error
+				session, prepErr = repository.preparePickupPushSession(orderCtx, principal, publicID, config, adapter, now)
+				return prepErr
+			}); lockErr != nil || session == nil {
+				return lockErr
+			}
+			var executeErr error
+			result, executeErr = repository.executePickupPushSession(workspaceCtx, principal, config, adapter, now, session)
+			return executeErr
+		})
+	}
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}
-	if session == nil {
-		return CustomerPickupPushResult{}, nil
-	}
-	return repository.executePickupPushSession(ctx, principal, config, adapter, now, session)
+	return result, nil
 }
 
 func (repository *CustomerRepository) withPickupPushOrderLock(ctx context.Context, orderPublicID string, fn func(context.Context) error) error {
@@ -802,7 +825,7 @@ func (repository *CustomerRepository) markCollapsedPickupPushCancelled(
 		digest := pickupPushRequestDigest(config, item)
 		redacted, _ := json.Marshal(map[string]string{"reason": reason})
 		var operationID, state string
-		err := tx.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			SELECT id, state
 			FROM supply_adapter_operations
 			WHERE hub_id = $1 AND operation = 'import' AND idempotency_key = $2
@@ -873,42 +896,174 @@ func restoreScheduleDeficitForCancelledItems(
 	if len(itemIDs) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `
-		WITH deficit AS (
-		  SELECT pickup.organization_id,
-		         count(DISTINCT item.id)::int AS quantity,
-		         min(run.schedule_cycle_started_at) AS cycle_started_at
-		  FROM supply_delivery_items item
-		  JOIN supply_delivery_batches batch ON batch.id=item.batch_id
-		  JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
-		  JOIN customer_auto_replenish_runs run
-		    ON run.pickup_order_public_id=pickup.public_id
-		  WHERE item.id::text=ANY($1::text[])
-		    AND run.schedule_cycle_started_at IS NOT NULL
-		    AND run.procurement_completed_at IS NOT NULL
-		  GROUP BY pickup.organization_id
+	type scheduleDeficitCandidate struct {
+		runID        string
+		organization string
+		productCode  string
+		hubID        string
+		orderID      string
+		cycle        time.Time
+		debit        int
+		restored     int
+		delivered    int
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT run.id::text, run.organization_id::text, run.product_code,
+		       run.hub_connection_id::text, run.pickup_order_public_id,
+		       run.schedule_cycle_started_at, run.schedule_debit_quantity,
+		       run.schedule_restored_quantity, run.delivered_quantity
+		FROM customer_auto_replenish_runs run
+		WHERE run.schedule_cycle_started_at IS NOT NULL
+		  AND run.procurement_completed_at IS NOT NULL
+		  AND run.pickup_order_public_id IS NOT NULL
+		  AND run.schedule_debit_quantity > run.schedule_restored_quantity
+		  AND EXISTS (
+		    SELECT 1
+		    FROM customer_pickup_orders pickup
+		    JOIN supply_delivery_batches batch ON batch.commerce_order_id=pickup.id
+		    JOIN supply_delivery_items item ON item.batch_id=batch.id
+		    WHERE pickup.organization_id=run.organization_id
+		      AND pickup.public_id=run.pickup_order_public_id
+		      AND item.id::text=ANY($1::text[])
+		  )
+		ORDER BY run.id
+		FOR UPDATE OF run`, itemIDs)
+	if err != nil {
+		return fmt.Errorf("lock cancelled schedule runs: %w", err)
+	}
+	candidates := make([]scheduleDeficitCandidate, 0, len(itemIDs))
+	for rows.Next() {
+		var candidate scheduleDeficitCandidate
+		if err := rows.Scan(
+			&candidate.runID, &candidate.organization, &candidate.productCode,
+			&candidate.hubID, &candidate.orderID, &candidate.cycle,
+			&candidate.debit, &candidate.restored, &candidate.delivered,
+		); err != nil {
+			rows.Close()
+			return err
+		}
+		candidates = append(candidates, candidate)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, candidate := range candidates {
+		var locked int
+		err := tx.QueryRow(ctx, `
+			SELECT 1
+			FROM customer_auto_replenish_settings settings
+			WHERE settings.organization_id=$1::uuid
+			  AND settings.replenish_on_schedule
+			  AND settings.product_code=$2
+			  AND settings.hub_connection_id=$3::uuid
+			  AND settings.schedule_cycle_started_at IS NOT DISTINCT FROM $4
+			  AND EXISTS (
+			    SELECT 1
+			    FROM customer_auto_replenish_runs source_run
+			    WHERE source_run.id=$5::uuid
+			      AND source_run.organization_id=settings.organization_id
+			      AND source_run.product_code=settings.product_code
+			      AND source_run.hub_connection_id=settings.hub_connection_id
+			      AND source_run.pickup_order_public_id=$6
+			      AND source_run.schedule_cycle_started_at IS NOT DISTINCT FROM settings.schedule_cycle_started_at
+			      AND source_run.schedule_debit_quantity=$7
+			      AND source_run.schedule_restored_quantity=$8
+			  )
+			FOR UPDATE`, candidate.organization, candidate.productCode, candidate.hubID,
+			candidate.cycle, candidate.runID, candidate.orderID,
+			candidate.debit, candidate.restored,
+		).Scan(&locked)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("lock cancelled schedule settings: %w", err)
+		}
+
+		var cancelled int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(DISTINCT item.id)::int
+			FROM customer_pickup_orders pickup
+			JOIN supply_delivery_batches batch ON batch.commerce_order_id=pickup.id
+			JOIN supply_delivery_items item
+			  ON item.batch_id=batch.id AND item.state='delivered'
+			JOIN supply_adapter_operations operation
+			  ON operation.hub_id=$3::uuid
+			 AND operation.delivery_item_id=item.id
+			 AND operation.operation='import'
+			 AND operation.state='cancelled'
+			WHERE pickup.organization_id=$1::uuid
+			  AND pickup.public_id=$2`,
+			candidate.organization, candidate.orderID, candidate.hubID,
+		).Scan(&cancelled); err != nil {
+			return fmt.Errorf("count cancelled schedule deliveries: %w", err)
+		}
+		validDelivered := max(candidate.delivered-cancelled, 0)
+		desiredRestored := min(max(candidate.debit-validDelivered, 0), candidate.debit)
+		if desiredRestored <= candidate.restored {
+			continue
+		}
+		delta := desiredRestored - candidate.restored
+		command, err := tx.Exec(ctx, `
+			UPDATE customer_auto_replenish_runs
+			SET schedule_restored_quantity=$2, updated_at=clock_timestamp()
+			WHERE id=$1::uuid
+			  AND organization_id=$3::uuid
+			  AND product_code=$4
+			  AND hub_connection_id=$5::uuid
+			  AND pickup_order_public_id=$6
+			  AND schedule_cycle_started_at IS NOT DISTINCT FROM $7
+			  AND schedule_debit_quantity=$8
+			  AND schedule_restored_quantity=$9`,
+			candidate.runID, desiredRestored, candidate.organization,
+			candidate.productCode, candidate.hubID, candidate.orderID,
+			candidate.cycle, candidate.debit, candidate.restored,
 		)
-		UPDATE customer_auto_replenish_settings settings
-		SET schedule_remaining_quantity=LEAST(
-		      3000,
-		      settings.schedule_remaining_quantity+deficit.quantity
-		    ),
-		    schedule_cycle_started_at=COALESCE(
-		      settings.schedule_cycle_started_at,
-		      deficit.cycle_started_at
-		    ),
-		    policy_state='monitoring',
-		    last_trigger_reason='cancelled_push_schedule_deficit',
-		    last_error=$2,
-		    next_evaluation_at=clock_timestamp(),
-		    updated_at=clock_timestamp(),
-		    version=version+1
-		FROM deficit
-		WHERE settings.organization_id=deficit.organization_id
-		  AND settings.replenish_on_schedule`,
-		itemIDs, reason,
-	); err != nil {
-		return fmt.Errorf("restore cancelled push schedule deficit: %w", err)
+		if err != nil {
+			return fmt.Errorf("advance restored schedule debit: %w", err)
+		}
+		if command.RowsAffected() != 1 {
+			return ErrAutoReplenishLeaseLost
+		}
+		command, err = tx.Exec(ctx, `
+			UPDATE customer_auto_replenish_settings settings
+			SET schedule_remaining_quantity=LEAST(3000, schedule_remaining_quantity+$2),
+			    policy_state='monitoring',
+			    last_trigger_reason='cancelled_push_schedule_deficit',
+			    last_error=$3,
+			    next_evaluation_at=clock_timestamp(),
+			    updated_at=clock_timestamp(),
+			    version=version+1
+			WHERE settings.organization_id=$1::uuid
+			  AND settings.replenish_on_schedule
+			  AND settings.product_code=$4
+			  AND settings.hub_connection_id=$5::uuid
+			  AND settings.schedule_cycle_started_at IS NOT DISTINCT FROM $6
+			  AND EXISTS (
+			    SELECT 1
+			    FROM customer_auto_replenish_runs source_run
+			    WHERE source_run.id=$7::uuid
+			      AND source_run.organization_id=settings.organization_id
+			      AND source_run.product_code=settings.product_code
+			      AND source_run.hub_connection_id=settings.hub_connection_id
+			      AND source_run.pickup_order_public_id=$8
+			      AND source_run.schedule_cycle_started_at IS NOT DISTINCT FROM settings.schedule_cycle_started_at
+			      AND source_run.schedule_debit_quantity=$9
+			      AND source_run.schedule_restored_quantity=$10
+			  )`,
+			candidate.organization, delta, reason, candidate.productCode,
+			candidate.hubID, candidate.cycle, candidate.runID, candidate.orderID,
+			candidate.debit, desiredRestored,
+		)
+		if err != nil {
+			return fmt.Errorf("restore cancelled push schedule deficit: %w", err)
+		}
+		if command.RowsAffected() != 1 {
+			return ErrAutoReplenishLeaseLost
+		}
 	}
 	return nil
 }
@@ -1213,8 +1368,8 @@ func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliver
 }
 
 // pickupPushLegacyRequestDigest recognizes operations created before destination
-// identity was added to the digest. A successful compatibility claim rewrites
-// the row to the current digest before any external retry.
+// identity was added to the digest. Legacy digests are evidence only: because
+// they do not bind BaseURL/API key, they must never authorize a direct retry.
 func pickupPushLegacyRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliveryItem) string {
 	hubType := strings.ToLower(strings.TrimSpace(config.HubType))
 	if hubType == "cpa" {
@@ -1261,8 +1416,8 @@ const (
 	pickupPushGenerationFailClosed
 )
 
-func pickupPushGenerationCompatibility(state, existingDigest, requestDigest, legacyDigest string) pickupPushGenerationAction {
-	if existingDigest == requestDigest || existingDigest == legacyDigest {
+func pickupPushGenerationCompatibility(state, existingDigest, requestDigest, _ string) pickupPushGenerationAction {
+	if existingDigest == requestDigest {
 		return pickupPushGenerationCompatible
 	}
 	if state == string(supplyOperationSucceeded) || state == "cancelled" {
@@ -1367,27 +1522,28 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 		}
 		key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
 		digest := pickupPushRequestDigest(config, item)
+		candidateOperationID, err := newSupplyID()
+		if err != nil {
+			return nil, 0, err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO supply_adapter_operations(
+				id, hub_id, delivery_item_id, operation, idempotency_key, request_digest,
+				state, attempt, result_redacted, created_at, updated_at
+			) VALUES ($1,$2,$3,'import',$4,$5,'running',1,'{}'::jsonb,$6,$6)
+			ON CONFLICT (hub_id, operation, idempotency_key) DO NOTHING`,
+			candidateOperationID, config.InternalID, item.ID, key, digest, now.UTC()); err != nil {
+			return nil, 0, fmt.Errorf("insert pickup push operation candidate: %w", err)
+		}
 		var operationID, state, existingDigest string
 		var attempt int
 		var operationUpdatedAt time.Time
-		err := tx.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			SELECT id, state, request_digest, attempt, updated_at
 			FROM supply_adapter_operations
 			WHERE hub_id = $1 AND operation = 'import' AND idempotency_key = $2
 			FOR UPDATE`, config.InternalID, key).Scan(&operationID, &state, &existingDigest, &attempt, &operationUpdatedAt)
-		if errors.Is(err, pgx.ErrNoRows) {
-			operationID, err = newSupplyID()
-			if err != nil {
-				return nil, 0, err
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO supply_adapter_operations(
-					id, hub_id, delivery_item_id, operation, idempotency_key, request_digest,
-					state, attempt, result_redacted, created_at, updated_at
-				) VALUES ($1,$2,$3,'import',$4,$5,'running',1,'{}'::jsonb,$6,$6)`,
-				operationID, config.InternalID, item.ID, key, digest, now.UTC()); err != nil {
-				return nil, 0, fmt.Errorf("insert pickup push operation: %w", err)
-			}
+		if err == nil && operationID == candidateOperationID {
 			claims = append(claims, pickupPushClaim{OperationID: operationID, Item: item})
 			continue
 		}
@@ -1402,21 +1558,14 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			skipped++
 			continue
 		case pickupPushGenerationFailClosed:
-			// Destination/payload generation changed. Succeeded stays preserved
-			// above. For reclaimable states, rewrite the digest and retry instead
-			// of fail-closing into permanent uncertain (CPA converter / credential
-			// refresh otherwise strands seats in request_digest_changed).
-			switch state {
-			case string(supplyOperationRetryable), string(supplyOperationUncertain), "queued":
-				// fall through to reclaim with the new digest
-			default:
-				redacted, _ := json.Marshal(map[string]string{"reason": "request_digest_changed"})
-				if _, err := tx.Exec(ctx, `UPDATE supply_adapter_operations SET state='uncertain', result_redacted=$2, updated_at=$3 WHERE id=$1`, operationID, redacted, now.UTC()); err != nil {
-					return nil, 0, err
-				}
-				skipped++
-				continue
+			// Never replay an operation into a different destination/configuration
+			// generation. Keep the original digest as reconciliation evidence.
+			redacted, _ := json.Marshal(map[string]string{"reason": "request_digest_changed"})
+			if _, err := tx.Exec(ctx, `UPDATE supply_adapter_operations SET state='uncertain', result_redacted=$2, updated_at=$3 WHERE id=$1`, operationID, redacted, now.UTC()); err != nil {
+				return nil, 0, err
 			}
+			skipped++
+			continue
 		}
 		reclaim := false
 		switch state {
@@ -1440,10 +1589,10 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 			skipped++
 			continue
 		case string(supplyOperationUncertain):
-			// Uncertain must remain reclaimable. Skipping forever left seats stuck
-			// when reconcile could not list CPA (or filename was empty); AR then
-			// retried the order indefinitely with the same residual uncertain set.
-			reclaim = true
+			// Never replay an outcome that has not been reconciled. A verifier must
+			// first prove the destination object is absent and move it to retryable.
+			skipped++
+			continue
 		case string(supplyOperationRetryable), "queued":
 			reclaim = true
 		default:
@@ -1511,16 +1660,19 @@ func uncertainPickupReconcileOutcome(present bool) (nextState, reason string) {
 }
 
 func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx context.Context, delivery pickupSub2Delivery, config CustomerHubAdapterConfig, adapter SupplyImportAdapter, now time.Time) error {
-	checker, ok := adapter.(SupplyAuthPresenceChecker)
-	if !ok || checker == nil || len(delivery.Items) == 0 {
+	if len(delivery.Items) == 0 {
 		return nil
 	}
 	// Prefer one list snapshot for the whole order. Per-name AuthFilePresent used
 	// to GET /auth-files hundreds of times and cancel the AR worker context.
 	var nameSet map[string]struct{}
-	if setChecker, ok := adapter.(interface {
-		CPAAuthFileNameSet(context.Context) (map[string]struct{}, error)
-	}); ok {
+	if strings.EqualFold(config.HubType, "cpa") {
+		setChecker, ok := adapter.(interface {
+			CPAAuthFileNameSet(context.Context) (map[string]struct{}, error)
+		})
+		if !ok {
+			return nil
+		}
 		names, err := setChecker.CPAAuthFileNameSet(ctx)
 		if err != nil {
 			// Keep uncertain seats when the hub cannot be listed; do not fail the push.
@@ -1530,12 +1682,12 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 	}
 	for _, item := range delivery.Items {
 		key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
-		var operationID, state, externalReference string
+		var operationID, state, existingDigest, externalReference string
 		err := repository.database.pool.QueryRow(ctx, `
-			SELECT id, state, COALESCE(external_reference, '')
+			SELECT id, state, request_digest, COALESCE(external_reference, '')
 			FROM supply_adapter_operations
 			WHERE hub_id = $1 AND operation = 'import' AND idempotency_key = $2`,
-			config.InternalID, key).Scan(&operationID, &state, &externalReference)
+			config.InternalID, key).Scan(&operationID, &state, &existingDigest, &externalReference)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
@@ -1545,33 +1697,58 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 		if state != string(supplyOperationUncertain) {
 			continue
 		}
-		filename := strings.TrimSpace(externalReference)
-		if filename == "" {
-			filename = cpaFilename(item.CPAAuthFile, item)
-		}
-		if filename == "" {
-			continue
-		}
 		var present bool
-		if nameSet != nil {
-			_, present = nameSet[normalizeCPAAuthFileName(filename)]
-		} else {
-			var verifyErr error
-			present, verifyErr = checker.AuthFilePresent(ctx, filename)
-			if verifyErr != nil {
-				// Keep uncertain only when the hub cannot be verified.
+		filename := strings.TrimSpace(externalReference)
+		if strings.EqualFold(config.HubType, "cpa") {
+			if filename == "" {
+				filename = cpaFilename(item.CPAAuthFile, item)
+			}
+			if filename == "" {
 				continue
 			}
+			_, present = nameSet[normalizeCPAAuthFileName(filename)]
+		} else if strings.EqualFold(config.HubType, "sub2api") {
+			httpAdapter, ok := adapter.(*CustomerHubHTTPAdapter)
+			if !ok {
+				continue
+			}
+			account, verifyErr := httpAdapter.MatchSub2Account(ctx, item.Email, item.WorkspaceID)
+			switch {
+			case verifyErr == nil:
+				present = true
+				if filename == "" && account.ID > 0 {
+					filename = fmt.Sprint(account.ID)
+				}
+			case errors.Is(verifyErr, ErrCustomerHubAccountNotFound):
+				present = false
+			default:
+				continue
+			}
+		} else {
+			continue
 		}
+		requestDigest := pickupPushRequestDigest(config, item)
+		// Legacy digests are destination-unbound, so they are a generation change
+		// too. Only the current destination-bound digest is directly compatible.
+		generationChanged := existingDigest != requestDigest
 		nextState, reason := uncertainPickupReconcileOutcome(present)
+		if generationChanged {
+			if present {
+				reason = "reconcile_new_generation_present"
+			} else {
+				reason = "reconcile_new_generation_absent"
+			}
+		}
 		redacted := map[string]string{"reason": reason}
 		encoded, _ := json.Marshal(redacted)
 		if _, err := repository.database.pool.Exec(ctx, `
 			UPDATE supply_adapter_operations
-			SET state=$2, external_reference=COALESCE(NULLIF(external_reference,''), NULLIF($3,'')),
+			SET state=$2, request_digest=CASE WHEN $6 THEN $7 ELSE request_digest END,
+			    external_reference=COALESCE(NULLIF(external_reference,''), NULLIF($3,'')),
 			    result_redacted=$4, updated_at=$5
-			WHERE id=$1 AND state='uncertain'`,
-			operationID, nextState, filename, encoded, now.UTC()); err != nil {
+			WHERE id=$1 AND state='uncertain' AND request_digest=$8`,
+			operationID, nextState, filename, encoded, now.UTC(), generationChanged && !present,
+			requestDigest, existingDigest); err != nil {
 			return fmt.Errorf("reconcile uncertain pickup push operation: %w", err)
 		}
 	}

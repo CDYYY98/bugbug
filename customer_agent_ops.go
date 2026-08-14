@@ -397,6 +397,7 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 	if err := tx.Commit(ctx); err != nil {
 		return AgentTopupResult{}, err
 	}
+	repository.wakeBalanceBlockedAutoReplenish(ctx, childOrgID)
 	return AgentTopupResult{
 		ChildOrganizationPublic: childPublicID,
 		CreditFen:               creditFen,
@@ -1252,5 +1253,6 @@ func (repository *CustomerRepository) RevokeAgentCDKBatch(ctx context.Context, p
 	if err := tx.Commit(ctx); err != nil {
 		return 0, 0, err
 	}
+	repository.wakeBalanceBlockedAutoReplenish(ctx, principal.OrganizationID)
 	return refund, len(codeIDs), nil
 }

@@ -58,7 +58,7 @@ func TestAftercareWorkersFenceLeaseOwners(t *testing.T) {
 			t.Fatalf("%s does not CAS worker completion on lease_token", file)
 		}
 	}
-	migration, err := os.ReadFile("migrations/041_customer_order_aftercare.sql")
+	migration, err := os.ReadFile("migrations/042_customer_order_aftercare.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestAftercareWorkersFenceLeaseOwners(t *testing.T) {
 		"ADD COLUMN IF NOT EXISTS lease_token",
 	} {
 		if !strings.Contains(string(migration), required) {
-			t.Fatalf("migration 041 missing lease fencing %q", required)
+			t.Fatalf("migration 042 missing lease fencing %q", required)
 		}
 	}
 }

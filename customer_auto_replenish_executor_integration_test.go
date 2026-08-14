@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -169,8 +171,8 @@ func TestBalanceTopupRetriesSameProcurementRunWithoutCooldownConflict(t *testing
 	); err != nil {
 		t.Fatal(err)
 	}
-	if state != "retryable" || completedAt != nil {
-		t.Fatalf("balance-blocked run state=%q completed=%v want retryable/open", state, completedAt)
+	if state != "blocked_balance" || completedAt != nil {
+		t.Fatalf("balance-blocked run state=%q completed=%v want blocked_balance/open", state, completedAt)
 	}
 
 	if _, err := repository.AdminTopup(ctx, AdminTopupInput{
@@ -275,6 +277,268 @@ func TestAutoReplenishCompletesAfterInventoryAndPushesOnceFromCompletionCooldown
 	}
 	if runCount != 1 || hub.imports.Load() != 1 {
 		t.Fatalf("pre-cooldown retry created runs=%d hub_imports=%d, want 1/1", runCount, hub.imports.Load())
+	}
+}
+
+func TestPartialPushTerminalRefreshClosesProcurementSlot(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "partial-push-terminal-refresh", 5000)
+	ctx := context.Background()
+	productCode := "auto-replenish-partial-push-terminal-refresh"
+	settings := liveAutoReplenishTestSettings(productCode, hub.PublicID, 1000)
+	settings.TargetWatermark = 2
+	settings.ReplenishLimit = 2
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var orderPublicID string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderPublicID); err != nil {
+		t.Fatal(err)
+	}
+
+	seedRealSub2Inventory(
+		t, database, repository.store, productCode,
+		"workspace-partial-push-terminal-refresh",
+		"partial-push-terminal-refresh@example.test",
+		3600, now.Add(2*time.Second),
+	)
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("partial fulfillment progressed=%d err=%v", progressed, err)
+	}
+	order, err := repository.PickupOrder(ctx, principal, orderPublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if order.State != "partial" || order.DeliveredQuantity != 1 || order.OutstandingQuantity != 1 {
+		t.Fatalf("partial order state=%q delivered/outstanding=%d/%d", order.State, order.DeliveredQuantity, order.OutstandingQuantity)
+	}
+
+	// First worker pass observes the partial order and moves the run to pushing.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var pushingState string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT state
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&pushingState); err != nil {
+		t.Fatal(err)
+	}
+	if pushingState != "pushing" {
+		t.Fatalf("run state=%q, want pushing before terminal refresh race", pushingState)
+	}
+
+	hookCalls := 0
+	var hookErr error
+	autoReplenishBeforePartialPushRefreshTestHook = func(run CustomerAutoReplenishRun) {
+		hookCalls++
+		if run.PickupOrderID != orderPublicID {
+			hookErr = fmt.Errorf("partial push refreshed order %q, want %q", run.PickupOrderID, orderPublicID)
+			return
+		}
+		_, hookErr = repository.CancelPickupOrder(context.Background(), principal, orderPublicID, now.Add(5*time.Second))
+	}
+	t.Cleanup(func() { autoReplenishBeforePartialPushRefreshTestHook = nil })
+
+	// The Hub push succeeds while the order is still partial. The hook closes the
+	// order immediately before the post-push refresh, reproducing the race without
+	// relying on scheduler timing.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(6*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	if hookCalls != 1 {
+		t.Fatalf("partial push refresh hook calls=%d, want 1", hookCalls)
+	}
+
+	var runState string
+	var completedAt, procurementCompletedAt *time.Time
+	var deliveredQuantity int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT state, completed_at, procurement_completed_at, delivered_quantity
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&runState, &completedAt, &procurementCompletedAt, &deliveredQuantity,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "succeeded" || completedAt == nil || procurementCompletedAt == nil || deliveredQuantity != 1 {
+		t.Fatalf(
+			"terminal refresh run state=%q completed=%v procurement_completed=%v delivered=%d",
+			runState, completedAt, procurementCompletedAt, deliveredQuantity,
+		)
+	}
+	var openProcurement int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1 AND procurement_completed_at IS NULL`,
+		principal.OrganizationID,
+	).Scan(&openProcurement); err != nil {
+		t.Fatal(err)
+	}
+	if openProcurement != 0 || hub.imports.Load() != 1 {
+		t.Fatalf("terminal refresh open procurement=%d hub imports=%d, want 0/1", openProcurement, hub.imports.Load())
+	}
+}
+
+func TestCancelledPartialOrderWithNoPendingPushTerminatesAndKeepsScheduleDeficit(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "cancelled-no-pending-push", 5000)
+	ctx := context.Background()
+	productCode := "auto-replenish-cancelled-no-pending-push"
+	settings := liveAutoReplenishTestSettings(productCode, hub.PublicID, 5000)
+	settings.TriggerMode = autoReplenishTriggerSchedule
+	settings.ReplenishOnETA = false
+	settings.ReplenishOnSchedule = true
+	settings.ScheduleIntervalMinutes = 40
+	settings.ScheduleQuantity = 2
+	settings.TargetWatermark = 2
+	settings.ReplenishLimit = 2
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
+		t.Fatal(err)
+	}
+	forceRunDue := func() {
+		t.Helper()
+		if _, err := database.pool.Exec(ctx, `
+			UPDATE customer_auto_replenish_runs
+			SET next_attempt_at=clock_timestamp()-interval '1 second'
+			WHERE organization_id=$1 AND completed_at IS NULL`, principal.OrganizationID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var orderPublicID string
+	var cycleStarted time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id, schedule_cycle_started_at
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&orderPublicID, &cycleStarted,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	seedRealSub2Inventory(
+		t, database, repository.store, productCode,
+		"workspace-cancelled-no-pending-push",
+		"cancelled-no-pending-push@example.test",
+		3600, now.Add(2*time.Second),
+	)
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("partial fulfillment progressed=%d err=%v", progressed, err)
+	}
+
+	// First pass enters pushing; the second imports the only delivered seat and
+	// returns to waiting_inventory while the remaining seat is still outstanding.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	forceRunDue()
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(5*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var waitingState string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT state
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&waitingState); err != nil {
+		t.Fatal(err)
+	}
+	if waitingState != "waiting_inventory" || hub.imports.Load() != 1 {
+		t.Fatalf("post-push run state=%q imports=%d, want waiting_inventory/1", waitingState, hub.imports.Load())
+	}
+	pending, err := repository.countUnpushedDeliveredForHub(ctx, principal, orderPublicID, hub.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending != 0 {
+		t.Fatalf("post-push pending=%d, want 0", pending)
+	}
+
+	if _, err := repository.CancelPickupOrder(ctx, principal, orderPublicID, now.Add(6*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	forceRunDue()
+	claimed, err := repository.claimDueAutoReplenishRuns(ctx, now.Add(7*time.Second), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 {
+		t.Fatalf("claimed runs=%d, want 1", len(claimed))
+	}
+	if claimed[0].State != "waiting_inventory" {
+		t.Fatalf("claimed state=%q, want waiting_inventory", claimed[0].State)
+	}
+	terminalLease := claimed[0]
+	if err := repository.advanceAutoReplenishRun(ctx, terminalLease, now.Add(7*time.Second), hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+
+	var runState string
+	var completedAt, procurementCompletedAt, nextAttemptAt *time.Time
+	var delivered int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT state, completed_at, procurement_completed_at, next_attempt_at, delivered_quantity
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&runState, &completedAt, &procurementCompletedAt, &nextAttemptAt,
+		&delivered,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "succeeded" || completedAt == nil || procurementCompletedAt == nil || nextAttemptAt != nil || delivered != 1 {
+		t.Fatalf(
+			"terminal run state=%q completed=%v procurement_completed=%v next_attempt=%v delivered=%d",
+			runState, completedAt, procurementCompletedAt, nextAttemptAt, delivered,
+		)
+	}
+	assertScheduleDebitState(t, database, principal.OrganizationID, cycleStarted, 1, 1, 0)
+
+	// Replaying the claimed generation must lose its lease and must not debit the
+	// same schedule cycle a second time.
+	if err := repository.advanceAutoReplenishRun(ctx, terminalLease, now.Add(8*time.Second), hub.Client()); !errors.Is(err, ErrAutoReplenishLeaseLost) {
+		t.Fatalf("stale terminal replay err=%v, want ErrAutoReplenishLeaseLost", err)
+	}
+	assertScheduleDebitState(t, database, principal.OrganizationID, cycleStarted, 1, 1, 0)
+
+	// The undelivered schedule seat remains a real deficit and can immediately
+	// claim the now-free procurement slot.
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET next_evaluation_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(9*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var runCount, newOpenProcurement, catchupQuantity int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*),
+		       count(*) FILTER (WHERE procurement_completed_at IS NULL),
+		       COALESCE(max(requested_quantity) FILTER (WHERE procurement_completed_at IS NULL), 0)
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&runCount, &newOpenProcurement, &catchupQuantity,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if runCount != 2 || newOpenProcurement != 1 || catchupQuantity != 1 {
+		t.Fatalf(
+			"schedule catchup runs/open/quantity=%d/%d/%d, want 2/1/1",
+			runCount, newOpenProcurement, catchupQuantity,
+		)
 	}
 }
 
@@ -439,6 +703,184 @@ func TestSavingUnrelatedSettingPreservesActiveScheduleCatchup(t *testing.T) {
 	}
 }
 
+func TestScheduleCompletionAccountsSameCycleAfterBudgetEdit(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "schedule-budget-edit", 5000)
+	ctx := context.Background()
+	productCode := "auto-replenish-schedule-budget-edit"
+	input := liveAutoReplenishTestSettings(productCode, hub.PublicID, 500)
+	input.TriggerMode = autoReplenishTriggerSchedule
+	input.ReplenishOnETA = false
+	input.ReplenishOnSchedule = true
+	input.ScheduleIntervalMinutes = 40
+	input.ScheduleQuantity = 1
+	input.ReplenishLimit = 1
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, input, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+
+	var orderPublicID string
+	var cycleStarted time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id, schedule_cycle_started_at
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderPublicID, &cycleStarted); err != nil {
+		t.Fatal(err)
+	}
+	current, err := repository.AutoReplenishSettings(ctx, principal, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.MaxBudgetFen = 1000
+	saved, err := repository.SaveAutoReplenishSettings(ctx, principal, current, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ScheduleCycleStartedAt == nil || !saved.ScheduleCycleStartedAt.Equal(cycleStarted) || saved.ScheduleRemaining != 1 {
+		t.Fatalf(
+			"budget edit changed active schedule cycle started=%v remaining=%d, want %s/1",
+			saved.ScheduleCycleStartedAt, saved.ScheduleRemaining, cycleStarted,
+		)
+	}
+	var versionBeforeCompletion int64
+	if err := database.pool.QueryRow(ctx, `
+		SELECT version
+		FROM customer_auto_replenish_settings
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&versionBeforeCompletion); err != nil {
+		t.Fatal(err)
+	}
+
+	seedRealSub2Inventory(
+		t, database, repository.store, productCode,
+		"workspace-schedule-budget-edit", "schedule-budget-edit@example.test",
+		3600, now.Add(3*time.Second),
+	)
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(4*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
+	}
+	order, err := repository.PickupOrder(ctx, principal, orderPublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if order.State != "completed" || order.DeliveredQuantity != 1 {
+		t.Fatalf("pickup state=%q delivered=%d, want completed/1", order.State, order.DeliveredQuantity)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := repository.claimDueAutoReplenishRuns(ctx, now.Add(5*time.Second), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].State != "waiting_inventory" {
+		t.Fatalf("claimed runs=%#v, want one waiting_inventory run", claimed)
+	}
+	completedRun, err := repository.completeAutoReplenishProcurement(ctx, claimed[0], order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completedRun.ProcurementCompletedAt == nil || completedRun.DeliveredQuantity != 1 {
+		t.Fatalf("completed run procurement=%v delivered=%d", completedRun.ProcurementCompletedAt, completedRun.DeliveredQuantity)
+	}
+
+	var remaining int
+	var cycleAfter *time.Time
+	var maxBudgetFen, versionAfterCompletion int64
+	var policyState, triggerReason string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT schedule_remaining_quantity, schedule_cycle_started_at,
+		       max_budget_fen, version, policy_state, last_trigger_reason
+		FROM customer_auto_replenish_settings
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(
+		&remaining, &cycleAfter, &maxBudgetFen, &versionAfterCompletion, &policyState, &triggerReason,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 || cycleAfter == nil || !cycleAfter.Equal(cycleStarted) {
+		t.Fatalf("completed schedule remaining=%d cycle=%v, want 0/%s", remaining, cycleAfter, cycleStarted)
+	}
+	if maxBudgetFen != 1000 {
+		t.Fatalf("completion overwrote edited max budget=%d, want 1000", maxBudgetFen)
+	}
+	if policyState != "monitoring" || triggerReason != "settings_saved_live" {
+		t.Fatalf("completion overwrote newer policy state=%q trigger=%q", policyState, triggerReason)
+	}
+	if versionAfterCompletion != versionBeforeCompletion+1 {
+		t.Fatalf("completion version=%d, want %d", versionAfterCompletion, versionBeforeCompletion+1)
+	}
+
+	if _, err := repository.completeAutoReplenishProcurement(ctx, completedRun, order); err != nil {
+		t.Fatal(err)
+	}
+	var remainingAfterReplay int
+	var versionAfterReplay int64
+	if err := database.pool.QueryRow(ctx, `
+		SELECT schedule_remaining_quantity, version
+		FROM customer_auto_replenish_settings
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&remainingAfterReplay, &versionAfterReplay); err != nil {
+		t.Fatal(err)
+	}
+	if remainingAfterReplay != 0 || versionAfterReplay != versionAfterCompletion {
+		t.Fatalf(
+			"completion replay remaining/version=%d/%d, want 0/%d",
+			remainingAfterReplay, versionAfterReplay, versionAfterCompletion,
+		)
+	}
+
+	if err := repository.advanceAutoReplenishRun(ctx, completedRun, now.Add(6*time.Second), hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET next_evaluation_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1 AND completed_at IS NULL`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(7*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET next_evaluation_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(8*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+
+	var runCount, orderCount, openProcurement int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*), count(*) FILTER (WHERE procurement_completed_at IS NULL)
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&runCount, &openProcurement); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM customer_pickup_orders
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderCount); err != nil {
+		t.Fatal(err)
+	}
+	if runCount != 1 || orderCount != 1 || openProcurement != 0 {
+		t.Fatalf(
+			"post-completion runs/orders/open procurement=%d/%d/%d, want 1/1/0",
+			runCount, orderCount, openProcurement,
+		)
+	}
+}
+
 func TestUncertainAutoReplenishRunDoesNotBlockNewOrganizationCycle(t *testing.T) {
 	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "uncertain", 5000)
 	ctx := context.Background()
@@ -458,10 +900,11 @@ func TestUncertainAutoReplenishRunDoesNotBlockNewOrganizationCycle(t *testing.T)
 			id, public_id, organization_id, settings_version, hub_connection_id,
 			product_code, trigger_reason, idempotency_key_sha256, hub_available_before,
 			requested_quantity, quoted_total_fen, max_budget_fen, auto_push_enabled,
-			state, next_attempt_at, created_at, updated_at, completed_at
+			state, next_attempt_at, created_at, updated_at, completed_at,
+			procurement_completed_at, delivered_quantity
 		)
 		SELECT $1,$2,$3,settings.version,hub.id,$4,'test_uncertain',$5,0,1,500,500,TRUE,
-		       'uncertain',NULL,$6,$6,$6
+		       'uncertain',NULL,$6,$6,$6,$6,0
 		FROM customer_auto_replenish_settings settings
 		JOIN customer_hub_connections hub ON hub.id=settings.hub_connection_id
 		WHERE settings.organization_id=$3`, runID, "ar_"+publicSeed[4:], principal.OrganizationID,
@@ -504,10 +947,11 @@ func TestCompletedUncertainAutoReplenishRunDoesNotBlockNewCycle(t *testing.T) {
 			id, public_id, organization_id, settings_version, hub_connection_id,
 			product_code, trigger_reason, idempotency_key_sha256, hub_available_before,
 			requested_quantity, quoted_total_fen, max_budget_fen, auto_push_enabled,
-			state, next_attempt_at, created_at, updated_at, completed_at
+			state, next_attempt_at, created_at, updated_at, completed_at,
+			procurement_completed_at, delivered_quantity
 		)
 		SELECT $1,$2,$3,settings.version,hub.id,$4,'test_uncertain_done',$5,0,1,500,500,TRUE,
-		       'uncertain',NULL,$6,$6,$6
+		       'uncertain',NULL,$6,$6,$6,$6,0
 		FROM customer_auto_replenish_settings settings
 		JOIN customer_hub_connections hub ON hub.id=settings.hub_connection_id
 		WHERE settings.organization_id=$3`, runID, "ar_"+publicSeed[4:], principal.OrganizationID,
@@ -540,21 +984,65 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "mixed-kill", 5000)
 	ctx := context.Background()
 	productCode := "auto-replenish-mixed-kill"
-	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, liveAutoReplenishTestSettings(productCode, hub.PublicID, 5000), now); err != nil {
+	settings := liveAutoReplenishTestSettings(productCode, hub.PublicID, 5000)
+	settings.TargetWatermark = 2
+	settings.ReplenishLimit = 2
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 		t.Fatal(err)
 	}
 	deadWS := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
 	liveWS := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
-	orderPublicID, hubID := insertDetachedMixedPushRun(t, database, principal, productCode, now, deadWS, liveWS)
-
-	if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
-		HubID: hubID, HubPublicID: hub.PublicID, HubType: "sub2api",
-		WorkspaceID: deadWS, Class: probeClassWorkspaceDead, Reason: "ws_killed:sub2api",
-		Now: now.Add(time.Second),
-	}); err != nil {
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var orderPublicID string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderPublicID); err != nil {
+		t.Fatal(err)
+	}
+	seedRealSub2Inventory(t, database, repository.store, productCode, deadWS, "dead-mixed@example.test", 3600, now.Add(2*time.Second))
+	seedRealSub2Inventory(t, database, repository.store, productCode, liveWS, "live-mixed@example.test", 3600, now.Add(2*time.Second))
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
+	}
+	assertPickupState(t, repository, principal, orderPublicID, "completed")
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1 AND completed_at IS NULL`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := repository.claimDueAutoReplenishRuns(ctx, now.Add(5*time.Second), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].State != "pushing" {
+		t.Fatalf("claimed runs=%#v, want one pushing run", claimed)
+	}
+	staleWorker := claimed[0]
+	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, hub.PublicID)
+	if err != nil {
 		t.Fatal(err)
 	}
 
+	if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
+		HubID: config.InternalID, HubPublicID: hub.PublicID, HubType: "sub2api",
+		WorkspaceID: deadWS, Class: probeClassWorkspaceDead, Reason: "ws_killed:sub2api",
+		Now: now.Add(6 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.advanceAutoReplenishRun(ctx, staleWorker, now.Add(7*time.Second), hub.Client()); !errors.Is(err, ErrAutoReplenishLeaseLost) {
+		t.Fatalf("stale worker error=%v, want ErrAutoReplenishLeaseLost", err)
+	}
+	if hub.imports.Load() != 0 {
+		t.Fatalf("stale worker imported %d accounts after kill fencing", hub.imports.Load())
+	}
 	var runState string
 	var completedAt *time.Time
 	var runVersion int64
@@ -567,31 +1055,32 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 	if completedAt != nil || (runState != "pushing" && runState != "retryable" && runState != "blocked_hub") {
 		t.Fatalf("mixed-order kill closed the run: state=%q completed=%v", runState, completedAt)
 	}
-	if runVersion < 1 {
-		t.Fatalf("mixed-order kill did not fence run_version=%d", runVersion)
+	if runVersion <= staleWorker.RunVersion {
+		t.Fatalf("mixed-order kill did not fence run_version=%d stale=%d", runVersion, staleWorker.RunVersion)
 	}
 
 	var cancelled, remaining int
 	if err := database.pool.QueryRow(ctx, `
 		SELECT
 		  count(*) FILTER (
-		    WHERE lower(item.workspace_id_snapshot)=$2
+		    WHERE lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$2
 		      AND operation.state='cancelled'
 		  ),
 		  count(*) FILTER (
-		    WHERE lower(item.workspace_id_snapshot)=$3
+		    WHERE lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$3
 		      AND (operation.id IS NULL OR operation.state NOT IN ('succeeded','cancelled'))
 		  )
 		FROM supply_delivery_items item
 		JOIN supply_delivery_batches batch ON batch.id=item.batch_id
 		JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
-		LEFT JOIN customer_hub_connections hub ON hub.organization_id=pickup.organization_id
+		LEFT JOIN supply_units unit ON unit.id=item.supply_unit_id
+		LEFT JOIN supply_identities identity ON identity.id=unit.identity_id
 		LEFT JOIN supply_adapter_operations operation
-		  ON operation.hub_id=hub.id
+		  ON operation.hub_id=$4::uuid
 		 AND operation.delivery_item_id=item.id
 		 AND operation.operation='import'
 		WHERE pickup.public_id=$1`,
-		orderPublicID, deadWS, liveWS,
+		orderPublicID, deadWS, liveWS, config.InternalID,
 	).Scan(&cancelled, &remaining); err != nil {
 		t.Fatal(err)
 	}
@@ -599,11 +1088,7 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 		t.Fatalf("after killing one workspace cancelled=%d remaining=%d, want 1/1", cancelled, remaining)
 	}
 
-	if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
-		HubID: hubID, HubPublicID: hub.PublicID, HubType: "sub2api",
-		WorkspaceID: liveWS, Class: probeClassWorkspaceDead, Reason: "ws_killed:sub2api",
-		Now: now.Add(2 * time.Second),
-	}); err != nil {
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(8*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.pool.QueryRow(ctx, `
@@ -612,98 +1097,506 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 		WHERE pickup_order_public_id=$1`, orderPublicID).Scan(&runState, &completedAt); err != nil {
 		t.Fatal(err)
 	}
-	if completedAt == nil || runState != "cancelled" {
-		t.Fatalf("drained mixed-order run state=%q completed=%v, want cancelled with completed_at", runState, completedAt)
+	if completedAt == nil || runState != "succeeded" {
+		t.Fatalf("mixed-order run state=%q completed=%v, want succeeded with completed_at", runState, completedAt)
+	}
+	var deadState, liveState string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT
+		  max(operation.state) FILTER (WHERE lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$2),
+		  max(operation.state) FILTER (WHERE lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))=$3)
+		FROM supply_delivery_items item
+		JOIN supply_delivery_batches batch ON batch.id=item.batch_id
+		JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
+		LEFT JOIN supply_units unit ON unit.id=item.supply_unit_id
+		LEFT JOIN supply_identities identity ON identity.id=unit.identity_id
+		JOIN supply_adapter_operations operation
+		  ON operation.hub_id=$4::uuid
+		 AND operation.delivery_item_id=item.id
+		 AND operation.operation='import'
+		WHERE pickup.public_id=$1`,
+		orderPublicID, deadWS, liveWS, config.InternalID,
+	).Scan(&deadState, &liveState); err != nil {
+		t.Fatal(err)
+	}
+	if deadState != "cancelled" || liveState != "succeeded" || hub.imports.Load() != 1 {
+		t.Fatalf("push states dead=%q live=%q imports=%d, want cancelled/succeeded/1", deadState, liveState, hub.imports.Load())
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(9*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if hub.imports.Load() != 1 {
+		t.Fatalf("completed mixed-order run pushed duplicate accounts: imports=%d", hub.imports.Load())
 	}
 }
 
-func insertDetachedMixedPushRun(
+func TestOldScheduleCycleCancellationDoesNotRestoreNewCycleDeficit(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "schedule-cycle-fence", 5000)
+	ctx := context.Background()
+	productCode := "auto-replenish-schedule-cycle-fence"
+	workspaceID := "cccccccc-cccc-4ccc-8ccc-ccccccccccc3"
+	settings := liveAutoReplenishTestSettings(productCode, hub.PublicID, 5000)
+	settings.TriggerMode = autoReplenishTriggerSchedule
+	settings.ReplenishOnETA = false
+	settings.ReplenishOnSchedule = true
+	settings.ScheduleIntervalMinutes = 40
+	settings.ScheduleQuantity = 1
+	settings.ReplenishLimit = 1
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var orderPublicID string
+	var oldCycle time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id, schedule_cycle_started_at
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderPublicID, &oldCycle); err != nil {
+		t.Fatal(err)
+	}
+	seedRealSub2Inventory(t, database, repository.store, productCode, workspaceID, "old-cycle@example.test", 3600, now.Add(2*time.Second))
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var itemID string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT item.id::text
+		FROM supply_delivery_items item
+		JOIN supply_delivery_batches batch ON batch.id=item.batch_id
+		JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
+		WHERE pickup.public_id=$1`, orderPublicID).Scan(&itemID); err != nil {
+		t.Fatal(err)
+	}
+	command, err := database.pool.Exec(ctx, `
+		UPDATE supply_adapter_operations
+		SET state='cancelled', updated_at=clock_timestamp()
+		WHERE delivery_item_id=$1::uuid
+		  AND operation='import'`, itemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if command.RowsAffected() == 0 {
+		operationID, err := newSupplyID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.pool.Exec(ctx, `
+			INSERT INTO supply_adapter_operations(
+				id, hub_id, delivery_item_id, operation, idempotency_key,
+				request_digest, state, attempt, result_redacted, created_at, updated_at
+			)
+			SELECT $1, run.hub_connection_id, $2::uuid, 'import', $3, $4,
+			       'cancelled', 1, '{}'::jsonb, $5, $5
+			FROM customer_auto_replenish_runs run
+			WHERE run.pickup_order_public_id=$6`,
+			operationID, itemID, "old-cycle-cancelled-op",
+			sha256Hex([]byte("old-cycle-cancelled-op")), now.Add(4*time.Second), orderPublicID,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newCycle := oldCycle.Add(40 * time.Minute)
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET schedule_cycle_started_at=$2, schedule_remaining_quantity=1,
+		    next_schedule_at=$3, updated_at=clock_timestamp()
+		WHERE organization_id=$1`, principal.OrganizationID, newCycle, newCycle.Add(40*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := database.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreScheduleDeficitForCancelledItems(ctx, tx, []string{itemID}, "old_cycle_cancelled"); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertAutoReplenishScheduleCycle(t, database, principal.OrganizationID, newCycle, 1)
+
+	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, hub.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
+		HubID: config.InternalID, HubPublicID: hub.PublicID, HubType: "sub2api",
+		WorkspaceID: workspaceID, Class: probeClassWorkspaceDead, Reason: "ws_killed:sub2api",
+		Now: now.Add(5 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertAutoReplenishScheduleCycle(t, database, principal.OrganizationID, newCycle, 1)
+}
+
+func TestBothModeScheduleDebitRestoresOnlyNetDeficit(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "schedule-both-net-deficit", 5000)
+	ctx := context.Background()
+	productCode := "auto-replenish-schedule-both-net-deficit"
+	settings := liveAutoReplenishTestSettings(productCode, hub.PublicID, 1500)
+	settings.TriggerMode = ""
+	settings.ReplenishOnETA = true
+	settings.ReplenishOnSchedule = true
+	settings.LowWatermark = 0
+	settings.TargetWatermark = 3
+	settings.ScheduleIntervalMinutes = 40
+	settings.ScheduleQuantity = 1
+	settings.ReplenishLimit = 3
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+
+	var orderPublicID string
+	var cycleStarted time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id, schedule_cycle_started_at
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderPublicID, &cycleStarted); err != nil {
+		t.Fatal(err)
+	}
+	workspaces := []string{
+		"10000000-0000-4000-8000-000000000001",
+		"10000000-0000-4000-8000-000000000002",
+		"10000000-0000-4000-8000-000000000003",
+	}
+	for index, workspaceID := range workspaces {
+		seedRealSub2Inventory(
+			t, database, repository.store, productCode, workspaceID,
+			fmt.Sprintf("schedule-both-%d@example.test", index+1),
+			3600, now.Add(2*time.Second),
+		)
+	}
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
+	}
+	order, err := repository.PickupOrder(ctx, principal, orderPublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if order.State != "completed" || order.DeliveredQuantity != 3 {
+		t.Fatalf("pickup state=%q delivered=%d, want completed/3", order.State, order.DeliveredQuantity)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := repository.claimDueAutoReplenishRuns(ctx, now.Add(4*time.Second), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].State != "waiting_inventory" {
+		t.Fatalf("claimed runs=%#v, want one waiting_inventory run", claimed)
+	}
+	completedRun, err := repository.completeAutoReplenishProcurement(ctx, claimed[0], order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completedRun.ScheduleDebitQuantity != 1 || completedRun.ScheduleRestoredQuantity != 0 {
+		t.Fatalf(
+			"schedule debit/restored=%d/%d, want 1/0",
+			completedRun.ScheduleDebitQuantity, completedRun.ScheduleRestoredQuantity,
+		)
+	}
+	assertScheduleDebitState(t, database, principal.OrganizationID, cycleStarted, 0, 1, 0)
+
+	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, hub.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type deliveredItem struct {
+		id          string
+		workspaceID string
+	}
+	rows, err := database.pool.Query(ctx, `
+		SELECT item.id::text,
+		       lower(COALESCE(NULLIF(item.workspace_id_snapshot, ''), identity.workspace_external_id, ''))
+		FROM supply_delivery_items item
+		JOIN supply_delivery_batches batch ON batch.id=item.batch_id
+		JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
+		LEFT JOIN supply_units unit ON unit.id=item.supply_unit_id
+		LEFT JOIN supply_identities identity ON identity.id=unit.identity_id
+		WHERE pickup.public_id=$1
+		ORDER BY item.ordinal`, orderPublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := make([]deliveredItem, 0, len(workspaces))
+	for rows.Next() {
+		var item deliveredItem
+		if err := rows.Scan(&item.id, &item.workspaceID); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	rows.Close()
+	if len(items) != 3 {
+		t.Fatalf("delivered items=%d, want 3", len(items))
+	}
+	for index, item := range items {
+		operationID, err := newSupplyID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.pool.Exec(ctx, `
+			INSERT INTO supply_adapter_operations(
+				id, hub_id, delivery_item_id, operation, idempotency_key,
+				request_digest, state, attempt, result_redacted, created_at, updated_at
+			) VALUES ($1,$2::uuid,$3::uuid,'import',$4,$5,'retryable',1,'{}'::jsonb,$6,$6)`,
+			operationID, config.InternalID, item.id,
+			fmt.Sprintf("schedule-both-op-%d", index+1),
+			sha256Hex([]byte(fmt.Sprintf("schedule-both-digest-%d", index+1))),
+			now.Add(5*time.Second),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for index, item := range items {
+		if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
+			HubID: config.InternalID, HubPublicID: hub.PublicID, HubType: "sub2api",
+			WorkspaceID: item.workspaceID, Class: probeClassWorkspaceDead,
+			Reason: "ws_killed:sub2api", Now: now.Add(time.Duration(6+index) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wantRemaining := 0
+		wantRestored := 0
+		if index == len(items)-1 {
+			wantRemaining = 1
+			wantRestored = 1
+		}
+		assertScheduleDebitState(
+			t, database, principal.OrganizationID, cycleStarted,
+			wantRemaining, 1, wantRestored,
+		)
+	}
+	if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
+		HubID: config.InternalID, HubPublicID: hub.PublicID, HubType: "sub2api",
+		WorkspaceID: items[len(items)-1].workspaceID, Class: probeClassWorkspaceDead,
+		Reason: "ws_killed:sub2api", Now: now.Add(10 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertScheduleDebitState(t, database, principal.OrganizationID, cycleStarted, 1, 1, 1)
+}
+
+func TestKillWorkspaceDuringMixedPushDoesNotReplayHealthyAccount(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "mixed-kill-inflight", 5000)
+	ctx := context.Background()
+	productCode := "auto-replenish-mixed-kill-inflight"
+	settings := liveAutoReplenishTestSettings(productCode, hub.PublicID, 5000)
+	settings.TargetWatermark = 2
+	settings.ReplenishLimit = 2
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
+		t.Fatal(err)
+	}
+	deadWS := "dddddddd-dddd-4ddd-8ddd-ddddddddddd4"
+	liveWS := "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5"
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	var orderPublicID string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT pickup_order_public_id
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&orderPublicID); err != nil {
+		t.Fatal(err)
+	}
+	seedRealSub2Inventory(t, database, repository.store, productCode, deadWS, "dead-inflight@example.test", 3600, now.Add(2*time.Second))
+	seedRealSub2Inventory(t, database, repository.store, productCode, liveWS, "live-inflight@example.test", 3600, now.Add(2*time.Second))
+	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
+		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1 AND completed_at IS NULL`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := repository.claimDueAutoReplenishRuns(ctx, now.Add(5*time.Second), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].State != "pushing" {
+		t.Fatalf("claimed runs=%#v, want one pushing run", claimed)
+	}
+	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, hub.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseAdapter, err := NewCustomerHubHTTPAdapter(config, hub.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var releaseOnce sync.Once
+	releasePush := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releasePush()
+	adapter := &blockingMixedPushAdapter{
+		inner: baseAdapter, blockWorkspace: deadWS,
+		started: started, release: release,
+		calls: map[string]int{}, startOnce: &startOnce,
+	}
+	session, err := repository.preparePickupPushSession(ctx, principal, orderPublicID, config, adapter, now.Add(6*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushErr := make(chan error, 1)
+	go func() {
+		_, executeErr := repository.executePickupPushSession(ctx, principal, config, adapter, now.Add(6*time.Second), session)
+		pushErr <- executeErr
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		releasePush()
+		t.Fatal("mixed push did not reach blocked workspace import")
+	}
+	if err := repository.KillHubWorkspace(ctx, KillHubWorkspaceInput{
+		HubID: config.InternalID, HubPublicID: hub.PublicID, HubType: "sub2api",
+		WorkspaceID: deadWS, Class: probeClassWorkspaceDead, Reason: "ws_killed:sub2api",
+		Now: now.Add(7 * time.Second),
+	}); err != nil {
+		releasePush()
+		t.Fatal(err)
+	}
+	releasePush()
+	select {
+	case err := <-pushErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight mixed push did not finish after release")
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(8*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if adapter.callCount(liveWS) != 1 || adapter.callCount(deadWS) != 1 {
+		t.Fatalf("in-flight adapter calls live/dead=%d/%d, want 1/1", adapter.callCount(liveWS), adapter.callCount(deadWS))
+	}
+	if hub.imports.Load() != 1 {
+		t.Fatalf("healthy Hub imports=%d, want exactly 1", hub.imports.Load())
+	}
+	var runState string
+	var completedAt *time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT state, completed_at
+		FROM customer_auto_replenish_runs
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&runState, &completedAt); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "succeeded" || completedAt == nil {
+		t.Fatalf("in-flight mixed run state=%q completed=%v, want succeeded/completed", runState, completedAt)
+	}
+	var running int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*) FROM supply_adapter_operations
+		WHERE hub_id=$1::uuid AND state IN ('running','retryable')`, config.InternalID).Scan(&running); err != nil {
+		t.Fatal(err)
+	}
+	if running != 0 {
+		t.Fatalf("in-flight mixed push left %d running/retryable operations", running)
+	}
+}
+
+type blockingMixedPushAdapter struct {
+	inner          SupplyImportAdapter
+	blockWorkspace string
+	started        chan struct{}
+	release        chan struct{}
+	startOnce      *sync.Once
+	mu             sync.Mutex
+	calls          map[string]int
+}
+
+func (adapter *blockingMixedPushAdapter) Import(ctx context.Context, operation SupplyImportOperation) (SupplyImportReceipt, error) {
+	workspaceID := strings.ToLower(strings.TrimSpace(operation.Item.WorkspaceID))
+	adapter.mu.Lock()
+	adapter.calls[workspaceID]++
+	adapter.mu.Unlock()
+	if workspaceID == strings.ToLower(strings.TrimSpace(adapter.blockWorkspace)) {
+		adapter.startOnce.Do(func() { close(adapter.started) })
+		select {
+		case <-adapter.release:
+			return SupplyImportReceipt{}, fmt.Errorf("dead workspace import interrupted by kill")
+		case <-ctx.Done():
+			return SupplyImportReceipt{}, ctx.Err()
+		}
+	}
+	return adapter.inner.Import(ctx, operation)
+}
+
+func (adapter *blockingMixedPushAdapter) callCount(workspaceID string) int {
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	return adapter.calls[strings.ToLower(strings.TrimSpace(workspaceID))]
+}
+
+func assertAutoReplenishScheduleCycle(t *testing.T, database *SupplyPostgres, organizationID string, wantCycle time.Time, wantRemaining int) {
+	t.Helper()
+	var gotCycle time.Time
+	var gotRemaining int
+	if err := database.pool.QueryRow(context.Background(), `
+		SELECT schedule_cycle_started_at, schedule_remaining_quantity
+		FROM customer_auto_replenish_settings
+		WHERE organization_id=$1`, organizationID).Scan(&gotCycle, &gotRemaining); err != nil {
+		t.Fatal(err)
+	}
+	if !gotCycle.Equal(wantCycle) || gotRemaining != wantRemaining {
+		t.Fatalf("schedule cycle=%s remaining=%d, want %s/%d", gotCycle, gotRemaining, wantCycle, wantRemaining)
+	}
+}
+
+func assertScheduleDebitState(
 	t *testing.T,
 	database *SupplyPostgres,
-	principal CustomerPrincipal,
-	productCode string,
-	now time.Time,
-	deadWS, liveWS string,
-) (orderPublicID, hubID string) {
+	organizationID string,
+	wantCycle time.Time,
+	wantRemaining, wantDebit, wantRestored int,
+) {
 	t.Helper()
-	ctx := context.Background()
-	orderID, err := newSupplyID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	batchID, err := newSupplyID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadItemID, err := newSupplyID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	liveItemID, err := newSupplyID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	runID, err := newSupplyID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	publicSeed, err := newCustomerPublicID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	orderPublicID = "pk_" + publicSeed[4:]
-	if _, err := database.pool.Exec(ctx, `
-		INSERT INTO customer_pickup_orders(
-			id, public_id, organization_id, product_id, quantity, unit_price_fen,
-			billing_base_seconds, quoted_total_fen, state, idempotency_key_sha256,
-			request_hash_sha256, requested_by_user_id, reservation_expires_at,
-			source, priority_class, delivered_quantity, outstanding_quantity,
-			created_at, updated_at, completed_at
-		)
-		SELECT $1,$2,$3,product.id,2,500,3600,1000,'completed',$4,'',
-		       $5,$6,'auto_replenish',2,2,0,$6,$6,$6
-		FROM customer_products product
-		WHERE product.organization_id=$3 AND product.code=$7`,
-		orderID, orderPublicID, principal.OrganizationID,
-		sha256Hex([]byte("mixed-kill:"+orderID)), principal.UserID, now, productCode,
+	var cycle time.Time
+	var remaining, debit, restored int
+	if err := database.pool.QueryRow(context.Background(), `
+		SELECT settings.schedule_cycle_started_at, settings.schedule_remaining_quantity,
+		       run.schedule_debit_quantity, run.schedule_restored_quantity
+		FROM customer_auto_replenish_settings settings
+		JOIN customer_auto_replenish_runs run
+		  ON run.organization_id=settings.organization_id
+		WHERE settings.organization_id=$1`, organizationID).Scan(
+		&cycle, &remaining, &debit, &restored,
 	); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.pool.Exec(ctx, `
-		INSERT INTO supply_delivery_batches(id, public_id, commerce_order_id, requested_quantity, state, created_at, updated_at)
-		VALUES ($1,$2,$3::uuid,2,'completed',$4,$4)`,
-		batchID, "db_"+publicSeed[4:], orderID, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.pool.Exec(ctx, `
-		INSERT INTO supply_delivery_items(
-			id, batch_id, ordinal, state, workspace_id_snapshot, created_at, updated_at
-		) VALUES
-		  ($1,$3,1,'delivered',$4,$6,$6),
-		  ($2,$3,2,'delivered',$5,$6,$6)`,
-		deadItemID, liveItemID, batchID, deadWS, liveWS, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.pool.QueryRow(ctx, `
-		INSERT INTO customer_auto_replenish_runs(
-			id, public_id, organization_id, settings_version, hub_connection_id,
-			product_code, trigger_reason, idempotency_key_sha256, hub_available_before,
-			requested_quantity, quoted_total_fen, max_budget_fen, auto_push_enabled,
-			pickup_order_public_id, state, next_attempt_at, created_at, updated_at,
-			procurement_completed_at, delivered_quantity
+	if !cycle.Equal(wantCycle) || remaining != wantRemaining || debit != wantDebit || restored != wantRestored {
+		t.Fatalf(
+			"schedule state cycle=%s remaining/debit/restored=%d/%d/%d, want %s %d/%d/%d",
+			cycle, remaining, debit, restored, wantCycle,
+			wantRemaining, wantDebit, wantRestored,
 		)
-		SELECT $1,$2,$3,settings.version,hub.id,$4,'mixed_kill_test',$5,0,
-		       2,1000,5000,TRUE,$6,'pushing',$7,$7,$7,$7,2
-		FROM customer_auto_replenish_settings settings
-		JOIN customer_hub_connections hub ON hub.id=settings.hub_connection_id
-		WHERE settings.organization_id=$3
-		RETURNING hub.id::text`,
-		runID, "ar_"+publicSeed[4:], principal.OrganizationID, productCode,
-		sha256Hex([]byte("mixed-kill-run:"+runID)), orderPublicID, now,
-	).Scan(&hubID); err != nil {
-		t.Fatal(err)
 	}
-	return orderPublicID, hubID
 }
 
 func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen int64) (*SupplyPostgres, *CustomerRepository, CustomerPrincipal, *autoReplenishTestHub, time.Time) {
@@ -736,7 +1629,7 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 		OrganizationName: "Auto Replenish " + suffix,
 		Email:            fmt.Sprintf("auto-replenish-%s@example.test", suffix),
 		DisplayName:      "Auto Replenish Owner",
-		Password:         "correct-horse-battery-staple",
+		Password:         "integration-test-password-123",
 	}, now)
 	if err != nil {
 		store.Close()

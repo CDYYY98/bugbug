@@ -23,7 +23,8 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"038_hub_workspace_probe_states.sql",
 		"039_chatgpt_workspace_probe.sql",
 		"040_auto_replenish_pipeline.sql",
-		"041_customer_order_aftercare.sql",
+		"041_auto_replenish_recovery_hardening.sql",
+		"042_customer_order_aftercare.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -36,7 +37,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 }
 
 func TestCustomerOrderAftercareMigrationContract(t *testing.T) {
-	payload, err := os.ReadFile("migrations/041_customer_order_aftercare.sql")
+	payload, err := os.ReadFile("migrations/042_customer_order_aftercare.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +51,7 @@ func TestCustomerOrderAftercareMigrationContract(t *testing.T) {
 		"supply_adapter_operations_item_hub_idx",
 	} {
 		if !strings.Contains(source, required) {
-			t.Fatalf("migration 041 missing %q", required)
+			t.Fatalf("migration 042 missing %q", required)
 		}
 	}
 }
@@ -77,6 +78,52 @@ func TestParallelDeliveryMigrationContract(t *testing.T) {
 	} {
 		if !strings.Contains(source, required) {
 			t.Fatalf("migration 032 missing %q", required)
+		}
+	}
+}
+
+func TestAutoReplenishRecoveryMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/041_auto_replenish_recovery_hardening.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"customer_auto_replenish_settings_replenish_limit_check",
+		"customer_auto_replenish_settings_schedule_quantity_check",
+		"customer_auto_replenish_settings_target_watermark_check",
+		"customer_pickup_orders_quantity_check",
+		"replenish_limit >= 1 AND replenish_limit <= 3000",
+		"schedule_quantity >= 1 AND schedule_quantity <= 3000",
+		"target_watermark >= 1 AND target_watermark <= 3000",
+		"quantity > 0 AND quantity <= 3000",
+		"supply_adapter_operations_hub_item_import_idx",
+		"supply_delivery_batches_commerce_order_idx",
+		"customer_auto_replenish_runs_balance_blocked_idx",
+		"schedule_debit_quantity",
+		"schedule_restored_quantity",
+		"customer_auto_replenish_runs_schedule_debit_check",
+		"customer_auto_replenish_runs_schedule_restored_check",
+		"latest_legacy_schedule_cycle",
+		"legacy_schedule_debits",
+		"settings.schedule_quantity-settings.schedule_remaining_quantity",
+		"settings.next_schedule_at > settings.updated_at",
+		"settings.next_schedule_at > clock_timestamp()",
+		"settings.version=legacy.settings_version",
+		"settings.last_order_public_id=legacy.pickup_order_public_id",
+		"operation.state='cancelled'",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 041 missing %q", required)
+		}
+	}
+	for _, fence := range []string{
+		"settings.next_schedule_at IS NOT NULL",
+		"settings.next_schedule_at > settings.updated_at",
+		"settings.next_schedule_at > clock_timestamp()",
+	} {
+		if strings.Count(source, fence) < 2 {
+			t.Fatalf("migration 041 must repeat final update fence %q", fence)
 		}
 	}
 }

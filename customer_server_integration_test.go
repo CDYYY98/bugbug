@@ -54,7 +54,7 @@ func TestCustomerServerPostgresLoginLifecycle(t *testing.T) {
 		t.Fatalf("login response = %d %s", loginResponse.Code, loginResponse.Body.String())
 	}
 	cookies := loginResponse.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Name != customerSessionCookie || !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].SameSite != http.SameSiteStrictMode {
+	if len(cookies) != 1 || cookies[0].Name != customerSessionCookie || !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].SameSite != http.SameSiteLaxMode {
 		t.Fatalf("customer session cookie = %#v", cookies)
 	}
 

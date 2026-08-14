@@ -1644,10 +1644,12 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 		database.Close()
 		t.Fatal(err)
 	}
-	if _, err := repository.AdminTopup(ctx, AdminTopupInput{Account: principal.Email, AmountFen: balanceFen, Note: "auto_replenish_test"}, now); err != nil {
-		store.Close()
-		database.Close()
-		t.Fatal(err)
+	if balanceFen > 0 {
+		if _, err := repository.AdminTopup(ctx, AdminTopupInput{Account: principal.Email, AmountFen: balanceFen, Note: "auto_replenish_test"}, now); err != nil {
+			store.Close()
+			database.Close()
+			t.Fatal(err)
+		}
 	}
 
 	imports := &atomic.Int32{}

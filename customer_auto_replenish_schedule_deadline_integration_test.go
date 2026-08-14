@@ -201,7 +201,7 @@ func TestScheduleDeadlineMissedIntervalsOpenOneFreshCycle(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 20, 2, 5000), now); err != nil {
 		t.Fatal(err)
 	}
-	due := time.Now().UTC().Add(-40 * time.Minute)
+	due := time.Now().UTC().Add(-40 * time.Minute).Truncate(time.Microsecond)
 	if _, err := database.pool.Exec(ctx, `
 		UPDATE customer_auto_replenish_settings
 		SET schedule_remaining_quantity=1,
@@ -221,7 +221,7 @@ func TestScheduleDeadlineMissedIntervalsOpenOneFreshCycle(t *testing.T) {
 		t.Fatalf("missed-slot remaining=%d reason=%q, want fresh 2", remaining, reason)
 	}
 	if !cycle.Equal(due) {
-		t.Fatalf("missed-slot cycle=%s, want due slot %s", cycle, due)
+		t.Fatalf("missed-slot cycle=%s, want due slot %s", cycle.UTC(), due.UTC())
 	}
 	wantNext := nextFixedAutoReplenishSchedule(due, 20, time.Now().UTC())
 	if next.Before(wantNext.Add(-2*time.Second)) || next.After(wantNext.Add(2*time.Second)) {

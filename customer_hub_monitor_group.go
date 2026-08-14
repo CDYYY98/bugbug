@@ -14,10 +14,16 @@ const (
 	sub2GroupsAllPath           = "/api/v1/admin/groups/all"
 	sub2MonitorGroupName        = "【爆炸车】专用监控分组，不可删！后果自负！"
 	sub2MonitorGroupMarker      = "teambug-monitor-group"
+	sub2MonitorGroupConnMarker  = "teambug-monitor-connection"
 	sub2MonitorGroupDescription = "teambug-monitor-group。由爆炸车 Team 自动创建，仅统计本系统推送的账号。请不要删除此分组，不要把用户 API Key 绑到此组，也不要手动往里加号。"
 	sub2MonitorGroupPlatform    = "openai"
 	errSub2MonitorGroupNotReady = "sub2 monitor group is not ready"
 )
+
+// ErrSub2MonitorGroupUnavailable marks a failure which happened before the
+// account import was sent. Callers can safely retry the same idempotency key;
+// it is deliberately distinct from ErrSupplyOperationUncertain.
+var ErrSub2MonitorGroupUnavailable = errors.New("sub2 monitor group is unavailable")
 
 func unionHubGroupIDs(groupIDs []int, extra ...int) []int {
 	seen := map[int]struct{}{}
@@ -55,6 +61,41 @@ func stripHubGroupID(groupIDs []int, stripID int) []int {
 
 func sub2MonitorGroupNameForHub(hubPublicID string) string {
 	return sub2MonitorGroupName + "·" + strings.TrimSpace(hubPublicID)
+}
+
+func sub2MonitorGroupDescriptionForHub(hubConnectionID string) string {
+	return sub2MonitorGroupDescription + "\n" + sub2MonitorGroupConnMarker + "=" + strings.TrimSpace(hubConnectionID)
+}
+
+// monitorGroupConnectionID is intentionally the TeamBug Hub connection id,
+// rather than a remote Sub2 property. Two customer connections can target the
+// same remote Sub2 instance, but their capacity must never be co-mingled.
+func (adapter *CustomerHubHTTPAdapter) monitorGroupConnectionID() (string, error) {
+	if adapter == nil {
+		return "", errors.New("hub adapter is nil")
+	}
+	for _, candidate := range []string{adapter.config.HubID, adapter.config.InternalID} {
+		if id := strings.TrimSpace(candidate); id != "" {
+			return id, nil
+		}
+	}
+	return "", errors.New("sub2 monitor group requires a stable hub connection id")
+}
+
+func (adapter *CustomerHubHTTPAdapter) monitorGroupName() (string, error) {
+	connectionID, err := adapter.monitorGroupConnectionID()
+	if err != nil {
+		return "", err
+	}
+	return sub2MonitorGroupNameForHub(connectionID), nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) monitorGroupDescription() (string, error) {
+	connectionID, err := adapter.monitorGroupConnectionID()
+	if err != nil {
+		return "", err
+	}
+	return sub2MonitorGroupDescriptionForHub(connectionID), nil
 }
 
 func sub2GroupHasMonitorMarker(group CustomerHubGroup) bool {
@@ -99,39 +140,49 @@ func (adapter *CustomerHubHTTPAdapter) EnsureMonitorGroup(ctx context.Context) (
 }
 
 func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) (CustomerHubGroup, error) {
+	targetName, err := adapter.monitorGroupName()
+	if err != nil {
+		return CustomerHubGroup{}, err
+	}
 	if adapter.config.MonitorGroupID > 0 {
 		group, status, err := adapter.getSub2Group(ctx, adapter.config.MonitorGroupID)
 		if err != nil {
 			return CustomerHubGroup{}, err
 		}
-		if status >= 200 && status < 300 && group.ID > 0 {
+		if status >= 200 && status < 300 && adapter.persistedMonitorGroupIsUsable(group, targetName) {
 			return group, nil
 		}
 		if status != http.StatusNotFound && status != 0 {
-			return CustomerHubGroup{}, fmt.Errorf("sub2 monitor group http_%d", status)
+			if status < 200 || status >= 300 {
+				return CustomerHubGroup{}, fmt.Errorf("sub2 monitor group http_%d", status)
+			}
 		}
 	}
 	groups, err := adapter.listAllSub2Groups(ctx)
 	if err != nil {
 		return CustomerHubGroup{}, err
 	}
-	preferred := sub2MonitorGroupName
-	fallback := sub2MonitorGroupNameForHub(adapter.config.HubID)
-	if found, ok := findOwnedMonitorGroup(groups, preferred); ok {
+	// Keep a legacy shared monitor group when this exact Hub connection already
+	// persisted it. Moving it silently would orphan the accounts already in the
+	// group from capacity accounting and can trigger an unnecessary refill. New
+	// connections (which have no persisted id) never take this path.
+	if adapter.config.MonitorGroupID > 0 {
+		if persisted, ok := findGroupByID(groups, adapter.config.MonitorGroupID); ok && adapter.persistedMonitorGroupIsUsable(persisted, targetName) {
+			return persisted, nil
+		}
+	}
+	if found, ok := findOwnedMonitorGroup(groups, targetName); ok {
 		return found, nil
 	}
-	if found, ok := findOwnedMonitorGroup(groups, fallback); ok {
-		return found, nil
-	}
-	createName := preferred
-	if occupied, ok := findGroupByName(groups, preferred); ok && !sub2GroupHasMonitorMarker(occupied) {
-		createName = fallback
-	}
-	created, status, body, err := adapter.createSub2Group(ctx, createName)
+	description, err := adapter.monitorGroupDescription()
 	if err != nil {
 		return CustomerHubGroup{}, err
 	}
-	if status >= 200 && status < 300 && created.ID > 0 {
+	created, status, body, err := adapter.createSub2Group(ctx, targetName, description)
+	if err != nil {
+		return CustomerHubGroup{}, err
+	}
+	if status >= 200 && status < 300 && created.ID > 0 && sub2GroupBelongsToConnection(created, targetName) {
 		return created, nil
 	}
 	if status == http.StatusConflict || status == http.StatusBadRequest || status >= http.StatusInternalServerError {
@@ -139,13 +190,7 @@ func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) 
 		if listErr != nil {
 			return CustomerHubGroup{}, listErr
 		}
-		if found, ok := findOwnedMonitorGroup(groups, createName); ok {
-			return found, nil
-		}
-		if found, ok := findOwnedMonitorGroup(groups, preferred); ok {
-			return found, nil
-		}
-		if found, ok := findOwnedMonitorGroup(groups, fallback); ok {
+		if found, ok := findOwnedMonitorGroup(groups, targetName); ok {
 			return found, nil
 		}
 	}
@@ -170,6 +215,30 @@ func findOwnedMonitorGroup(groups []CustomerHubGroup, name string) (CustomerHubG
 		return CustomerHubGroup{}, false
 	}
 	return group, true
+}
+
+func sub2GroupBelongsToConnection(group CustomerHubGroup, targetName string) bool {
+	return group.ID > 0 && group.Name == targetName && sub2GroupHasMonitorMarker(group)
+}
+
+func (adapter *CustomerHubHTTPAdapter) persistedMonitorGroupIsUsable(group CustomerHubGroup, targetName string) bool {
+	if group.ID <= 0 || !sub2GroupHasMonitorMarker(group) {
+		return false
+	}
+	if sub2GroupBelongsToConnection(group, targetName) || group.Name == sub2MonitorGroupName {
+		return true
+	}
+	connectionID, err := adapter.monitorGroupConnectionID()
+	return err == nil && strings.Contains(group.Description, sub2MonitorGroupConnMarker+"="+connectionID)
+}
+
+func findGroupByID(groups []CustomerHubGroup, id int) (CustomerHubGroup, bool) {
+	for _, group := range groups {
+		if group.ID == id && group.ID > 0 {
+			return group, true
+		}
+	}
+	return CustomerHubGroup{}, false
 }
 
 func (adapter *CustomerHubHTTPAdapter) getSub2Group(ctx context.Context, groupID int) (CustomerHubGroup, int, error) {
@@ -206,10 +275,10 @@ func (adapter *CustomerHubHTTPAdapter) listAllSub2Groups(ctx context.Context) ([
 	return extractHubGroups(body), nil
 }
 
-func (adapter *CustomerHubHTTPAdapter) createSub2Group(ctx context.Context, name string) (CustomerHubGroup, int, []byte, error) {
+func (adapter *CustomerHubHTTPAdapter) createSub2Group(ctx context.Context, name, description string) (CustomerHubGroup, int, []byte, error) {
 	payload := map[string]any{
 		"name":            name,
-		"description":     sub2MonitorGroupDescription,
+		"description":     description,
 		"platform":        sub2MonitorGroupPlatform,
 		"is_exclusive":    false,
 		"rate_multiplier": 1,
@@ -227,7 +296,7 @@ func (adapter *CustomerHubHTTPAdapter) createSub2Group(ctx context.Context, name
 		group.Name = name
 	}
 	if group.Description == "" {
-		group.Description = sub2MonitorGroupDescription
+		group.Description = description
 	}
 	return group, response.StatusCode, body, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,7 +80,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0,"account_id":123}`))
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, MonitorGroupID: 12, AccountConcurrency: 77, AccountPriority: 4, UpdateExisting: false}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_adapter_contract", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, MonitorGroupID: 12, AccountConcurrency: 77, AccountPriority: 4, UpdateExisting: false}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +90,47 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 	}
 	if receipt.ExternalReference == "" || receipt.AccountID != 123 {
 		t.Fatalf("receipt = %#v", receipt)
+	}
+}
+
+func TestSub2HTTPAdapterFailsClosedWhenMonitorGroupIsUnavailable(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 15, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-sub2-monitor-unavailable", "item-monitor-unavailable", "identity-monitor-unavailable", "monitor-unavailable@example.com", "workspace-monitor-unavailable", 1, now)
+	var importCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case sub2GroupsAllPath:
+			http.Error(w, "monitor group temporarily unavailable", http.StatusBadGateway)
+		case sub2ImportPath:
+			importCalls.Add(1)
+			t.Fatal("account import must not run without an ensured monitor group")
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_monitor_unavailable", BaseURL: server.URL, APIKey: "sub2-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := RunSupplyImportBatch(t.Context(), adapter, item.OrderID, []SupplyDeliveryItem{item}, 1, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].State != supplyOperationRetryable {
+		t.Fatalf("result = %#v, want a retryable operation", results)
+	}
+	if !errors.Is(results[0].Err, ErrSub2MonitorGroupUnavailable) {
+		t.Fatalf("error = %v, want monitor group unavailable", results[0].Err)
+	}
+	if errors.Is(results[0].Err, ErrSupplyOperationUncertain) {
+		t.Fatalf("monitor group failure must be retryable, not uncertain: %v", results[0].Err)
+	}
+	if got := importCalls.Load(); got != 0 {
+		t.Fatalf("import calls = %d, want 0", got)
 	}
 }
 
@@ -103,7 +145,7 @@ func TestSub2HTTPAdapterRejectsHTTP200WithFailedImport(t *testing.T) {
 		_, _ = w.Write([]byte(`{"created":0,"updated":0,"failed":1}`))
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret"}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_adapter_failed", BaseURL: server.URL, APIKey: "sub2-secret"}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +192,7 @@ func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", UpdateExisting: true}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_adapter_updated", BaseURL: server.URL, APIKey: "sub2-secret", UpdateExisting: true}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +215,7 @@ func TestSub2HTTPAdapterRejectsUpdatedAccountWithoutID(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":{"created":0,"updated":1,"failed":0}}`))
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", UpdateExisting: true}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_adapter_updated_missing_id", BaseURL: server.URL, APIKey: "sub2-secret", UpdateExisting: true}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -720,6 +762,182 @@ func TestHubAdapterProbePreservesQueryString(t *testing.T) {
 	}
 }
 
+func TestSub2HTTPAdapterUsesCachedAdminJWTForManagementRequests(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	var logins atomic.Int32
+	var managementCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case sub2AdminLoginPath:
+			if r.Method != http.MethodPost {
+				t.Fatalf("login method=%s, want POST", r.Method)
+			}
+			if got := r.Header.Get("Authorization"); got != "" {
+				t.Fatalf("login unexpectedly sent Authorization header")
+			}
+			if got := r.Header.Get("x-api-key"); got != "" {
+				t.Fatalf("login unexpectedly sent x-api-key header")
+			}
+			var payload map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload["email"] != "operator@example.invalid" || payload["password"] != "test-admin-password" {
+				t.Fatalf("unexpected login payload keys/values")
+			}
+			logins.Add(1)
+			_, _ = w.Write([]byte(`{"access_token":"test-jwt-cached"}`))
+		case sub2HealthPath:
+			managementCalls.Add(1)
+			if got := r.Header.Get("Authorization"); got != "Bearer test-jwt-cached" {
+				t.Fatalf("management authorization=%q", got)
+			}
+			if got := r.Header.Get("x-api-key"); got != "" {
+				t.Fatalf("management unexpectedly sent legacy x-api-key")
+			}
+			_, _ = w.Write([]byte(`{"data":{"items":[]}}`))
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", BaseURL: server.URL, APIKey: "legacy-key-must-not-be-used",
+		AdminEmail: "operator@example.invalid", AdminPassword: "test-admin-password",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		probe, err := adapter.Probe(t.Context())
+		if err != nil || !probe.OK {
+			t.Fatalf("probe=%#v err=%v", probe, err)
+		}
+	}
+	if got := logins.Load(); got != 1 {
+		t.Fatalf("login calls=%d, want 1 cached login", got)
+	}
+	if got := managementCalls.Load(); got != 2 {
+		t.Fatalf("management calls=%d, want 2", got)
+	}
+}
+
+func TestSub2HTTPAdapterReloginsOnceOnManagement401AndReplaysRequest(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	var logins atomic.Int32
+	var managementCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case sub2AdminLoginPath:
+			n := logins.Add(1)
+			if r.Header.Get("Authorization") != "" || r.Header.Get("x-api-key") != "" {
+				t.Fatal("login must not inherit management authentication headers")
+			}
+			if n == 1 {
+				_, _ = w.Write([]byte(`{"data":{"access_token":"test-jwt-stale"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"test-jwt-fresh"}`))
+		case sub2HealthPath + "/retry-test":
+			n := managementCalls.Add(1)
+			if got := r.Header.Get("Idempotency-Key"); got != "retry-idempotency-key" {
+				t.Fatalf("idempotency key=%q", got)
+			}
+			var payload map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload["marker"] != "must-replay" {
+				t.Fatalf("replayed payload=%#v", payload)
+			}
+			switch n {
+			case 1:
+				if got := r.Header.Get("Authorization"); got != "Bearer test-jwt-stale" {
+					t.Fatalf("first management authorization=%q", got)
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+			case 2:
+				if got := r.Header.Get("Authorization"); got != "Bearer test-jwt-fresh" {
+					t.Fatalf("retried management authorization=%q", got)
+				}
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				t.Fatalf("management request retried too many times: %d", n)
+			}
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", BaseURL: server.URL,
+		AdminEmail: "operator@example.invalid", AdminPassword: "test-admin-password",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := adapter.newJSONRequest(t.Context(), http.MethodPost, sub2HealthPath+"/retry-test", map[string]string{"marker": "must-replay"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Idempotency-Key", "retry-idempotency-key")
+	response, body, err := adapter.do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("response=%d body=%s", response.StatusCode, body)
+	}
+	if got := logins.Load(); got != 2 {
+		t.Fatalf("login calls=%d, want initial + one refresh", got)
+	}
+	if got := managementCalls.Load(); got != 2 {
+		t.Fatalf("management calls=%d, want original + one retry", got)
+	}
+}
+
+func TestSub2HTTPAdapterRetriesManagement401OnlyOnce(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	var logins atomic.Int32
+	var managementCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case sub2AdminLoginPath:
+			n := logins.Add(1)
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"access_token":"test-jwt-%d"}`, n)))
+		case sub2HealthPath:
+			managementCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", BaseURL: server.URL,
+		AdminEmail: "operator@example.invalid", AdminPassword: "test-admin-password",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := adapter.Probe(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probe.StatusCode != http.StatusUnauthorized || probe.OK {
+		t.Fatalf("probe=%#v, want final 401", probe)
+	}
+	if got := logins.Load(); got != 2 {
+		t.Fatalf("login calls=%d, want initial + one refresh", got)
+	}
+	if got := managementCalls.Load(); got != 2 {
+		t.Fatalf("management calls=%d, want original + one retry", got)
+	}
+}
+
 func TestNormalizeHubBaseURLRejectsLocalTargets(t *testing.T) {
 	t.Setenv("CODEXFLOW_HUB_ALLOW_INSECURE", "")
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "")
@@ -759,7 +977,7 @@ func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
 		})
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", MonitorGroupID: 12}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_snapshot_schedulable", BaseURL: server.URL, APIKey: "sub2-secret", MonitorGroupID: 12}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

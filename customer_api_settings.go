@@ -111,7 +111,7 @@ func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSe
 func resolveAutoReplenishTriggerMode(input CustomerAutoReplenishSettings) string {
 	mode := strings.ToLower(strings.TrimSpace(input.TriggerMode))
 	switch mode {
-	case autoReplenishTriggerSchedule, autoReplenishTriggerWatermark:
+	case autoReplenishTriggerSchedule, autoReplenishTriggerWatermark, autoReplenishTriggerBoth:
 		return mode
 	}
 	if input.ReplenishOnSchedule && input.ReplenishOnETA {
@@ -140,6 +140,8 @@ func applyAutoReplenishTriggerMode(settings *CustomerAutoReplenishSettings, mode
 		settings.ReplenishOnETA = true
 		settings.TriggerMode = autoReplenishTriggerWatermark
 	case autoReplenishTriggerBoth:
+		settings.ReplenishOnSchedule = true
+		settings.ReplenishOnETA = true
 		settings.TriggerMode = autoReplenishTriggerBoth
 	default:
 		settings.ReplenishOnSchedule = true

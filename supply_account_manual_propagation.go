@@ -540,7 +540,7 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 		SELECT warranty.id, warranty.delivery_item_id, warranty.hub_id, warranty.organization_id,
 		       COALESCE(binding.hub_sub2_account_id::TEXT, warranty.hub_account_id,''), warranty.email_normalized,
 		       warranty.workspace_external_id, warranty.warranty_expires_at,
-		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
+		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher, hub.admin_email, hub.admin_password_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
 		       hub.account_concurrency, hub.account_priority
 		FROM customer_delivery_warranties warranty
@@ -569,13 +569,13 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 	targets := make([]supplyAccountPropagationTarget, 0)
 	for rows.Next() {
 		var target supplyAccountPropagationTarget
-		var apiKeyCipher, groupRaw []byte
+		var apiKeyCipher, adminPasswordCipher, groupRaw []byte
 		var monitorGroupID int
 		var monitorGroupName string
 		if err := rows.Scan(
 			&target.WarrantyID, &target.DeliveryItemID, &target.HubID, &target.OrganizationID,
 			&target.HubAccountID, &target.Email, &target.WorkspaceID, &target.WarrantyExpires,
-			&target.Config.HubID, &target.Config.HubType, &target.Config.BaseURL, &apiKeyCipher,
+			&target.Config.HubID, &target.Config.HubType, &target.Config.BaseURL, &apiKeyCipher, &target.Config.AdminEmail, &adminPasswordCipher,
 			&groupRaw, &monitorGroupID, &monitorGroupName, &target.Config.AccountConcurrency, &target.Config.AccountPriority,
 		); err != nil {
 			return nil, err
@@ -590,6 +590,11 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 			return nil, fmt.Errorf("decrypt Hub key %s: %w", target.Config.HubID, err)
 		}
 		target.Config.APIKey = apiKey
+		adminPassword, err := decryptCustomerSecret(adminPasswordCipher)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt Hub admin credentials %s: %w", target.Config.HubID, err)
+		}
+		target.Config.AdminPassword = adminPassword
 		if json.Unmarshal(groupRaw, &target.Config.GroupIDs) != nil {
 			target.Config.GroupIDs = []int{}
 		}

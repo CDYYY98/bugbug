@@ -21,8 +21,8 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`name="cooldown_minutes"`,
 		`name="live_push_enabled"`,
 		`name="trigger_mode"`,
-		`value="schedule"`,
-		`value="watermark"`,
+		`name="replenish_on_schedule" type="checkbox"`,
+		`name="replenish_on_eta" type="checkbox"`,
 		`id="mode-schedule-fields"`,
 		`id="mode-watermark-fields"`,
 		`id="runtime-last-execution"`,
@@ -31,6 +31,12 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`max_budget_fen:budgetFen`,
 		`target_watermark:target`,
 		`trigger_mode:triggerMode`,
+		`replenish_on_eta:watermarkEnabled`,
+		`replenish_on_schedule:scheduleEnabled`,
+		`function triggerSelectionFromSettings`,
+		`return 'both'`,
+		`if(!scheduleEnabled&&!watermarkEnabled)`,
+		`const replenishLimit=Math.max(configuredReplenishLimit,scheduleEnabled?scheduleQty:1);`,
 		`function syncTriggerModeUI`,
 		`<details class="advanced-settings">`,
 		`<summary>高级设置`,
@@ -57,5 +63,8 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 	}
 	if strings.Contains(page, `<select name="execution_mode"`) || strings.Contains(page, `Shadow（仅评估）`) {
 		t.Fatal("customer UI still exposes the internal shadow/live mode selector")
+	}
+	if strings.Contains(page, `<input type="radio" name="trigger_mode"`) {
+		t.Fatal("customer UI still makes schedule and watermark mutually exclusive")
 	}
 }

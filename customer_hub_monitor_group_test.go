@@ -27,6 +27,21 @@ func sub2MonitorGroupResponseBody(path string) ([]byte, bool) {
 }
 
 func serveSub2MonitorGroupAPI(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodPost && r.URL.Path == sub2GroupsPath {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return true
+		}
+		item := map[string]any{
+			"id":          12,
+			"name":        payload["name"],
+			"description": payload["description"],
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": item})
+		return true
+	}
 	body, ok := sub2MonitorGroupResponseBody(r.URL.Path)
 	if !ok {
 		return false
@@ -75,13 +90,15 @@ func TestEnsureMonitorGroupCreatesStableName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if group.ID != 12 || group.Name != sub2MonitorGroupName {
+	wantName := sub2MonitorGroupNameForHub("hub_test")
+	wantDescription := sub2MonitorGroupDescriptionForHub("hub_test")
+	if group.ID != 12 || group.Name != wantName {
 		t.Fatalf("group = %#v", group)
 	}
-	if created["name"] != sub2MonitorGroupName || created["platform"] != "openai" || created["is_exclusive"] != false {
+	if created["name"] != wantName || created["platform"] != "openai" || created["is_exclusive"] != false {
 		t.Fatalf("create payload = %#v", created)
 	}
-	if created["description"] != sub2MonitorGroupDescription {
+	if created["description"] != wantDescription {
 		t.Fatalf("description = %#v", created["description"])
 	}
 	if _, copied := created["copy_accounts_from_group_ids"]; copied {
@@ -92,11 +109,18 @@ func TestEnsureMonitorGroupCreatesStableName(t *testing.T) {
 func TestEnsureMonitorGroupReusesOwnedName(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	posts := 0
+	name := sub2MonitorGroupNameForHub("hub_owned")
+	description := sub2MonitorGroupDescriptionForHub("hub_owned")
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsAllPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{
+				"id": 12, "name": name, "description": description,
+			}}})
+		case r.Method == http.MethodPost && r.URL.Path == sub2GroupsPath:
 			posts++
-		}
-		if !serveSub2MonitorGroupAPI(w, r) {
+			t.Fatalf("must reuse the connection-scoped monitor group")
+		default:
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
 		}
 	}))
@@ -111,7 +135,7 @@ func TestEnsureMonitorGroupReusesOwnedName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if group.ID != 12 || posts != 0 {
+	if group.ID != 12 || group.Name != name || posts != 0 {
 		t.Fatalf("group=%#v posts=%d", group, posts)
 	}
 }
@@ -130,7 +154,7 @@ func TestEnsureMonitorGroupAvoidsUnmarkedNameCollision(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-				"id": 44, "name": created["name"], "description": sub2MonitorGroupDescription,
+				"id": 44, "name": created["name"], "description": created["description"],
 			}})
 		default:
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
@@ -150,6 +174,99 @@ func TestEnsureMonitorGroupAvoidsUnmarkedNameCollision(t *testing.T) {
 	wantName := sub2MonitorGroupNameForHub("hub_abc")
 	if group.ID != 44 || created["name"] != wantName {
 		t.Fatalf("created=%#v group=%#v want %q", created, group, wantName)
+	}
+}
+
+func TestEnsureMonitorGroupScopesGroupsByHubConnection(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	groups := []CustomerHubGroup{{
+		ID: 12, Name: sub2MonitorGroupName, Description: sub2MonitorGroupDescription,
+	}}
+	nextID := 20
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsAllPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": groups})
+		case r.Method == http.MethodPost && r.URL.Path == sub2GroupsPath:
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			nextID++
+			group := CustomerHubGroup{
+				ID:          nextID,
+				Name:        payload["name"].(string),
+				Description: payload["description"].(string),
+			}
+			groups = append(groups, group)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": group})
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	first, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_first", BaseURL: server.URL, APIKey: "sub2-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_second", BaseURL: server.URL, APIKey: "sub2-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstGroup, err := first.EnsureMonitorGroup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondGroup, err := second.EnsureMonitorGroup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstGroup.ID == 12 || secondGroup.ID == 12 || firstGroup.ID == secondGroup.ID {
+		t.Fatalf("legacy/shared monitor group was reused: first=%#v second=%#v", firstGroup, secondGroup)
+	}
+	if firstGroup.Name != sub2MonitorGroupNameForHub("hub_first") || secondGroup.Name != sub2MonitorGroupNameForHub("hub_second") {
+		t.Fatalf("connection-scoped names not used: first=%#v second=%#v", firstGroup, secondGroup)
+	}
+	if !strings.Contains(firstGroup.Description, sub2MonitorGroupConnMarker+"=hub_first") || !strings.Contains(secondGroup.Description, sub2MonitorGroupConnMarker+"=hub_second") {
+		t.Fatalf("connection ownership markers missing: first=%#v second=%#v", firstGroup, secondGroup)
+	}
+}
+
+func TestEnsureMonitorGroupReusesPersistedLegacyGroup(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	legacy := CustomerHubGroup{ID: 12, Name: sub2MonitorGroupName, Description: sub2MonitorGroupDescription}
+	posts := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsPath+"/12":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": legacy})
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsAllPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{legacy}})
+		case r.Method == http.MethodPost && r.URL.Path == sub2GroupsPath:
+			posts++
+			t.Fatal("persisted legacy monitor group must not be replaced")
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_legacy", BaseURL: server.URL, APIKey: "sub2-secret", MonitorGroupID: legacy.ID,
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := adapter.EnsureMonitorGroup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group.ID != legacy.ID || group.Name != legacy.Name || posts != 0 {
+		t.Fatalf("legacy group was not reused: group=%#v posts=%d", group, posts)
 	}
 }
 
@@ -180,7 +297,7 @@ func TestSnapshotSub2CapacityRequiresMonitorGroupFilter(t *testing.T) {
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
-		HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", MonitorGroupID: 12,
+		HubType: "sub2api", HubID: "hub_snapshot_filter", BaseURL: server.URL, APIKey: "sub2-secret", MonitorGroupID: 12,
 	}, server.Client())
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +328,7 @@ func TestSnapshotSub2CapacityFailsClosedWithoutMonitorGroup(t *testing.T) {
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
-		HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret",
+		HubType: "sub2api", HubID: "hub_snapshot_missing", BaseURL: server.URL, APIKey: "sub2-secret",
 	}, server.Client())
 	if err != nil {
 		t.Fatal(err)

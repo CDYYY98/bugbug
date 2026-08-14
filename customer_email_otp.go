@@ -317,16 +317,19 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 		return CustomerPrincipal{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var taken bool
+	var loginTaken, emailTaken bool
 	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM customer_users
-			WHERE login_normalized = $1 OR email_normalized = $2
-		)`, login, normalizedEmail).Scan(&taken); err != nil {
+		SELECT
+			EXISTS(SELECT 1 FROM customer_users WHERE login_normalized = $1),
+			EXISTS(SELECT 1 FROM customer_users WHERE email_normalized = $2)`,
+		login, normalizedEmail).Scan(&loginTaken, &emailTaken); err != nil {
 		return CustomerPrincipal{}, fmt.Errorf("check customer uniqueness: %w", err)
 	}
-	if taken {
-		return CustomerPrincipal{}, errCustomerAlreadyRegistered
+	if loginTaken {
+		return CustomerPrincipal{}, errCustomerUsernameTaken
+	}
+	if emailTaken {
+		return CustomerPrincipal{}, errCustomerEmailTaken
 	}
 	if err := repository.consumeEmailOTPTx(ctx, tx, normalizedEmail, "register", verifyCode, now); err != nil {
 		_ = tx.Commit(ctx)

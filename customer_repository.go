@@ -24,8 +24,15 @@ const (
 )
 
 var (
-	ErrCustomerUnauthenticated = errors.New("customer session is invalid")
-	ErrCustomerCredentials     = errors.New("customer credentials are invalid")
+	ErrCustomerUnauthenticated  = errors.New("customer session is invalid")
+	ErrCustomerCredentials      = errors.New("customer credentials are invalid")
+	ErrCustomerAccountRequired  = errors.New("customer account is required")
+	ErrCustomerPasswordRequired = errors.New("customer password is required")
+	ErrCustomerEmailInvalid     = errors.New("customer email is invalid")
+	ErrCustomerLoginLength      = errors.New("customer account must be between 3 and 64 characters")
+	ErrCustomerLoginChars       = errors.New("customer account contains unsupported characters")
+	errCustomerUsernameTaken    = errors.New("customer username already registered")
+	errCustomerEmailTaken       = errors.New("customer email already registered")
 )
 
 type CustomerRepository struct {
@@ -193,12 +200,18 @@ func (repository *CustomerRepository) CreateCustomer(ctx context.Context, input 
 }
 
 func (repository *CustomerRepository) Authenticate(ctx context.Context, account, password string) (CustomerPrincipal, error) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil {
-		return CustomerPrincipal{}, errors.New("customer repository is not initialized")
+	if strings.TrimSpace(account) == "" {
+		return CustomerPrincipal{}, ErrCustomerAccountRequired
+	}
+	if password == "" {
+		return CustomerPrincipal{}, ErrCustomerPasswordRequired
 	}
 	normalized, err := normalizeCustomerLoginOrEmail(account)
-	if err != nil || password == "" {
-		return CustomerPrincipal{}, ErrCustomerCredentials
+	if err != nil {
+		return CustomerPrincipal{}, err
+	}
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return CustomerPrincipal{}, errors.New("customer repository is not initialized")
 	}
 	var principal CustomerPrincipal
 	var passwordHash string
@@ -364,7 +377,7 @@ func normalizeCustomerEmail(value string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	parsed, err := mail.ParseAddress(normalized)
 	if err != nil || parsed.Address != normalized || len(normalized) > 254 {
-		return "", errors.New("customer email is invalid")
+		return "", ErrCustomerEmailInvalid
 	}
 	return normalized, nil
 }
@@ -372,13 +385,13 @@ func normalizeCustomerEmail(value string) (string, error) {
 func normalizeCustomerLogin(value string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	if len(normalized) < 3 || len(normalized) > 64 {
-		return "", errors.New("customer account must be between 3 and 64 characters")
+		return "", ErrCustomerLoginLength
 	}
 	for _, character := range normalized {
 		if (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') || character == '.' || character == '_' || character == '-' {
 			continue
 		}
-		return "", errors.New("customer account contains unsupported characters")
+		return "", ErrCustomerLoginChars
 	}
 	return normalized, nil
 }

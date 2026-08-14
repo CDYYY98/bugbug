@@ -78,11 +78,8 @@ func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, err := s.customers.Authenticate(r.Context(), account, request.Password)
 	if err != nil {
-		if errors.Is(err, ErrCustomerCredentials) {
-			writeError(w, errors.New("邮箱/用户名或密码错误"), http.StatusUnauthorized)
-			return
-		}
-		writeError(w, errors.New("登录服务暂不可用"), http.StatusServiceUnavailable)
+		failure := classifyCustomerLoginError(err)
+		writeFieldError(w, errors.New(failure.Message), failure.Status, failure.Code, failure.Field)
 		return
 	}
 	token, err := s.customers.CreateSession(r.Context(), principal, time.Now())

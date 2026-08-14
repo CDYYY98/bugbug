@@ -291,6 +291,7 @@ func TestPreparePickupDeliveryForCPAAndDigestUsesConvertedAuthFile(t *testing.T)
 	}
 	cpaConfig.GroupIDs = []int{999}
 	cpaConfig.AccountConcurrency = 99
+	cpaConfig.AccountPriority = 12
 	cpaConfig.UpdateExisting = true
 	if pickupPushRequestDigest(cpaConfig, delivery.Items[0]) != digest {
 		t.Fatal("CPA request digest unexpectedly depended on Sub2-only adapter settings")

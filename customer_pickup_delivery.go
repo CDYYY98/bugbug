@@ -1347,6 +1347,7 @@ func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliver
 	if accountConcurrency < 1 {
 		accountConcurrency = 20
 	}
+	accountPriority := normalizeHubAccountPriority(config.AccountPriority)
 	content, err := flattenSub2AccountForImport(item.Sub2Account, item)
 	if err != nil {
 		content = string(item.Sub2Account)
@@ -1360,8 +1361,9 @@ func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliver
 		Name               string `json:"name"`
 		Groups             []int  `json:"groups,omitempty"`
 		AccountConcurrency int    `json:"account_concurrency,omitempty"`
+		AccountPriority    int    `json:"account_priority"`
 		UpdateExisting     bool   `json:"update_existing,omitempty"`
-	}{hubType, baseURL, apiKeyFingerprint, sub2ImportContractVersion, content, sub2ImportName(item.Sub2Account, item), groups, accountConcurrency, config.UpdateExisting})
+	}{hubType, baseURL, apiKeyFingerprint, sub2ImportContractVersion, content, sub2ImportName(item.Sub2Account, item), groups, accountConcurrency, accountPriority, config.UpdateExisting})
 	return sha256Hex(payload)
 }
 
@@ -1389,11 +1391,12 @@ func pickupPushLegacyRequestDigest(config CustomerHubAdapterConfig, item SupplyD
 		Name               string `json:"name"`
 		Groups             []int  `json:"groups,omitempty"`
 		AccountConcurrency int    `json:"account_concurrency,omitempty"`
+		AccountPriority    int    `json:"account_priority"`
 		UpdateExisting     bool   `json:"update_existing,omitempty"`
 	}{
 		hubType, sub2ImportContractVersion, content,
 		sub2ImportName(item.Sub2Account, item), groups,
-		config.AccountConcurrency, config.UpdateExisting,
+		config.AccountConcurrency, normalizeHubAccountPriority(config.AccountPriority), config.UpdateExisting,
 	})
 	return sha256Hex(payload)
 }

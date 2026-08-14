@@ -161,7 +161,7 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 		       pickup.public_id, item.ordinal, identity.id,
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
-		       hub.account_concurrency
+		       hub.account_concurrency, hub.account_priority
 		FROM customer_delivery_warranties warranty
 		JOIN customer_hub_connections hub ON hub.id = warranty.hub_id
 		JOIN supply_delivery_items item ON item.id = warranty.delivery_item_id
@@ -197,14 +197,14 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 		var item deliveryWarrantyRecord
 		var hubPublicID, hubType, baseURL string
 		var apiKeyCipher, groupRaw []byte
-		var concurrency int
+		var concurrency, priority int
 		var monitorGroupID int
 		var monitorGroupName string
 		if err := rows.Scan(
 			&item.ID, &item.DeliveryItemID, &item.HubID, &item.OrganizationID, &item.HubAccountID,
 			&item.Email, &item.WorkspaceID, &item.WarrantyExpiresAt, &item.State, &item.RepairCount,
 			&item.CurrentCredentialFingerprint, &item.PublicOrderID, &item.Ordinal, &item.IdentityID,
-			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency,
+			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
 		); err != nil {
 			return nil, fmt.Errorf("scan due delivery warranty: %w", err)
 		}
@@ -218,7 +218,7 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 				InternalID: item.HubID, HubID: hubPublicID, HubType: hubType,
 				BaseURL: baseURL, APIKey: apiKey, AccountConcurrency: concurrency,
 				MonitorGroupID: monitorGroupID, MonitorGroupName: monitorGroupName,
-				UpdateExisting: true, LivePushEnabled: true,
+				AccountPriority: priority, UpdateExisting: true, LivePushEnabled: true,
 			}
 			if err := json.Unmarshal(groupRaw, &config.GroupIDs); err != nil {
 				config.GroupIDs = []int{}

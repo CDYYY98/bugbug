@@ -393,7 +393,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		       revision.secret_ref,
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
-		       hub.account_concurrency
+		       hub.account_concurrency, hub.account_priority
 		FROM customer_hub_credential_repush job
 		JOIN customer_delivery_warranties warranty ON warranty.id = job.warranty_id
 		JOIN customer_hub_connections hub ON hub.id = job.hub_id
@@ -444,14 +444,14 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		var job credentialRepushJob
 		var groupRaw, apiKeyCipher []byte
 		var hubPublicID, hubType, baseURL string
-		var concurrency int
+		var concurrency, priority int
 		var monitorGroupID int
 		var monitorGroupName string
 		if err := rows.Scan(
 			&job.ID, &job.OrganizationID, &job.HubID, &job.IdentityID, &job.DeliveryItemID,
 			&job.WarrantyID, &job.Fingerprint, &job.HubAccountID, &job.AttemptCount,
 			&job.Email, &job.WorkspaceID, &job.SecretRef,
-			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency,
+			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -467,7 +467,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 			InternalID: job.HubID, HubID: hubPublicID, HubType: hubType,
 			BaseURL: baseURL, APIKey: apiKey, GroupIDs: stripHubGroupID(groups, monitorGroupID),
 			MonitorGroupID: monitorGroupID, MonitorGroupName: monitorGroupName,
-			AccountConcurrency: concurrency,
+			AccountConcurrency: concurrency, AccountPriority: priority,
 			UpdateExisting: true, LivePushEnabled: true,
 		}
 		repository.bindHubMonitorGroupPersist(&job.Config)
@@ -1156,7 +1156,7 @@ func (repository *CustomerRepository) processCredentialRepushVerifies(ctx contex
 		       COALESCE(warranty.current_credential_fingerprint, ''),
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
-		       hub.account_concurrency
+		       hub.account_concurrency, hub.account_priority
 		FROM customer_hub_credential_repush job
 		JOIN customer_delivery_warranties warranty ON warranty.id = job.warranty_id
 		JOIN customer_hub_connections hub ON hub.id = job.hub_id
@@ -1180,14 +1180,14 @@ func (repository *CustomerRepository) processCredentialRepushVerifies(ctx contex
 		var item verifyJob
 		var groupRaw, apiKeyCipher []byte
 		var hubPublicID, hubType, baseURL string
-		var concurrency int
+		var concurrency, priority int
 		var monitorGroupID int
 		var monitorGroupName string
 		if err := rows.Scan(
 			&item.job.ID, &item.job.OrganizationID, &item.job.HubID, &item.job.IdentityID,
 			&item.job.DeliveryItemID, &item.job.WarrantyID, &item.job.Fingerprint, &item.job.HubAccountID,
 			&item.job.AttemptCount, &item.job.Email, &item.job.WorkspaceID, &item.currentFinger,
-			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency,
+			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
 		); err != nil {
 			rows.Close()
 			return 0, err
@@ -1203,7 +1203,7 @@ func (repository *CustomerRepository) processCredentialRepushVerifies(ctx contex
 			InternalID: item.job.HubID, HubID: hubPublicID, HubType: hubType,
 			BaseURL: baseURL, APIKey: apiKey, GroupIDs: stripHubGroupID(groups, monitorGroupID),
 			MonitorGroupID: monitorGroupID, MonitorGroupName: monitorGroupName,
-			AccountConcurrency: concurrency,
+			AccountConcurrency: concurrency, AccountPriority: priority,
 			UpdateExisting: true, LivePushEnabled: true,
 		}
 		repository.bindHubMonitorGroupPersist(&item.config)

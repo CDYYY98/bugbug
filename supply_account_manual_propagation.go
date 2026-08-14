@@ -361,7 +361,7 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 		       warranty.workspace_external_id, warranty.warranty_expires_at,
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
-		       hub.account_concurrency
+		       hub.account_concurrency, hub.account_priority
 		FROM customer_delivery_warranties warranty
 		JOIN supply_delivery_items item ON item.id=warranty.delivery_item_id
 		JOIN supply_units unit ON unit.id=item.supply_unit_id
@@ -385,7 +385,7 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 			&target.WarrantyID, &target.DeliveryItemID, &target.HubID, &target.OrganizationID,
 			&target.HubAccountID, &target.Email, &target.WorkspaceID, &target.WarrantyExpires,
 			&target.Config.HubID, &target.Config.HubType, &target.Config.BaseURL, &apiKeyCipher,
-			&groupRaw, &monitorGroupID, &monitorGroupName, &target.Config.AccountConcurrency,
+			&groupRaw, &monitorGroupID, &monitorGroupName, &target.Config.AccountConcurrency, &target.Config.AccountPriority,
 		); err != nil {
 			return nil, err
 		}

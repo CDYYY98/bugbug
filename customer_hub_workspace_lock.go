@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	hubWorkspaceLockKind = "hub_ws"
-	pickupPushLockKind   = "pickup_push"
-	hubWorkspaceLockTry  = 2 * time.Second
+	hubWorkspaceLockKind  = "hub_ws"
+	pickupPushLockKind    = "pickup_push"
+	hubWorkspaceLockTry   = 2 * time.Second
 	hubWorkspaceLockTries = 3
 )
 
@@ -91,6 +91,22 @@ func recordHubLockRelease(ctx context.Context, name string) {
 		}
 	}
 	stack.held = kept
+}
+
+func hubLockHeld(ctx context.Context, name string) bool {
+	if ctx == nil || strings.TrimSpace(name) == "" {
+		return false
+	}
+	stack, _ := ctx.Value(hubLockStackKey{}).(*hubLockStack)
+	if stack == nil {
+		return false
+	}
+	for index := len(stack.held) - 1; index >= 0; index-- {
+		if stack.held[index] == name {
+			return true
+		}
+	}
+	return false
 }
 
 func withHubLockStack(ctx context.Context) context.Context {

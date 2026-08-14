@@ -88,7 +88,7 @@ func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setCustomerSessionCookie(w, token, customerSessionLifetime)
-	writeJSON(w, map[string]any{"customer": principal}, http.StatusOK)
+	writeJSON(w, map[string]any{"customer": principal, "session": token}, http.StatusOK)
 }
 
 func (s *Server) customerLogout(w http.ResponseWriter, r *http.Request) {
@@ -1133,14 +1133,15 @@ func (s *Server) requireCustomerSession(w http.ResponseWriter, r *http.Request) 
 	}
 	token, err := customerSessionToken(r)
 	if err != nil {
-		writeError(w, errors.New("客户登录已失效"), http.StatusUnauthorized)
+		writeError(w, errors.New("请先登录"), http.StatusUnauthorized)
 		return CustomerPrincipal{}, false
 	}
 	principal, err := s.customers.PrincipalFromSession(r.Context(), token, time.Now())
 	if err != nil {
 		if errors.Is(err, ErrCustomerUnauthenticated) {
-			setCustomerSessionCookie(w, "", -time.Hour)
-			writeError(w, errors.New("客户登录已失效"), http.StatusUnauthorized)
+			// Do not clear the cookie here. A late 401 from page-load dashboard
+			// would overwrite a cookie just set by login/reset.
+			writeError(w, errors.New("请先登录"), http.StatusUnauthorized)
 			return CustomerPrincipal{}, false
 		}
 		writeError(w, errors.New("客户会话暂不可用"), http.StatusServiceUnavailable)
@@ -1175,6 +1176,9 @@ func decodeCustomerJSON[T any](w http.ResponseWriter, r *http.Request) (T, bool)
 }
 
 func customerSessionToken(r *http.Request) (string, error) {
+	if value := strings.TrimSpace(r.Header.Get("X-Customer-Session")); value != "" {
+		return value, nil
+	}
 	cookie, err := r.Cookie(customerSessionCookie)
 	if err != nil || cookie.Value == "" {
 		return "", ErrCustomerUnauthenticated
@@ -1202,6 +1206,6 @@ func setCustomerSessionCookie(w http.ResponseWriter, value string, lifetime time
 		Expires:  time.Now().Add(lifetime),
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 	})
 }

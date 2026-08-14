@@ -28,7 +28,10 @@ func TestCustomerPortalStructuredErrorsAndVisibleFailures(t *testing.T) {
 		`id="workspace-error"`,
 		`toast(apiErrorText`,
 		`部分数据加载失败`,
-		`登录已过期，请重新登录`,
+		`enterWorkspaceAfterAuth`,
+		`rememberCustomerSession`,
+		`X-Customer-Session`,
+		`authGate==='workspace'`,
 		`Token 已撤销`,
 		`订单已取消，冻结金额已释放`,
 		`货架加载失败`,
@@ -97,6 +100,9 @@ func TestCustomerPasswordFormsUseUnifiedCustomerBoundary(t *testing.T) {
 	}
 	if strings.Contains(page, "注册信息无效") {
 		t.Fatal("customer portal still shows a generic registration error")
+	}
+	if strings.Contains(page, "客户登录已失效") || strings.Contains(page, "登录已过期，请重新登录") || strings.Contains(page, "登录成功，请再点一次登录") {
+		t.Fatal("customer portal still shows a session-expired or fake-success message on the auth forms")
 	}
 }
 

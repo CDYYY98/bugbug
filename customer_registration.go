@@ -162,7 +162,7 @@ func (s *Server) customerRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setCustomerSessionCookie(w, token, customerSessionLifetime)
-	writeJSON(w, map[string]any{"customer": principal}, http.StatusCreated)
+	writeJSON(w, map[string]any{"customer": principal, "session": token}, http.StatusCreated)
 }
 
 func (s *Server) customerResetPassword(w http.ResponseWriter, r *http.Request) {
@@ -184,7 +184,7 @@ func (s *Server) customerResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setCustomerSessionCookie(w, token, customerSessionLifetime)
-	writeJSON(w, map[string]any{"customer": principal}, http.StatusOK)
+	writeJSON(w, map[string]any{"customer": principal, "session": token}, http.StatusOK)
 }
 
 type customerAuthFailure struct {

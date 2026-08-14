@@ -293,11 +293,18 @@ func TestCustomerParallelDeliveryAuditImmediateShelfRaceIsAllOrNothing(t *testin
 	var completedOrders, cancelledOrders, deliveredUnits, readyUnits, activeAllocations int
 	if err := fixture.database.pool.QueryRow(fixture.ctx, `
 		SELECT
-			(SELECT count(*) FROM customer_pickup_orders WHERE state='completed'),
-			(SELECT count(*) FROM customer_pickup_orders WHERE state='cancelled'),
-			(SELECT count(*) FROM supply_units WHERE status='delivered'),
-			(SELECT count(*) FROM supply_units WHERE status='ready'),
-			(SELECT count(*) FROM supply_allocations WHERE state='active')`,
+			(SELECT count(*) FROM customer_pickup_orders pickup JOIN customer_products product ON product.id=pickup.product_id WHERE product.code=$1 AND pickup.state='completed'),
+			(SELECT count(*) FROM customer_pickup_orders pickup JOIN customer_products product ON product.id=pickup.product_id WHERE product.code=$1 AND pickup.state='cancelled'),
+			(SELECT count(*) FROM supply_units WHERE capability_code=$1 AND status='delivered'),
+			(SELECT count(*) FROM supply_units WHERE capability_code=$1 AND status='ready'),
+			(SELECT count(*)
+			 FROM supply_allocations allocation
+			 JOIN supply_delivery_items item ON item.id=allocation.delivery_item_id
+			 JOIN supply_delivery_batches batch ON batch.id=item.batch_id
+			 JOIN customer_pickup_orders pickup ON pickup.id=batch.commerce_order_id
+			 JOIN customer_products product ON product.id=pickup.product_id
+			 WHERE product.code=$1 AND allocation.state='active')`,
+		fixture.product,
 	).Scan(&completedOrders, &cancelledOrders, &deliveredUnits, &readyUnits, &activeAllocations); err != nil {
 		t.Fatal(err)
 	}
@@ -407,8 +414,8 @@ func TestParallelIngestFinaliseRacesHundredTakes(t *testing.T) {
 		firstWait.Add(1)
 		go func(index int) {
 			defer firstWait.Done()
-			firstResults[index], firstErrors[index] = fixture.repository.TakePickupOrder(
-				fixture.ctx, fixture.principal, orders[index].PublicID, fixture.now.Add(time.Second),
+			firstResults[index], firstErrors[index] = takePickupWithAdmissionRetry(
+				fixture, orders[index].PublicID, fixture.now.Add(time.Second),
 			)
 		}(index)
 	}

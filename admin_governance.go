@@ -426,6 +426,7 @@ func (repository *CustomerRepository) DecideFinanceApproval(ctx context.Context,
 	if err := tx.Commit(ctx); err != nil {
 		return AdminFinanceApproval{}, CustomerWalletSummary{}, err
 	}
+	repository.wakeBalanceBlockedAutoReplenish(ctx, orgID)
 	approval.State = financeApprovalExecuted
 	executedAt := now.UTC()
 	approval.ExecutedAt = &executedAt

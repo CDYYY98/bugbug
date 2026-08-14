@@ -40,6 +40,12 @@ func (repository *CustomerRepository) TakePickupOrder(ctx context.Context, princ
 	if err != nil {
 		return CustomerPickupTakeResult{}, err
 	}
+	if !commit && result.internalOrderID != "" {
+		_ = tx.Rollback(ctx)
+		if attachErr := repository.attachPickupDownload(ctx, &result, result.internalOrderID, now); attachErr != nil && result.Message == "idempotent take" {
+			result.Message = "idempotent take; download temporarily unavailable"
+		}
+	}
 	return result, nil
 }
 
@@ -97,9 +103,11 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 		}
 		artifact = canonicalJSON(artifact)
 		result := CustomerPickupTakeResult{Order: order, Status: "completed", ChargedFen: takeCharged, ReleasedFen: takeReleased, Artifact: artifact, Message: "idempotent take", internalOrderID: orderID}
-		if err := repository.attachPickupDownload(ctx, &result, orderID, now); err != nil {
-			result.Message = "idempotent take; download temporarily unavailable"
-		}
+		// The pickup row is still locked by this transaction. Do not query the
+		// same row through the pool here: under a saturated pool that self-waits
+		// forever (and keeps every concurrent take queued behind this lock).
+		// TakePickupOrder attaches the download metadata after the transaction is
+		// rolled back below.
 		return result, false, nil
 	}
 	if state == "cancelled" {

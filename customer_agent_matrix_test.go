@@ -1,7 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -239,12 +242,79 @@ func TestAgent_R_TOPUP_equalRatesDebitEqualsCredit(t *testing.T) {
 	}
 }
 
+func TestAgent_R_CDK_redeemConvertsPurchasingPower(t *testing.T) {
+	cases := []struct {
+		face      int64
+		issuer    float64
+		recipient float64
+		want      int64
+	}{
+		{1000, 1.4, 1.4, 1000},
+		{1000, 1.4, 1.2, 857},
+		{1000, 1.4, 1.6, 1143},
+		{1000, 1.4, 1.0, 714},
+		{1, 3.0, 1.0, 0},
+	}
+	for _, tc := range cases {
+		got := agentCDKRedeemCreditFen(tc.face, tc.issuer, tc.recipient)
+		if got != tc.want {
+			t.Fatalf("face=%d issuer=%.1f recipient=%.1f credit=%d want %d", tc.face, tc.issuer, tc.recipient, got, tc.want)
+		}
+	}
+	if agentCDKRedeemCreditFen(0, 1.4, 1.2) != 0 {
+		t.Fatal("zero face must return 0")
+	}
+	if agentCDKRedeemCreditFen(1000, 0, 1.2) != 0 {
+		t.Fatal("invalid issuer rate must return 0")
+	}
+}
+
+func TestCustomerRedeemHTTPErrorMapping(t *testing.T) {
+	cases := []struct {
+		err    error
+		status int
+		msg    string
+	}{
+		{ErrAgentCDKRateInversion, http.StatusConflict, "这张代理 CDK 缺少发行费率快照，无法兑换"},
+		{ErrAgentCDKCreditTooSmall, http.StatusUnprocessableEntity, "按费率折算后到账不足 1 分，无法兑换"},
+		{ErrAgentNotTopAgent, http.StatusForbidden, "仅顶级代理可兑换平台 CDK"},
+		{ErrRedeemCodeUsed, http.StatusConflict, "兑换码已使用"},
+	}
+	for _, tc := range cases {
+		recorder := httptest.NewRecorder()
+		if !writeCustomerRedeemError(recorder, tc.err) {
+			t.Fatalf("%v: writeCustomerRedeemError returned false", tc.err)
+		}
+		if recorder.Code != tc.status {
+			t.Fatalf("%v status=%d want %d", tc.err, recorder.Code, tc.status)
+		}
+		var body struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Error != tc.msg {
+			t.Fatalf("%v error=%q want %q", tc.err, body.Error, tc.msg)
+		}
+	}
+	if writeCustomerRedeemError(httptest.NewRecorder(), nil) {
+		t.Fatal("nil error must not write")
+	}
+}
+
 func TestAgent_R_CDK_policySentinels(t *testing.T) {
 	if ErrAgentNotTopAgent == nil {
 		t.Fatal("R-CDK-01/07 sentinel")
 	}
 	if ErrAgentInsufficientBalance == nil {
 		t.Fatal("R-CDK-03 sentinel")
+	}
+	if ErrAgentCDKRateInversion == nil {
+		t.Fatal("missing issuer snapshot sentinel")
+	}
+	if ErrAgentCDKCreditTooSmall == nil {
+		t.Fatal("credit-too-small sentinel")
 	}
 }
 

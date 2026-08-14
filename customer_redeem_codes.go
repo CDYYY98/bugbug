@@ -59,6 +59,8 @@ type AdminRedeemCodeGeneration struct {
 type CustomerRedeemResult struct {
 	BatchID      string    `json:"batch_id"`
 	AmountFen    int64     `json:"amount_fen"`
+	FaceFen      int64     `json:"face_fen"`
+	RateAdjusted bool      `json:"rate_adjusted"`
 	BalanceFen   int64     `json:"balance_fen"`
 	HeldFen      int64     `json:"held_fen"`
 	AvailableFen int64     `json:"available_fen"`
@@ -267,13 +269,23 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 		FOR SHARE`, principal.OrganizationID).Scan(&recipientRate, &isTop); err != nil {
 		return CustomerRedeemResult{}, fmt.Errorf("load recipient agent attributes: %w", err)
 	}
+	creditFen := amountFen
 	if platformCode {
 		if !isTop {
 			return CustomerRedeemResult{}, ErrAgentNotTopAgent
 		}
-	} else if !issuerRateSnapshot.Valid ||
-		rateToMicros(recipientRate) < rateToMicros(issuerRateSnapshot.Float64) {
-		return CustomerRedeemResult{}, ErrAgentCDKRateInversion
+	} else {
+		if !issuerRateSnapshot.Valid || issuerRateSnapshot.Float64 <= 0 {
+			return CustomerRedeemResult{}, ErrAgentCDKRateInversion
+		}
+		creditFen = agentCDKRedeemCreditFen(amountFen, issuerRateSnapshot.Float64, recipientRate)
+		if creditFen < 1 {
+			return CustomerRedeemResult{}, ErrAgentCDKCreditTooSmall
+		}
+	}
+	ledgerNote := "CDK " + batchPublicID
+	if creditFen != amountFen {
+		ledgerNote = fmt.Sprintf("CDK %s face=%d credit=%d", batchPublicID, amountFen, creditFen)
 	}
 	var walletID, currency string
 	var balanceFen int64
@@ -287,7 +299,7 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 	if _, err := tx.Exec(ctx, `
 		UPDATE customer_wallets
 		SET posted_balance_fen = posted_balance_fen + $2, version = version + 1, updated_at = $3
-		WHERE id = $1`, walletID, amountFen, now); err != nil {
+		WHERE id = $1`, walletID, creditFen, now); err != nil {
 		return CustomerRedeemResult{}, fmt.Errorf("credit redeemed balance: %w", err)
 	}
 	ledgerID, err := newSupplyID()
@@ -296,7 +308,7 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO customer_wallet_ledger(id, wallet_id, kind, amount_fen, note, redeem_code_id, created_at)
-		VALUES ($1,$2,'redeem',$3,$4,$5,$6)`, ledgerID, walletID, amountFen, "CDK "+batchPublicID, codeID, now); err != nil {
+		VALUES ($1,$2,'redeem',$3,$4,$5,$6)`, ledgerID, walletID, creditFen, ledgerNote, codeID, now); err != nil {
 		return CustomerRedeemResult{}, fmt.Errorf("write redeem ledger: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
@@ -316,10 +328,10 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 		return CustomerRedeemResult{}, fmt.Errorf("commit redeem code transaction: %w", err)
 	}
 	repository.wakeBalanceBlockedAutoReplenish(ctx, principal.OrganizationID)
-	newBalance := balanceFen + amountFen
+	newBalance := balanceFen + creditFen
 	return CustomerRedeemResult{
-		BatchID: batchPublicID, AmountFen: amountFen, BalanceFen: newBalance, HeldFen: heldFen,
-		AvailableFen: newBalance - heldFen, Currency: currency, RedeemedAt: now,
+		BatchID: batchPublicID, AmountFen: creditFen, FaceFen: amountFen, RateAdjusted: creditFen != amountFen,
+		BalanceFen: newBalance, HeldFen: heldFen, AvailableFen: newBalance - heldFen, Currency: currency, RedeemedAt: now,
 	}, nil
 }
 
@@ -382,6 +394,16 @@ func (s *Server) customerRedeemCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.customers.RedeemCode(r.Context(), principal, body.Code, time.Now())
+	if writeCustomerRedeemError(w, err) {
+		return
+	}
+	writeJSON(w, result, http.StatusOK)
+}
+
+func writeCustomerRedeemError(w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
 	switch {
 	case errors.Is(err, ErrRedeemCodeInvalid):
 		writeError(w, errors.New("兑换码无效"), http.StatusBadRequest)
@@ -392,10 +414,11 @@ func (s *Server) customerRedeemCode(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrAgentNotTopAgent):
 		writeError(w, errors.New("仅顶级代理可兑换平台 CDK"), http.StatusForbidden)
 	case errors.Is(err, ErrAgentCDKRateInversion):
-		writeError(w, errors.New("高费率发行的 CDK 不能兑入更低费率组织"), http.StatusForbidden)
-	case err != nil:
-		writeError(w, errors.New("兑换暂不可用，请稍后重试"), http.StatusServiceUnavailable)
+		writeError(w, errors.New("这张代理 CDK 缺少发行费率快照，无法兑换"), http.StatusConflict)
+	case errors.Is(err, ErrAgentCDKCreditTooSmall):
+		writeError(w, errors.New("按费率折算后到账不足 1 分，无法兑换"), http.StatusUnprocessableEntity)
 	default:
-		writeJSON(w, result, http.StatusOK)
+		writeError(w, errors.New("兑换暂不可用，请稍后重试"), http.StatusServiceUnavailable)
 	}
+	return true
 }

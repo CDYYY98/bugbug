@@ -76,7 +76,7 @@
 | R-CDK-05 | 并发兑同码 | 单胜 |
 | R-CDK-06 | mint∥hold | available 不负 |
 | R-CDK-07 | 二级持有平台码字符串 | 仍拒 |
-| R-CDK-08 | 高费率 issuer → 低费率兑入者 | 拒绝；码保持 unused |
+| R-CDK-08 | 高费率 issuer → 低费率兑入者 | 成功；1000@1.4 兑入 1.2 到账 857，码 redeemed |
 | R-CDK-09 | mint ∥ issuer 改价 | 组织锁串行；发行快照等于事务串行点费率 |
 
 ## R-WAL

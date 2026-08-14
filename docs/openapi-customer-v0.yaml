@@ -214,7 +214,7 @@ paths:
     post:
       tags: [catalog]
       summary: Redeem a one-time balance CDK
-      description: Locks the CDK and wallet in one PostgreSQL transaction. A code can credit only once even under concurrent requests.
+      description: Locks the CDK and wallet in one PostgreSQL transaction. A code can credit only once even under concurrent requests. Platform codes credit face value 1:1 to top agents only. Agent-minted codes credit any logged-in organization using purchasing-power conversion `halfUp(face × recipient_rate / issuer_rate_snapshot)`; `amount_fen` is the credited wallet delta. Missing issuer snapshot returns 409; converted credit below 1 fen returns 422 and leaves the code unused.
       security:
         - CustomerSession: []
         - CustomerToken: []
@@ -233,6 +233,8 @@ paths:
         "409":
           $ref: "#/components/responses/Error"
         "410":
+          $ref: "#/components/responses/Error"
+        "422":
           $ref: "#/components/responses/Error"
   /api/customer/inventory:
     get:
@@ -751,6 +753,14 @@ components:
         amount_fen:
           type: integer
           format: int64
+          description: Wallet credit in fen after rate conversion. Same as face_fen when rates match or the code is a platform CDK.
+        face_fen:
+          type: integer
+          format: int64
+          description: Printed CDK face value in fen. Unchanged by recipient rate.
+        rate_adjusted:
+          type: boolean
+          description: True when amount_fen differs from face_fen after purchasing-power conversion.
         balance_fen:
           type: integer
           format: int64

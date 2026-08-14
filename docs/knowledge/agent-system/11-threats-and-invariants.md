@@ -12,7 +12,7 @@
 8. **成本地板**：最低档 `rate * catalog * 最短可售折算 ≥ 成本地板`（配置校验）。
 9. **严格阶梯**：active tiers 恰为 `1.0,1.2,...,3.0`；active org 必须命中，顶级固定为无 parent 的 `1.0`。
 10. **降率不增购买力**：下调按 floor 重估并销毁差额；残余 hold 或未用自产 CDK 时禁止。
-11. **CDK 单向约束**：代理码兑入者 rate 必须 `>= issuer_rate_snapshot`。
+11. **CDK 购买力守恒折算**：代理码兑入 `credit = halfUp(face × recipient.rate / issuer_rate_snapshot)`；禁止票面 1:1 兑进不同费率钱包。缺快照或 credit 不足 1 分拒绝且零入账。
 
 ## 威胁模型（摘要）
 

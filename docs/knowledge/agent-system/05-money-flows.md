@@ -54,7 +54,7 @@ Hold/Capture 使用成交单价 `catalog × rate`（见 06）；ledger 仍为 `h
 2. 扣 issuer posted，`agent_cdk_mint`
 3. 写 batch（issuer=org）+ codes
 4. 兑入者任意登录用户：`redeem` 入账兑入者；**不**再扣发行人
-5. batch 快照 issuer rate；高数值费率发行的码不得兑入更低数值费率组织
+5. batch 快照 `issuer_rate_snapshot`；兑入 `credit = halfUp(票面 × 兑入方费率 / 快照费率)`。钱包、账本、接口 `amount_fen` 都写 credit。缺快照或折算不足 1 分则拒绝，码保持 unused。
 
 平台码：issuer NULL；兑入者必须 `is_top_agent`。
 

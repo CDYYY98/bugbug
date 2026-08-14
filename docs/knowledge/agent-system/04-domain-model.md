@@ -38,7 +38,7 @@ active 公共档必须恰为 `1.0..3.0`、步长 `0.2`。开户所选 rate 必�
 ## CDK 发行方
 
 - `customer_redeem_batches.issuer_organization_id` NULL = 平台码。
-- 非 NULL = 代理自产；造码时扣发行人 available，ledger `agent_cdk_mint`，并写 `issuer_rate_snapshot`。
+- 非 NULL = 代理自产；造码时扣发行人 available，ledger `agent_cdk_mint`，并写 `issuer_rate_snapshot`。快照用于兑入购买力折算，不是拒兑门槛。
 
 ## 账本 kind 扩展
 

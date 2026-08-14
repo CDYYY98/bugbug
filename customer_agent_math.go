@@ -99,6 +99,25 @@ func agentTopupDebitFen(creditFen int64, parentRate, childRate float64) int64 {
 	return halfUpMulDiv(creditFen, pm, cm)
 }
 
+// agentCDKRedeemCreditFen converts an agent-minted CDK face value into the
+// recipient wallet credit so purchasing power stays aligned:
+// credit = halfUp(face * recipientRate / issuerRateSnapshot).
+// Same-rate micros return face with no rounding. Invalid inputs return 0.
+func agentCDKRedeemCreditFen(face int64, issuerRate, recipientRate float64) int64 {
+	if face <= 0 || issuerRate <= 0 || recipientRate <= 0 {
+		return 0
+	}
+	issuerMicros := rateToMicros(issuerRate)
+	recipientMicros := rateToMicros(recipientRate)
+	if issuerMicros <= 0 || recipientMicros <= 0 {
+		return 0
+	}
+	if issuerMicros == recipientMicros {
+		return face
+	}
+	return halfUpMulDiv(face, recipientMicros, issuerMicros)
+}
+
 func rateToMicros(rate float64) int64 {
 	return int64(math.Round(rate * 1_000_000))
 }

@@ -108,7 +108,7 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 |---|---|---|---|
 | `GET` | `/api/customer/products` | `200` | 仅 `enabled` 商品：`code/name/fulfillment_kind/price_fen/billing_base_seconds` |
 | `GET` | `/api/customer/balance` | `200` | `currency/balance_fen/held_fen/available_fen` |
-| `POST` | `/api/customer/redeem` | `200` | `{code}`；CDK 原子兑换入账，同一码重复提交 `409`，过期 `410` |
+| `POST` | `/api/customer/redeem` | `200` | `{code}`；CDK 原子兑换入账。平台码仅顶级 1:1 到账。代理码按 `halfUp(票面 × 兑入费率 / 发行快照费率)` 到账，`amount_fen` 是到账、`face_fen` 是票面、`rate_adjusted` 表示是否折算。同一码重复提交 `409`，过期 `410`，缺发行快照 `409`，折算不足 1 分 `422`（码保持 unused） |
 | `GET` | `/api/customer/inventory?product=&quantity=` | `200` | FEFO 现货时效范围、预计单价/总价、完整锁款额；**不锁库存、不冻余额** |
 
 `quantity` 必须是 1–100 的整数；商品不存在或未启用 → `404`。
@@ -374,7 +374,7 @@ poll_interval_seconds: 5–3600
 | kind | 符号 | 何时 |
 |---|---|---|
 | `adjustment` | `+` | 运营加款 |
-| `redeem` | `+` | 客户兑换余额 CDK；`note` 记录 CDK 批次号 |
+| `redeem` | `+` | 客户兑换余额 CDK；金额是兑入到账（可能已按费率折算）；`note` 记录批次号，折算时带 `face=` / `credit=` |
 | `hold` | `-` | 建单冻结 |
 | `capture` | `-` | take 实扣 |
 | `release` | `+` | take 未用释放，或 cancel 释放（看 `note`） |
@@ -384,6 +384,7 @@ poll_interval_seconds: 5–3600
 ```text
 admin_topup / e2e_topup
 CDK cdkb_xxx
+CDK cdkb_xxx face=1000 credit=857
 take_capture
 take_release_unused
 cancel_release

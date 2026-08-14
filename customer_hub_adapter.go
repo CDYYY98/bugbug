@@ -1263,11 +1263,22 @@ func cpaWorkspaceShortFromFilename(name string) string {
 	if name == "" {
 		return ""
 	}
-	// New customer-visible account names are
-	// "product--remaining--workspaceShort". Use the last delimiter so a
-	// product label containing "--" does not confuse workspace accounting.
-	if idx := strings.LastIndex(name, "--"); idx >= 0 && idx+2 < len(name) {
-		return strings.TrimSpace(name[idx+2:])
+	// CPA names add a stable seat discriminator after the shared display-name:
+	// "product--remaining--workspaceShort--seat-<hash>". Recover the
+	// penultimate part so disabled-ratio and 402/deactivated-workspace handling
+	// still aggregate by workspace.
+	if last := strings.LastIndex(name, "--"); last >= 0 && last+2 < len(name) {
+		suffix := strings.TrimSpace(name[last+2:])
+		if cpaSeatDiscriminator(suffix) {
+			if previous := strings.LastIndex(name[:last], "--"); previous >= 0 && previous+2 < last {
+				if workspaceShort := strings.TrimSpace(name[previous+2 : last]); workspaceShort != "" {
+					return workspaceShort
+				}
+			}
+		}
+		// The first version of the delivery naming scheme did not have a
+		// discriminator. Continue to parse its final workspace segment.
+		return suffix
 	}
 	// Keep historical email.workspaceShort.json files observable for expiry,
 	// disabled-ratio, and 402/deactivated-workspace handling.
@@ -1479,13 +1490,50 @@ func cpaFilename(raw []byte, item SupplyDeliveryItem) string {
 		return override
 	}
 	var file struct {
+		Email     string `json:"email"`
 		AccountID string `json:"account_id"`
 	}
 	_ = json.Unmarshal(raw, &file)
+	if strings.TrimSpace(item.Email) == "" {
+		item.Email = strings.TrimSpace(file.Email)
+	}
 	if strings.TrimSpace(item.WorkspaceID) == "" {
 		item.WorkspaceID = strings.TrimSpace(file.AccountID)
 	}
-	return hubDeliveryAccountName(item) + ".json"
+	filename := hubDeliveryAccountName(item)
+	if discriminator := cpaAccountDiscriminator(item); discriminator != "" {
+		filename += "--" + discriminator
+	}
+	return filename + ".json"
+}
+
+// cpaAccountDiscriminator differentiates CPA's file-backed account names
+// without leaking the customer's email. IdentityID is stable across reauth and
+// delivery retries; email or delivery item ID only act as legacy fallbacks.
+func cpaAccountDiscriminator(item SupplyDeliveryItem) string {
+	identity := strings.TrimSpace(item.IdentityID)
+	if identity == "" {
+		identity = normalizedEmail(item.Email)
+	}
+	if identity == "" {
+		identity = strings.TrimSpace(item.ID)
+	}
+	if identity == "" {
+		return ""
+	}
+	return "seat-" + sha256Hex([]byte(strings.ToLower(identity)))[:10]
+}
+
+func cpaSeatDiscriminator(value string) bool {
+	if !strings.HasPrefix(value, "seat-") || len(value) != len("seat-")+10 {
+		return false
+	}
+	for _, character := range value[len("seat-"):] {
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func trustedCPAFileNameOverride(value string) string {
@@ -1496,10 +1544,10 @@ func trustedCPAFileNameOverride(value string) string {
 	return value
 }
 
-// ValidateSupplyImportBatch rejects exact CPA filename collisions before any
-// upload starts. The requested three-part customer name deliberately omits an
-// email, so two seats from the same workspace can otherwise overwrite each
-// other in CPA's file-backed auth store.
+// ValidateSupplyImportBatch rejects the remaining exact CPA filename
+// collisions before any upload starts. CPA adds a stable seat discriminator,
+// but the guard remains a final protection against malformed or duplicate
+// identity records in the file-backed auth store.
 func (adapter *CustomerHubHTTPAdapter) ValidateSupplyImportBatch(items []SupplyDeliveryItem) error {
 	if adapter == nil || !strings.EqualFold(adapter.config.HubType, "cpa") {
 		return nil

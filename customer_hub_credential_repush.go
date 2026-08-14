@@ -838,6 +838,7 @@ func (repository *CustomerRepository) importCredentialRepushSub2(
 		IdempotencyKey: "credential-repush-reimport:" + job.DeliveryItemID + ":" + job.Fingerprint,
 		Item: SupplyDeliveryItem{
 			ID:               job.DeliveryItemID,
+			IdentityID:       job.IdentityID,
 			Email:            job.Email,
 			WorkspaceID:      job.WorkspaceID,
 			ProductName:      job.ProductName,
@@ -917,6 +918,7 @@ func (repository *CustomerRepository) applyCredentialRepushCPAJob(
 	}
 	item := SupplyDeliveryItem{
 		ID:                  job.DeliveryItemID,
+		IdentityID:          job.IdentityID,
 		Email:               job.Email,
 		WorkspaceID:         job.WorkspaceID,
 		ProductName:         job.ProductName,

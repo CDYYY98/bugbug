@@ -249,8 +249,9 @@ func TestSub2AndCPAUseSharedDeliveryAccountName(t *testing.T) {
 	if got := hubDeliveryAccountName(second); got != secondName {
 		t.Fatalf("shared helper mismatch: %q vs %q", got, secondName)
 	}
-	if got := strings.TrimSuffix(cpaFilename([]byte(`{"email":"shared@example.com","account_id":"ffff2222-bbbb-cccc-dddd-eeeeeeeeeeee"}`), second), ".json"); got != secondName {
-		t.Fatalf("CPA filename stem = %q want %q", got, secondName)
+	wantCPAStem := secondName + "--" + cpaAccountDiscriminator(second)
+	if got := strings.TrimSuffix(cpaFilename([]byte(`{"email":"shared@example.com","account_id":"ffff2222-bbbb-cccc-dddd-eeeeeeeeeeee"}`), second), ".json"); got != wantCPAStem {
+		t.Fatalf("CPA filename stem = %q want %q", got, wantCPAStem)
 	}
 }
 

@@ -80,10 +80,11 @@ func TestCredentialRepushCPAEnvDisabled(t *testing.T) {
 func TestCredentialRepushCPAStableFilename(t *testing.T) {
 	raw := []byte(`{"type":"codex","account_id":"ws-abc-long","email":"cpa@example.test","access_token":"tok"}`)
 	item := SupplyDeliveryItem{
-		Email: "cpa@example.test", CPAAuthFile: raw,
+		Email: "cpa@example.test", WorkspaceID: "ws-abc-long", CPAAuthFile: raw,
 		ProductName: "CPA 套餐", EffectiveSeconds: 2 * 3600,
 	}
-	if got, want := cpaFilename(raw, item), "CPA 套餐--2小时--ws.json"; got != want {
+	want := hubDeliveryAccountName(item) + "--" + cpaAccountDiscriminator(item) + ".json"
+	if got := cpaFilename(raw, item); got != want {
 		t.Fatalf("cpaFilename=%q want %q", got, want)
 	}
 	item.CPAFileNameOverride = "legacy@example.test.ws.json"

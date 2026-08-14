@@ -12,7 +12,8 @@
 
 | Method | Path |
 |---|---|
-| GET / POST | `/api/customer/agent/children` |
+| GET / POST | `/api/customer/agent/children`（GET 支持 `page`/`page_size`/`type`/`q`） |
+| GET | `/api/customer/agent/topup-history` |
 | POST | `/api/customer/agent/topup` |
 | POST | `/api/customer/agent/topup/preview` |
 | POST | `/api/customer/agent/rate/preview` |

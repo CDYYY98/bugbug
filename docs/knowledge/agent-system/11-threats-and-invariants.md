@@ -14,7 +14,8 @@
 10. **降率不增购买力**：下调按 floor 重估并销毁差额；残余 hold 或未用自产 CDK 时禁止。
 11. **CDK 购买力守恒折算**：代理码兑入 `credit = halfUp(face × recipient.rate / issuer_rate_snapshot)`；禁止票面 1:1 兑进不同费率钱包。缺快照或 credit 不足 1 分拒绝且零入账。
 12. **跨户充值**：非直属必须持 `allow_cross_topup` 或 `is_site_admin`；只认 uid；禁止给自己或树根充。
-13. **唯一树根**：生产存在站长时，全站只有一个 `parent IS NULL`。
+13. **下线可见性**：站长可看全站名单；普通代理只能看自己子树。列表分页参数非法直接拒绝。总充值只统计 `agent_topup_credit`。
+14. **唯一树根**：生产存在站长时，全站只有一个 `parent IS NULL`。
 
 ## 威胁模型（摘要）
 
@@ -27,6 +28,7 @@
 | 改费率掏空在途 | 订单快照费率；preview/expected state；残余 hold/CDK 阻断；24h 冷却 |
 | 无 ledger 暗改余额 | Code review + 对账任务 |
 | 跨分支充值 | 默认直属边校验；跨户需显式授权 + uid 精确命中 + 审计 |
+| 名单越权 | 普通代理列表/充值记录只走自己子树；站长全站；非法分页 400 |
 
 ## 审计字段
 

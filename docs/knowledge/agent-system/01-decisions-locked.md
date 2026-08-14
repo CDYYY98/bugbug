@@ -25,6 +25,9 @@
 7. **改费率**：上调数值费率不改余额；下调时 `new_available=floor(available×new_rate/old_rate)`，差额销毁。残余 hold、未用自产 CDK、树倒挂或 24h 冷却期均阻止提交。
 8. **唯一树根**：生产回填后仅 uid=1001 的 `parent IS NULL`；其它原根挂到 1001 下并保留原 `is_top_agent`。
 9. **跨户预览**：必须回显目标 uid、登录账号、双方费率和实扣。禁止给自己或树根充值。
+10. **下线列表范围**：站长（`is_site_admin`）看全站 `status=active`（不含自己）；普通代理看自己整条下线（直属+孙级），不看旁支。看见孙级不等于能改孙级费率/密码。
+11. **列表分页**：`GET /api/customer/agent/children` 用 `page` + `page_size`（仅 10/20/50/100，默认 10），不是 cursor。查询与换每页条数回到第 1 页。
+12. **总充值口径**：列表「总充值」= 该组织钱包 `SUM(agent_topup_credit)`（直属充 + 跨户充的到账 M）。不含平台 CDK、代理自产 CDK、`/admin` 加款。
 
 ## 否决项
 

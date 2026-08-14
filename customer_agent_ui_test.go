@@ -42,20 +42,25 @@ func TestCustomerAgentUIDConsoleContracts(t *testing.T) {
 	page := string(payload)
 	for _, fragment := range []string{
 		`uid：`,
-		`<th>UID</th><th>账号</th><th>费率</th><th>可用余额</th><th>上级UID</th><th>操作</th>`,
+		`<th>UID</th><th>层级</th><th>账号</th><th>费率</th><th>可用余额</th><th>总充值</th><th>上级UID</th><th>操作</th>`,
 		`<option value="uid" selected>UID</option>`,
 		`<option value="parent_uid">上级UID</option>`,
 		`id="agent-uid"`,
 		`id="agent-parent-uid"`,
 		`id="agent-admin-box"`,
+		`id="agent-cross-topup-btn"`,
+		`id="agent-page-size"`,
+		`id="agent-pager-pages"`,
 		`/api/customer/agent/directory?uid=`,
 		`/api/customer/agent/permissions`,
 		`/api/customer/agent/reparent`,
+		`/api/customer/agent/topup-history?uid=`,
+		`/api/customer/agent/children?`,
 		`function agentTargetPayload`,
 		`function sameAgentTarget`,
-		`function childMatches`,
-		`type==='uid'`,
-		`type==='parent_uid'`,
+		`function renderAgentPager`,
+		`page_size`,
+		`agentPage=1`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("agent UID UI missing %q", fragment)
@@ -63,6 +68,9 @@ func TestCustomerAgentUIDConsoleContracts(t *testing.T) {
 	}
 	if strings.Contains(page, `<th>组织</th>`) {
 		t.Fatal("agent table must not keep the cus_ organization column")
+	}
+	if strings.Contains(page, `function childMatches`) {
+		t.Fatal("agent list must not filter children in the browser")
 	}
 }
 

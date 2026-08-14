@@ -36,6 +36,8 @@ type CustomerHubConnection struct {
 	AdminEmail              string     `json:"admin_email,omitempty"`
 	AdminPasswordConfigured bool       `json:"admin_password_configured"`
 	GroupIDs                []int      `json:"group_ids"`
+	MonitorGroupID          int        `json:"monitor_group_id,omitempty"`
+	MonitorGroupName        string     `json:"monitor_group_name,omitempty"`
 	AccountConcurrency      int        `json:"account_concurrency"`
 	AccountPriority         int        `json:"account_priority"`
 	UpdateExisting          bool       `json:"update_existing"`
@@ -79,7 +81,8 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 			api_key_cipher IS NOT NULL AND length(api_key_cipher) > 0,
 			admin_email,
 			admin_password_cipher IS NOT NULL AND length(admin_password_cipher) > 0,
-			group_ids_json, account_concurrency, account_priority, update_existing, live_push_enabled,
+			group_ids_json, COALESCE(monitor_group_id, 0), COALESCE(monitor_group_name, ''),
+			account_concurrency, account_priority, update_existing, live_push_enabled,
 			last_validated_at, last_validation_status, last_validation_note, updated_at
 		FROM customer_hub_connections
 		WHERE organization_id = $1
@@ -96,7 +99,7 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 		if err := rows.Scan(
 			&item.PublicID, &item.HubType, &item.Label, &item.BaseURL,
 			&item.APIKeyConfigured, &item.AdminEmail, &item.AdminPasswordConfigured,
-			&groupRaw, &item.AccountConcurrency, &item.AccountPriority, &item.UpdateExisting, &item.LivePushEnabled,
+			&groupRaw, &item.MonitorGroupID, &item.MonitorGroupName, &item.AccountConcurrency, &item.AccountPriority, &item.UpdateExisting, &item.LivePushEnabled,
 			&item.LastValidatedAt, &item.LastValidationStatus, &item.LastValidationNote, &item.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -105,6 +108,7 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 		if item.GroupIDs == nil {
 			item.GroupIDs = []int{}
 		}
+		item.GroupIDs = stripHubGroupID(item.GroupIDs, item.MonitorGroupID)
 		item.LivePushAllowed = liveAllowed
 		out = append(out, item)
 	}
@@ -158,14 +162,17 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 	var existingID string
 	var existingKey, existingPass []byte
 	var existingLivePush bool
+	var existingMonitorGroupID int
 	err = repository.database.pool.QueryRow(ctx, `
-		SELECT id, api_key_cipher, admin_password_cipher, live_push_enabled
+		SELECT id, api_key_cipher, admin_password_cipher, live_push_enabled, COALESCE(monitor_group_id, 0)
 		FROM customer_hub_connections
 		WHERE organization_id = $1 AND hub_type = $2 AND label = $3`,
-		principal.OrganizationID, hubType, label).Scan(&existingID, &existingKey, &existingPass, &existingLivePush)
+		principal.OrganizationID, hubType, label).Scan(&existingID, &existingKey, &existingPass, &existingLivePush, &existingMonitorGroupID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return CustomerHubConnection{}, fmt.Errorf("load hub connection: %w", err)
 	}
+	groupIDs = stripHubGroupID(groupIDs, existingMonitorGroupID)
+	groupJSON, _ = json.Marshal(groupIDs)
 	livePush, err := resolveCustomerHubLivePush(existingLivePush, input.LivePushEnabled, customerHubLiveAllowed())
 	if err != nil {
 		return CustomerHubConnection{}, err

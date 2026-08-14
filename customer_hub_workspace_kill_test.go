@@ -431,6 +431,19 @@ func TestHubWorkspaceLockCoversRemotePushAndLocalFinalize(t *testing.T) {
 	releaseFinish := make(chan struct{})
 	var postStartedOnce, releasePostOnce, finishStartedOnce, releaseFinishOnce sync.Once
 	hubServer := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if serveSub2MonitorGroupAPI(response, request) {
+			return
+		}
+		if request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, sub2HealthPath+"/") {
+			response.Header().Set("Content-Type", "application/json")
+			_, _ = response.Write([]byte(`{"data":{"id":701,"group_ids":[1]}}`))
+			return
+		}
+		if request.Method == http.MethodPut && strings.HasPrefix(request.URL.Path, sub2HealthPath+"/") {
+			response.Header().Set("Content-Type", "application/json")
+			_, _ = response.Write([]byte(`{"success":true}`))
+			return
+		}
 		if request.Method != http.MethodPost || request.URL.Path != sub2ImportPath {
 			http.NotFound(response, request)
 			return

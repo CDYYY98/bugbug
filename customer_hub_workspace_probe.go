@@ -976,10 +976,12 @@ func (repository *CustomerRepository) loadHubAdapterConfigByInternalID(ctx conte
 	var keyCipher, groupRaw []byte
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT id, public_id, hub_type, base_url, api_key_cipher, group_ids_json,
+		       COALESCE(monitor_group_id, 0), COALESCE(monitor_group_name, ''),
 		       account_concurrency, account_priority, update_existing, live_push_enabled
 		FROM customer_hub_connections
 		WHERE id=$1::uuid`, hubID).Scan(
 		&config.InternalID, &config.HubID, &config.HubType, &config.BaseURL, &keyCipher, &groupRaw,
+		&config.MonitorGroupID, &config.MonitorGroupName,
 		&config.AccountConcurrency, &config.AccountPriority, &config.UpdateExisting, &config.LivePushEnabled,
 	)
 	if err != nil {
@@ -988,10 +990,12 @@ func (repository *CustomerRepository) loadHubAdapterConfigByInternalID(ctx conte
 	if err := json.Unmarshal(groupRaw, &config.GroupIDs); err != nil {
 		config.GroupIDs = []int{}
 	}
+	config.GroupIDs = stripHubGroupID(config.GroupIDs, config.MonitorGroupID)
 	apiKey, err := decryptCustomerSecret(keyCipher)
 	if err != nil {
 		return CustomerHubAdapterConfig{}, err
 	}
 	config.APIKey = apiKey
+	repository.bindHubMonitorGroupPersist(&config)
 	return config, nil
 }

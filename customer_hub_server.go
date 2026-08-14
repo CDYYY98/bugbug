@@ -54,6 +54,13 @@ func (s *Server) customerUpsertHub(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("无法保存 Hub 配置"), http.StatusServiceUnavailable)
 		return
 	}
+	if item.HubType == "sub2api" && item.LivePushEnabled && customerHubLiveAllowed() {
+		if ensured, ensureErr := s.customers.EnsureHubMonitorGroup(r.Context(), principal, item.PublicID, nil); ensureErr == nil {
+			item = ensured
+		} else {
+			item.LastValidationNote = "monitor group ensure failed: " + ensureErr.Error()
+		}
+	}
 	writeJSON(w, item, http.StatusOK)
 }
 

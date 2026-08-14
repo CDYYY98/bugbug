@@ -542,6 +542,8 @@ func (hub *credentialRepushIntegrationHub) serveHTTP(w http.ResponseWriter, requ
 		return
 	}
 	switch {
+	case serveSub2MonitorGroupAPI(w, request):
+		return
 	case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 		_, _ = fmt.Fprintf(w, `{"data":{"created":1,"updated":0,"failed":0,"account_id":%d,"items":[{"account_id":%d}]}}`, hub.accountID, hub.accountID)
 	case request.Method == http.MethodGet && (request.URL.Path == sub2HealthPath || strings.HasPrefix(request.URL.Path, sub2HealthPath+"?")):
@@ -600,6 +602,8 @@ func (hub *credentialRepushGoneHub) serveHTTP(w http.ResponseWriter, request *ht
 	accountID := hub.accountID
 	hub.mu.Unlock()
 	switch {
+	case serveSub2MonitorGroupAPI(w, request):
+		return
 	case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 		hub.mu.Lock()
 		hub.imports++

@@ -8,6 +8,22 @@ import (
 	"testing"
 )
 
+func TestHubMonitorGroupMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/044_hub_monitor_group.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"ADD COLUMN IF NOT EXISTS monitor_group_id",
+		"ADD COLUMN IF NOT EXISTS monitor_group_name",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 044 missing %q", required)
+		}
+	}
+}
+
 func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	want := []string{
 		"028_strict_agent_rate_ladder.sql",
@@ -26,6 +42,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"041_auto_replenish_recovery_hardening.sql",
 		"042_customer_order_aftercare.sql",
 		"043_hub_account_priority.sql",
+		"044_hub_monitor_group.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

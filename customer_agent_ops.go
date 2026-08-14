@@ -236,45 +236,6 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 	return meta, nil
 }
 
-func (repository *CustomerRepository) ListDirectChildren(ctx context.Context, principal CustomerPrincipal, now time.Time) ([]AgentChildSummary, error) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil {
-		return nil, errors.New("customer repository is not initialized")
-	}
-	rows, err := repository.database.pool.Query(ctx, `
-		SELECT org.uid, parent.uid, org.public_id, org.display_name, COALESCE(u.login_normalized,''),
-			org.rate::float8, org.is_top_agent, org.allow_cross_topup,
-			COALESCE(w.posted_balance_fen,0),
-			COALESCE(w.posted_balance_fen,0) - COALESCE((
-				SELECT SUM(CASE WHEN h.state IN ('held','uncertain') AND h.expires_at > $2
-					THEN h.original_fen-h.captured_fen-h.released_fen ELSE 0 END)
-				FROM customer_wallet_holds h WHERE h.wallet_id = w.id
-			),0)
-		FROM customer_organizations org
-		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
-		LEFT JOIN LATERAL (
-			SELECT login_normalized FROM customer_users
-			WHERE organization_id = org.id AND role_code='customer_owner' ORDER BY created_at LIMIT 1
-		) u ON TRUE
-		LEFT JOIN customer_wallets w ON w.organization_id = org.id
-		WHERE org.parent_organization_id = $1 AND org.status='active'
-		ORDER BY org.uid ASC, org.created_at DESC`, principal.OrganizationID, now.UTC())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]AgentChildSummary, 0)
-	for rows.Next() {
-		var child AgentChildSummary
-		var parentUID sql.NullInt64
-		if err := rows.Scan(&child.Uid, &parentUID, &child.OrganizationPublic, &child.OrganizationName, &child.Account, &child.Rate, &child.IsTopAgent, &child.AllowCrossTopup, &child.BalanceFen, &child.AvailableFen); err != nil {
-			return nil, err
-		}
-		child.ParentUid = parentUIDPointer(parentUID)
-		out = append(out, child)
-	}
-	return out, rows.Err()
-}
-
 func (repository *CustomerRepository) AgentTopup(ctx context.Context, principal CustomerPrincipal, childPublicID string, creditFen int64, idempotencyKey string, now time.Time) (AgentTopupResult, error) {
 	preview, err := repository.PreviewAgentTopup(ctx, principal, childPublicID, creditFen)
 	if err != nil {
@@ -358,7 +319,7 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM customer_organizations WHERE id=$1 FOR SHARE`, target.ID); err != nil {
 		return AgentTopupResult{}, err
 	}
-	_, payerAdmin, payerCross, err := loadPayerAgentFlags(ctx, tx, principal.OrganizationID)
+	payerUID, payerAdmin, payerCross, err := loadPayerAgentFlags(ctx, tx, principal.OrganizationID)
 	if err != nil {
 		return AgentTopupResult{}, err
 	}
@@ -400,7 +361,7 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 	if err != nil {
 		return AgentTopupResult{}, err
 	}
-	note := fmt.Sprintf("agent_topup uid=%d child=%s credit=%d cross=%t", target.UID, target.PublicID, creditFen, cross)
+	note := fmt.Sprintf("agent_topup uid=%d payer_uid=%d child=%s credit=%d cross=%t", target.UID, payerUID, target.PublicID, creditFen, cross)
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_topup_debit',$3,$4,$5)`, debitLedger, parentWallet, -debit, note, now); err != nil {
 		return AgentTopupResult{}, err
 	}
@@ -558,7 +519,11 @@ func (repository *CustomerRepository) OpenAgentChild(ctx context.Context, princi
 		}
 		dLedger, _ := newSupplyID()
 		cLedger, _ := newSupplyID()
-		note := fmt.Sprintf("agent_topup child=%s credit=%d", publicID, input.InitialCreditFen)
+		payerUID := principal.Uid
+		if payerUID < 1001 {
+			payerUID, _, _, _ = loadPayerAgentFlags(ctx, tx, principal.OrganizationID)
+		}
+		note := fmt.Sprintf("agent_topup uid=0 payer_uid=%d child=%s credit=%d cross=false", payerUID, publicID, input.InitialCreditFen)
 		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_topup_debit',$3,$4,$5)`, dLedger, parentWallet, -debit, note, now); err != nil {
 			return CustomerPrincipal{}, err
 		}

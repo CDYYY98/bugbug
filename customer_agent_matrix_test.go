@@ -319,9 +319,12 @@ func TestAgent_R_CDK_policySentinels(t *testing.T) {
 }
 
 func TestAgent_R_AUTH_listDirectOnlyContract(t *testing.T) {
-	// ListDirectChildren SQL filters parent_organization_id = caller; sentinel present.
+	// Mutations stay direct-child; the list itself is now the visible downline.
 	if ErrAgentNotDirectChild == nil {
 		t.Fatal("R-AUTH-03 / R-TREE-05")
+	}
+	if ErrAgentListQueryInvalid == nil {
+		t.Fatal("list page/page_size sentinel")
 	}
 }
 

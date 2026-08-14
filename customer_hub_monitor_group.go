@@ -1,0 +1,332 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+)
+
+const (
+	sub2GroupsAllPath           = "/api/v1/admin/groups/all"
+	sub2MonitorGroupName        = "【爆炸车】专用监控分组，不可删！后果自负！"
+	sub2MonitorGroupMarker      = "teambug-monitor-group"
+	sub2MonitorGroupDescription = "teambug-monitor-group。由爆炸车 Team 自动创建，仅统计本系统推送的账号。请不要删除此分组，不要把用户 API Key 绑到此组，也不要手动往里加号。"
+	sub2MonitorGroupPlatform    = "openai"
+	errSub2MonitorGroupNotReady = "sub2 monitor group is not ready"
+)
+
+func unionHubGroupIDs(groupIDs []int, extra ...int) []int {
+	seen := map[int]struct{}{}
+	out := make([]int, 0, len(groupIDs)+len(extra))
+	for _, id := range append(append([]int(nil), groupIDs...), extra...) {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func stripHubGroupID(groupIDs []int, stripID int) []int {
+	if stripID <= 0 {
+		if groupIDs == nil {
+			return []int{}
+		}
+		return append([]int(nil), groupIDs...)
+	}
+	out := make([]int, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		if id == stripID {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+func sub2MonitorGroupNameForHub(hubPublicID string) string {
+	return sub2MonitorGroupName + "·" + strings.TrimSpace(hubPublicID)
+}
+
+func sub2GroupHasMonitorMarker(group CustomerHubGroup) bool {
+	return strings.Contains(group.Description, sub2MonitorGroupMarker)
+}
+
+func (adapter *CustomerHubHTTPAdapter) effectiveImportGroupIDs() []int {
+	if adapter == nil {
+		return nil
+	}
+	return unionHubGroupIDs(adapter.config.GroupIDs, adapter.config.MonitorGroupID)
+}
+
+func (adapter *CustomerHubHTTPAdapter) EnsureMonitorGroup(ctx context.Context) (CustomerHubGroup, error) {
+	if adapter == nil {
+		return CustomerHubGroup{}, errors.New("hub adapter is nil")
+	}
+	if adapter.config.HubType != "sub2api" {
+		return CustomerHubGroup{}, nil
+	}
+	group, err := adapter.resolveMonitorGroup(ctx)
+	if err != nil {
+		return CustomerHubGroup{}, err
+	}
+	adapter.config.MonitorGroupID = group.ID
+	adapter.config.MonitorGroupName = group.Name
+	if persist := adapter.config.PersistMonitorGroup; persist != nil {
+		if err := persist(ctx, group.ID, group.Name); err != nil {
+			return CustomerHubGroup{}, err
+		}
+	}
+	return group, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) (CustomerHubGroup, error) {
+	if adapter.config.MonitorGroupID > 0 {
+		group, status, err := adapter.getSub2Group(ctx, adapter.config.MonitorGroupID)
+		if err != nil {
+			return CustomerHubGroup{}, err
+		}
+		if status >= 200 && status < 300 && group.ID > 0 {
+			return group, nil
+		}
+		if status != http.StatusNotFound && status != 0 {
+			return CustomerHubGroup{}, fmt.Errorf("sub2 monitor group http_%d", status)
+		}
+	}
+	groups, err := adapter.listAllSub2Groups(ctx)
+	if err != nil {
+		return CustomerHubGroup{}, err
+	}
+	preferred := sub2MonitorGroupName
+	fallback := sub2MonitorGroupNameForHub(adapter.config.HubID)
+	if found, ok := findOwnedMonitorGroup(groups, preferred); ok {
+		return found, nil
+	}
+	if found, ok := findOwnedMonitorGroup(groups, fallback); ok {
+		return found, nil
+	}
+	createName := preferred
+	if occupied, ok := findGroupByName(groups, preferred); ok && !sub2GroupHasMonitorMarker(occupied) {
+		createName = fallback
+	}
+	created, status, body, err := adapter.createSub2Group(ctx, createName)
+	if err != nil {
+		return CustomerHubGroup{}, err
+	}
+	if status >= 200 && status < 300 && created.ID > 0 {
+		return created, nil
+	}
+	if status == http.StatusConflict || status == http.StatusBadRequest {
+		groups, listErr := adapter.listAllSub2Groups(ctx)
+		if listErr != nil {
+			return CustomerHubGroup{}, listErr
+		}
+		if found, ok := findOwnedMonitorGroup(groups, createName); ok {
+			return found, nil
+		}
+		if found, ok := findOwnedMonitorGroup(groups, preferred); ok {
+			return found, nil
+		}
+		if found, ok := findOwnedMonitorGroup(groups, fallback); ok {
+			return found, nil
+		}
+	}
+	if status < 200 || status >= 300 {
+		return CustomerHubGroup{}, fmt.Errorf("sub2 create monitor group http_%d %s", status, trimHubBody(body, http.StatusText(status)))
+	}
+	return CustomerHubGroup{}, errors.New("sub2 create monitor group omitted id")
+}
+
+func findGroupByName(groups []CustomerHubGroup, name string) (CustomerHubGroup, bool) {
+	for _, group := range groups {
+		if group.Name == name && group.ID > 0 {
+			return group, true
+		}
+	}
+	return CustomerHubGroup{}, false
+}
+
+func findOwnedMonitorGroup(groups []CustomerHubGroup, name string) (CustomerHubGroup, bool) {
+	group, ok := findGroupByName(groups, name)
+	if !ok || !sub2GroupHasMonitorMarker(group) {
+		return CustomerHubGroup{}, false
+	}
+	return group, true
+}
+
+func (adapter *CustomerHubHTTPAdapter) getSub2Group(ctx context.Context, groupID int) (CustomerHubGroup, int, error) {
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, fmt.Sprintf("%s/%d", sub2GroupsPath, groupID), nil)
+	if err != nil {
+		return CustomerHubGroup{}, 0, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubGroup{}, 0, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return CustomerHubGroup{}, response.StatusCode, nil
+	}
+	group := parseSub2Group(body)
+	if group.ID == 0 {
+		group.ID = groupID
+	}
+	return group, response.StatusCode, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) listAllSub2Groups(ctx context.Context) ([]CustomerHubGroup, error) {
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, sub2GroupsAllPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("sub2 list groups http_%d", response.StatusCode)
+	}
+	return extractHubGroups(body), nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) createSub2Group(ctx context.Context, name string) (CustomerHubGroup, int, []byte, error) {
+	payload := map[string]any{
+		"name":         name,
+		"description":  sub2MonitorGroupDescription,
+		"platform":     sub2MonitorGroupPlatform,
+		"is_exclusive": false,
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2GroupsPath, payload)
+	if err != nil {
+		return CustomerHubGroup{}, 0, nil, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubGroup{}, 0, nil, err
+	}
+	group := parseSub2Group(body)
+	if group.Name == "" {
+		group.Name = name
+	}
+	if group.Description == "" {
+		group.Description = sub2MonitorGroupDescription
+	}
+	return group, response.StatusCode, body, nil
+}
+
+func parseSub2Group(body []byte) CustomerHubGroup {
+	groups := extractHubGroups(body)
+	if len(groups) == 1 {
+		return groups[0]
+	}
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return CustomerHubGroup{}
+	}
+	object, ok := decoded.(map[string]any)
+	if !ok {
+		return CustomerHubGroup{}
+	}
+	if nested, exists := object["data"].(map[string]any); exists {
+		object = nested
+	}
+	group := CustomerHubGroup{
+		ID:          intFromAny(object["id"]),
+		Name:        stringFromAny(object["name"]),
+		Description: stringFromAny(object["description"]),
+	}
+	if group.ID == 0 {
+		group.ID = intFromAny(object["group_id"])
+	}
+	return group
+}
+
+func (adapter *CustomerHubHTTPAdapter) healSub2AccountMonitorMembership(ctx context.Context, accountID int64, name string) error {
+	if adapter == nil || accountID <= 0 || adapter.config.MonitorGroupID <= 0 {
+		return nil
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, fmt.Sprintf("%s/%d", sub2HealthPath, accountID), nil)
+	if err != nil {
+		return err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return fmt.Errorf("%w: sub2 account group read failed", ErrSupplyOperationUncertain)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("%w: sub2 account group read http_%d", ErrSupplyOperationUncertain, response.StatusCode)
+	}
+	existing := extractSub2AccountGroupIDs(body)
+	merged := unionHubGroupIDs(existing, append([]int(nil), adapter.config.GroupIDs...)...)
+	merged = unionHubGroupIDs(merged, adapter.config.MonitorGroupID)
+	payload := map[string]any{"group_ids": merged}
+	if strings.TrimSpace(name) != "" {
+		payload["name"] = name
+	}
+	update, err := adapter.newJSONRequest(ctx, http.MethodPut, fmt.Sprintf("%s/%d", sub2HealthPath, accountID), payload)
+	if err != nil {
+		return err
+	}
+	response, _, err = adapter.do(update)
+	if err != nil {
+		return fmt.Errorf("%w: sub2 account group update failed", ErrSupplyOperationUncertain)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("%w: sub2 account group update http_%d", ErrSupplyOperationUncertain, response.StatusCode)
+	}
+	return nil
+}
+
+func extractSub2AccountGroupIDs(body []byte) []int {
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return nil
+	}
+	candidates := []any{decoded}
+	if root, ok := decoded.(map[string]any); ok {
+		if nested, exists := root["data"]; exists {
+			candidates = append(candidates, nested)
+		}
+		if nested, exists := root["account"]; exists {
+			candidates = append(candidates, nested)
+		}
+	}
+	for _, candidate := range candidates {
+		object, ok := candidate.(map[string]any)
+		if !ok {
+			continue
+		}
+		raw, exists := object["group_ids"]
+		if !exists {
+			raw, exists = object["groups"]
+		}
+		if !exists {
+			continue
+		}
+		switch typed := raw.(type) {
+		case []any:
+			out := make([]int, 0, len(typed))
+			for _, item := range typed {
+				if id := intFromAny(item); id > 0 {
+					out = append(out, id)
+				} else if nested, ok := item.(map[string]any); ok {
+					if id := intFromAny(nested["id"]); id > 0 {
+						out = append(out, id)
+					} else if id := intFromAny(nested["group_id"]); id > 0 {
+						out = append(out, id)
+					}
+				}
+			}
+			return out
+		}
+	}
+	return nil
+}

@@ -1654,6 +1654,9 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 	importStatus := &atomic.Int32{}
 	importStatus.Store(http.StatusOK)
 	hubServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
 		if r.Method == http.MethodGet && r.URL.Path == sub2HealthPath {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":{"items":[],"total":0,"pages":1}}`))

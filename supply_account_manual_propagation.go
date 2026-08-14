@@ -360,7 +360,8 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 		       COALESCE(warranty.hub_account_id,''), warranty.email_normalized,
 		       warranty.workspace_external_id, warranty.warranty_expires_at,
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
-		       hub.group_ids_json, hub.account_concurrency
+		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
+		       hub.account_concurrency
 		FROM customer_delivery_warranties warranty
 		JOIN supply_delivery_items item ON item.id=warranty.delivery_item_id
 		JOIN supply_units unit ON unit.id=item.supply_unit_id
@@ -378,17 +379,21 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 	for rows.Next() {
 		var target supplyAccountPropagationTarget
 		var apiKeyCipher, groupRaw []byte
+		var monitorGroupID int
+		var monitorGroupName string
 		if err := rows.Scan(
 			&target.WarrantyID, &target.DeliveryItemID, &target.HubID, &target.OrganizationID,
 			&target.HubAccountID, &target.Email, &target.WorkspaceID, &target.WarrantyExpires,
 			&target.Config.HubID, &target.Config.HubType, &target.Config.BaseURL, &apiKeyCipher,
-			&groupRaw, &target.Config.AccountConcurrency,
+			&groupRaw, &monitorGroupID, &monitorGroupName, &target.Config.AccountConcurrency,
 		); err != nil {
 			return nil, err
 		}
 		target.Config.InternalID = target.HubID
 		target.Config.UpdateExisting = true
 		target.Config.LivePushEnabled = true
+		target.Config.MonitorGroupID = monitorGroupID
+		target.Config.MonitorGroupName = monitorGroupName
 		apiKey, err := decryptCustomerSecret(apiKeyCipher)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt Hub key %s: %w", target.Config.HubID, err)
@@ -397,6 +402,8 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 		if json.Unmarshal(groupRaw, &target.Config.GroupIDs) != nil {
 			target.Config.GroupIDs = []int{}
 		}
+		target.Config.GroupIDs = stripHubGroupID(target.Config.GroupIDs, monitorGroupID)
+		repository.bindHubMonitorGroupPersist(&target.Config)
 		targets = append(targets, target)
 	}
 	return targets, rows.Err()

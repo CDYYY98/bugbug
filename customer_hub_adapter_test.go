@@ -19,6 +19,9 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 	now := time.Date(2026, time.July, 31, 1, 0, 0, 0, time.UTC)
 	item := sub2AdapterFixtureItem(t, "order-sub2", "item-1", "identity-1", "first@example.com", "workspace-first", 1, now)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
 		if r.URL.Path != sub2ImportPath {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
@@ -43,7 +46,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 			t.Fatalf("unexpected account name: got=%v want=%q", payload["name"], wantName)
 		}
 		groups := payload["group_ids"].([]any)
-		if len(groups) != 2 || int(groups[0].(float64)) != 7 || int(groups[1].(float64)) != 8 {
+		if len(groups) != 3 || int(groups[0].(float64)) != 7 || int(groups[1].(float64)) != 8 || int(groups[2].(float64)) != 12 {
 			t.Fatalf("unexpected groups: %#v", groups)
 		}
 		content := payload["content"].(string)
@@ -65,7 +68,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, AccountConcurrency: 77, UpdateExisting: false}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, MonitorGroupID: 12, AccountConcurrency: 77, UpdateExisting: false}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +85,10 @@ func TestSub2HTTPAdapterRejectsHTTP200WithFailedImport(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
 	item := sub2AdapterFixtureItem(t, "order-sub2-failed", "item-1", "identity-1", "failed@example.com", "workspace-failed", 1, now)
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
 		_, _ = w.Write([]byte(`{"created":0,"updated":0,"failed":1}`))
 	}))
 	defer server.Close()
@@ -104,9 +110,14 @@ func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 	calls := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == sub2ImportPath:
 			_, _ = w.Write([]byte(`{"data":{"created":0,"updated":1,"failed":0,"items":[{"account_id":321}]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == sub2HealthPath+"/321":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": 321, "group_ids": []int{9}}})
 		case r.Method == http.MethodPut && r.URL.Path == sub2HealthPath+"/321":
 			var payload map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -128,8 +139,8 @@ func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 	if _, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-sub2-update", DeliveryItemID: item.ID, IdempotencyKey: "idem-sub2-update", Item: item}); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
+	if calls < 4 {
+		t.Fatalf("calls = %d, want at least import, rename, heal get, heal put", calls)
 	}
 }
 
@@ -137,7 +148,10 @@ func TestSub2HTTPAdapterRejectsUpdatedAccountWithoutID(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 2, 1, 0, 0, 0, time.UTC)
 	item := sub2AdapterFixtureItem(t, "order-sub2-update-no-id", "item-update-no-id", "identity-update-no-id", "legacy-no-id@example.com", "workspace-update-no-id", 1, now)
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":{"created":0,"updated":1,"failed":0}}`))
 	}))
 	defer server.Close()
@@ -689,8 +703,14 @@ func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
 	future := now.Add(24 * time.Hour).Unix()
 	past := now.Add(-time.Hour).Unix()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
 		if r.Method != http.MethodGet || r.URL.Path != sub2HealthPath {
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if r.URL.Query().Get("group") != "12" {
+			t.Fatalf("missing group filter: %s", r.URL.RawQuery)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{
@@ -706,7 +726,7 @@ func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
 		})
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret"}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", MonitorGroupID: 12}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

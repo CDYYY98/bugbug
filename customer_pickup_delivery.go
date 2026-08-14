@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1343,8 +1342,7 @@ func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliver
 		}{hubType, baseURL, apiKeyFingerprint, item.CPAAuthFile, cpaFilename(item.CPAAuthFile, item)})
 		return sha256Hex(payload)
 	}
-	groups := append([]int(nil), config.GroupIDs...)
-	sort.Ints(groups)
+	groups := unionHubGroupIDs(config.GroupIDs, config.MonitorGroupID)
 	accountConcurrency := config.AccountConcurrency
 	if accountConcurrency < 1 {
 		accountConcurrency = 20
@@ -1379,8 +1377,7 @@ func pickupPushLegacyRequestDigest(config CustomerHubAdapterConfig, item SupplyD
 		}{hubType, item.CPAAuthFile})
 		return sha256Hex(payload)
 	}
-	groups := append([]int(nil), config.GroupIDs...)
-	sort.Ints(groups)
+	groups := unionHubGroupIDs(config.GroupIDs, config.MonitorGroupID)
 	content, err := flattenSub2AccountForImport(item.Sub2Account, item)
 	if err != nil {
 		content = string(item.Sub2Account)

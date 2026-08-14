@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,10 +20,12 @@ func (repository *CustomerRepository) LoadCustomerHubAdapterConfig(ctx context.C
 	var keyCipher, groupRaw []byte
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT id, public_id, hub_type, base_url, api_key_cipher, group_ids_json,
+		       COALESCE(monitor_group_id, 0), COALESCE(monitor_group_name, ''),
 		       account_concurrency, update_existing, live_push_enabled
 		FROM customer_hub_connections
 		WHERE public_id = $1 AND organization_id = $2`, publicID, principal.OrganizationID).Scan(
 		&config.InternalID, &config.HubID, &config.HubType, &config.BaseURL, &keyCipher, &groupRaw,
+		&config.MonitorGroupID, &config.MonitorGroupName,
 		&config.AccountConcurrency, &config.UpdateExisting, &config.LivePushEnabled,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -34,12 +37,89 @@ func (repository *CustomerRepository) LoadCustomerHubAdapterConfig(ctx context.C
 	if err := json.Unmarshal(groupRaw, &config.GroupIDs); err != nil {
 		config.GroupIDs = []int{}
 	}
+	config.GroupIDs = stripHubGroupID(config.GroupIDs, config.MonitorGroupID)
 	apiKey, err := decryptCustomerSecret(keyCipher)
 	if err != nil {
 		return CustomerHubAdapterConfig{}, err
 	}
 	config.APIKey = apiKey
+	repository.bindHubMonitorGroupPersist(&config)
 	return config, nil
+}
+
+func (repository *CustomerRepository) persistHubMonitorGroup(ctx context.Context, internalID string, groupID int, name string) error {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || strings.TrimSpace(internalID) == "" || groupID <= 0 {
+		return nil
+	}
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_hub_connections
+		SET monitor_group_id = $2, monitor_group_name = $3, updated_at = NOW()
+		WHERE id = $1::uuid`, internalID, groupID, strings.TrimSpace(name))
+	if err != nil {
+		return fmt.Errorf("persist hub monitor group: %w", err)
+	}
+	return nil
+}
+
+func (repository *CustomerRepository) bindHubMonitorGroupPersist(config *CustomerHubAdapterConfig) {
+	if repository == nil || config == nil || strings.TrimSpace(config.InternalID) == "" {
+		return
+	}
+	internalID := config.InternalID
+	config.PersistMonitorGroup = func(ctx context.Context, groupID int, name string) error {
+		return repository.persistHubMonitorGroup(ctx, internalID, groupID, name)
+	}
+}
+
+func (repository *CustomerRepository) EnsureHubMonitorGroup(ctx context.Context, principal CustomerPrincipal, publicID string, client *http.Client) (CustomerHubConnection, error) {
+	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, publicID)
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	if strings.ToLower(strings.TrimSpace(config.HubType)) != "sub2api" || !config.LivePushEnabled {
+		items, listErr := repository.ListHubConnections(ctx, principal)
+		if listErr != nil {
+			return CustomerHubConnection{}, listErr
+		}
+		for _, item := range items {
+			if item.PublicID == publicID {
+				return item, nil
+			}
+		}
+		return CustomerHubConnection{}, ErrHubNotFound
+	}
+	adapter, err := NewCustomerHubHTTPAdapter(config, client)
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	if _, err := adapter.EnsureMonitorGroup(ctx); err != nil {
+		note := "monitor group ensure failed: " + err.Error()
+		_, _ = repository.database.pool.Exec(ctx, `
+			UPDATE customer_hub_connections
+			SET last_validation_note = $2, updated_at = NOW()
+			WHERE public_id = $1 AND organization_id = $3`, publicID, note, principal.OrganizationID)
+		items, listErr := repository.ListHubConnections(ctx, principal)
+		if listErr != nil {
+			return CustomerHubConnection{}, err
+		}
+		for _, item := range items {
+			if item.PublicID == publicID {
+				item.LastValidationNote = note
+				return item, nil
+			}
+		}
+		return CustomerHubConnection{}, err
+	}
+	items, err := repository.ListHubConnections(ctx, principal)
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	for _, item := range items {
+		if item.PublicID == publicID {
+			return item, nil
+		}
+	}
+	return CustomerHubConnection{}, ErrHubNotFound
 }
 
 func (repository *CustomerRepository) ValidateHubConnectionLive(ctx context.Context, principal CustomerPrincipal, publicID string, now time.Time, client *http.Client) (CustomerHubConnection, CustomerHubProbeResult, error) {

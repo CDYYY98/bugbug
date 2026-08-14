@@ -29,15 +29,18 @@ const (
 )
 
 type CustomerHubAdapterConfig struct {
-	InternalID         string
-	HubID              string
-	HubType            string
-	BaseURL            string
-	APIKey             string
-	GroupIDs           []int
-	AccountConcurrency int
-	UpdateExisting     bool
-	LivePushEnabled    bool
+	InternalID          string
+	HubID               string
+	HubType             string
+	BaseURL             string
+	APIKey              string
+	GroupIDs            []int
+	MonitorGroupID      int
+	MonitorGroupName    string
+	AccountConcurrency  int
+	UpdateExisting      bool
+	LivePushEnabled     bool
+	PersistMonitorGroup func(ctx context.Context, groupID int, name string) error
 }
 
 type CustomerHubCapacitySnapshot struct {
@@ -49,8 +52,9 @@ type CustomerHubCapacitySnapshot struct {
 }
 
 type CustomerHubGroup struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
+	ID          int    `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 type CustomerHubProbeResult struct {
@@ -188,6 +192,9 @@ func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now
 		return CustomerHubCapacitySnapshot{}, errors.New("hub adapter is nil")
 	}
 	if adapter.config.HubType == "sub2api" {
+		if _, err := adapter.EnsureMonitorGroup(ctx); err != nil {
+			return CustomerHubCapacitySnapshot{}, err
+		}
 		return adapter.snapshotSub2Capacity(ctx, now, forecastLead)
 	}
 	pathname := cpaAuthFilesPath
@@ -217,6 +224,10 @@ func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now
 
 func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
 	const pageSize = 100
+	monitorGroupID := adapter.config.MonitorGroupID
+	if monitorGroupID <= 0 {
+		return CustomerHubCapacitySnapshot{}, errors.New(errSub2MonitorGroupNotReady)
+	}
 	cutoff := now.UTC().Add(max(forecastLead, 0))
 	available := 0
 	total := 0
@@ -225,7 +236,7 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 	// Watermark math must count schedulable accounts only. `data.total` includes
 	// 401 / unschedulable seats; substituting it for available prevents refill.
 	for page := 1; page <= pages; page++ {
-		pathname := fmt.Sprintf("%s?page=%d&page_size=%d", sub2HealthPath, page, pageSize)
+		pathname := fmt.Sprintf("%s?page=%d&page_size=%d&group=%d", sub2HealthPath, page, pageSize, monitorGroupID)
 		request, err := adapter.newJSONRequest(ctx, http.MethodGet, pathname, nil)
 		if err != nil {
 			return CustomerHubCapacitySnapshot{}, err
@@ -256,7 +267,7 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 		}
 		available += items
 	}
-	note := fmt.Sprintf("live sub2 schedulable=%d total=%d", available, total)
+	note := fmt.Sprintf("live sub2 monitor_group=%d schedulable=%d total=%d", monitorGroupID, available, total)
 	if forecastLead > 0 {
 		note += fmt.Sprintf(" expires_after=%s", cutoff.Format(time.RFC3339))
 	}
@@ -444,8 +455,11 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	if err != nil {
 		return SupplyImportReceipt{}, err
 	}
+	if _, err := adapter.EnsureMonitorGroup(ctx); err != nil {
+		return SupplyImportReceipt{}, err
+	}
 	name := sub2ImportName(raw, operation.Item)
-	payload := BuildSub2ImportPayload(content, name, adapter.config.GroupIDs, adapter.config.AccountConcurrency, adapter.config.UpdateExisting)
+	payload := BuildSub2ImportPayload(content, name, adapter.effectiveImportGroupIDs(), adapter.config.AccountConcurrency, adapter.config.UpdateExisting)
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2ImportPath, payload)
 	if err != nil {
 		return SupplyImportReceipt{}, err
@@ -474,6 +488,11 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 			return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 updated account response omitted account_id", ErrSupplyOperationUncertain)
 		}
 		if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
+			return SupplyImportReceipt{}, err
+		}
+	}
+	if outcome.AccountID > 0 {
+		if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
 			return SupplyImportReceipt{}, err
 		}
 	}
@@ -1320,8 +1339,9 @@ func extractHubGroups(body []byte) []CustomerHubGroup {
 			if name == "" {
 				name = stringFromAny(object["display_name"])
 			}
+			description := stringFromAny(object["description"])
 			if id != 0 || name != "" {
-				groups = append(groups, CustomerHubGroup{ID: id, Name: name})
+				groups = append(groups, CustomerHubGroup{ID: id, Name: name, Description: description})
 			}
 		}
 		return groups

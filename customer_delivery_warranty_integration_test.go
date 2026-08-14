@@ -303,6 +303,8 @@ func (hub *deliveryWarrantyIntegrationHub) serveHTTP(w http.ResponseWriter, requ
 		return
 	}
 	switch {
+	case serveSub2MonitorGroupAPI(w, request):
+		return
 	case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 		hub.handleImport(w, request)
 	case request.Method == http.MethodPost && request.URL.Path == fmt.Sprintf("%s/%d/apply-oauth-credentials", sub2HealthPath, hub.accountID):
@@ -327,6 +329,9 @@ func (hub *deliveryWarrantyIntegrationHub) serveHTTP(w http.ResponseWriter, requ
 			return
 		}
 		_, _ = fmt.Fprint(w, "data: {\"type\":\"test_complete\",\"success\":true}\n\n")
+	case request.Method == http.MethodPut && strings.HasPrefix(request.URL.Path, sub2HealthPath+"/"):
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
 	case request.Method == http.MethodPost && request.URL.Path == "/oauth/token":
 		hub.handleRefresh(w, request)
 	default:

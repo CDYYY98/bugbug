@@ -168,6 +168,11 @@ func TestPickupPushRequestDigestNormalizesGroupOrder(t *testing.T) {
 	if pickupPushRequestDigest(left, item) != pickupPushRequestDigest(right, item) {
 		t.Fatal("group ordering changed the push request digest")
 	}
+	withMonitor := left
+	withMonitor.MonitorGroupID = 12
+	if pickupPushRequestDigest(left, item) == pickupPushRequestDigest(withMonitor, item) {
+		t.Fatal("monitor group id must change the push request digest")
+	}
 }
 
 func TestNormalizePickupDownloadFormat(t *testing.T) {

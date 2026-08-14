@@ -40,6 +40,7 @@ var requiredSupplyMigrations = []string{
 	"040_auto_replenish_pipeline.sql",
 	"041_auto_replenish_recovery_hardening.sql",
 	"042_customer_order_aftercare.sql",
+	"043_hub_monitor_group.sql",
 }
 
 type RequiredSupplySchemaError struct {

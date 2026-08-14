@@ -45,6 +45,9 @@ func httpClientForHubGenerationAbsentTest(t *testing.T) *http.Client {
 		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
 			status = http.StatusOK
 			body = `{"data":{"items":[],"total":0,"pages":1}}`
+		case strings.HasPrefix(request.URL.Path, sub2GroupsPath):
+			status = http.StatusOK
+			body = `{"data":[{"id":12,"description":"teambug-monitor-group"}]}`
 		case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 			status = http.StatusOK
 			body = `{"created":1,"updated":0,"failed":0}`
@@ -87,6 +90,9 @@ func httpClientForLegacyHubGenerationTest(
 			listCalls.Add(1)
 			status = http.StatusOK
 			body = listPayload
+		case strings.HasPrefix(request.URL.Path, sub2GroupsPath):
+			status = http.StatusOK
+			body = []byte(`{"data":[{"id":12,"description":"teambug-monitor-group"}]}`)
 		case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 			importCalls.Add(1)
 			status = http.StatusOK

@@ -196,7 +196,7 @@ func TestCustomerPortalModuleHelpFirstVisit(t *testing.T) {
 			t.Fatalf("customer module help missing %q", fragment)
 		}
 	}
-	for _, banned := range []string{`查看弹窗说明`, `剩余 ${b.minimum_remaining_seconds||0}-${b.maximum_remaining_seconds||0}s`} {
+	for _, banned := range []string{`查看弹窗说明`, `剩余 ${b.minimum_remaining_seconds||0}-${b.maximum_remaining_seconds||0}s`, `高费率发行的 CDK 不能兑入更低费率组织`} {
 		if strings.Contains(page, banned) {
 			t.Fatalf("customer page still has stale copy %q", banned)
 		}
@@ -211,6 +211,43 @@ func TestCustomerPortalModuleHelpFirstVisit(t *testing.T) {
 	for _, word := range []string{"你", "您", "我的", "我们", "替你", "向你", "自己的", "请立刻", "告知对方"} {
 		if strings.Contains(help, word) {
 			t.Fatalf("MODULE_HELP still uses addressed wording %q", word)
+		}
+	}
+}
+
+func TestCustomerPortalAgentRulesExplainCDK(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`id="modal-agent-rules"`,
+		`到账 = 票面`,
+		`购买力对齐`,
+		`作废未用码按票面退回`,
+		`规则见用户规则；费率不同按购买力到账`,
+		`result.rate_adjusted`,
+		`已按费率折算，票面`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer agent rules UI missing %q", fragment)
+		}
+	}
+	if strings.Contains(page, "高费率发行的 CDK 不能兑入更低费率组织") {
+		t.Fatal("customer portal still shows the old downward CDK reject copy")
+	}
+	redeemSource, err := os.ReadFile("customer_redeem_codes.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(redeemSource), "高费率发行的 CDK 不能兑入更低费率组织") {
+		t.Fatal("redeem HTTP still returns the old downward CDK reject copy")
+	}
+	for _, fragment := range []string{
+		`这张代理 CDK 缺少发行费率快照，无法兑换`,
+		`http.StatusConflict`,
+		`按费率折算后到账不足 1 分，无法兑换`,
+		`http.StatusUnprocessableEntity`,
+	} {
+		if !strings.Contains(string(redeemSource), fragment) {
+			t.Fatalf("redeem HTTP missing %q", fragment)
 		}
 	}
 }

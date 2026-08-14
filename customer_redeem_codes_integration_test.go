@@ -72,7 +72,7 @@ func TestRedeemCodesPostgresLifecycleAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.AmountFen != 555 || result.BalanceFen != 555 || result.AvailableFen != 555 {
+	if result.AmountFen != 555 || result.FaceFen != 555 || result.RateAdjusted || result.BalanceFen != 555 || result.AvailableFen != 555 {
 		t.Fatalf("unexpected redeem result: %#v", result)
 	}
 	if _, err := repository.RedeemCode(ctx, principal, generated.Codes[0], now.Add(2*time.Minute)); !errors.Is(err, ErrRedeemCodeUsed) {

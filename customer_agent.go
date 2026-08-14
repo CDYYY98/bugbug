@@ -31,7 +31,8 @@ var (
 	ErrAgentExpectedStateConflict = errors.New("agent rate expected state conflict")
 	ErrAgentTopupExpectedRequired = errors.New("agent topup expected debit is required")
 	ErrAgentTopupExpectedConflict = errors.New("agent topup expected debit conflict")
-	ErrAgentCDKRateInversion      = errors.New("agent CDK cannot be redeemed into a lower-rate organization")
+	ErrAgentCDKRateInversion      = errors.New("agent CDK is missing issuer rate snapshot")
+	ErrAgentCDKCreditTooSmall     = errors.New("agent CDK credit is less than one fen after rate conversion")
 )
 
 type AgentRateTier struct {

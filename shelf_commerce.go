@@ -38,6 +38,7 @@ func minSellableDeadline(now time.Time) time.Time {
 
 type CustomerShelfBucket struct {
 	BucketStart             time.Time `json:"bucket_start"`
+	DepartureAt             time.Time `json:"departure_at,omitempty"`
 	Available               int       `json:"available"`
 	MinimumRemainingSeconds int       `json:"minimum_remaining_seconds,omitempty"`
 	MaximumRemainingSeconds int       `json:"maximum_remaining_seconds,omitempty"`

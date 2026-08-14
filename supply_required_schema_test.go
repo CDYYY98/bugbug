@@ -35,6 +35,7 @@ func TestSub2AccountBindingMigrationContract(t *testing.T) {
 		"supply_adapter_operations_hub_sub2_account_idx",
 		"customer_hub_credential_repush_state_check",
 		"not_found_confirmations",
+		"manual_requested",
 		"customer_hub_credential_repush_not_found_confirmations_check",
 		"'manual_review'",
 	} {

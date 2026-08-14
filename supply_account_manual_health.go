@@ -1074,7 +1074,7 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		if !credentialRepushEnvDisabled() {
 			if _, err := repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, []credentialRepushIdentity{{
 				IdentityID: account.IdentityID, Fingerprint: fingerprint,
-			}}, "", now.UTC()); err != nil {
+			}}, "", now.UTC(), false); err != nil {
 				return receipt, err
 			}
 		}
@@ -1175,7 +1175,7 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 	if !credentialRepushEnvDisabled() {
 		enqueued, err = repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, []credentialRepushIdentity{{
 			IdentityID: account.IdentityID, Fingerprint: fingerprint,
-		}}, "", now.UTC())
+		}}, "", now.UTC(), false)
 		if err != nil {
 			return receipt, err
 		}

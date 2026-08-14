@@ -117,7 +117,7 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 		return 0, errors.New("customer repository is not initialized")
 	}
 	return repository.enqueueCredentialRepushForUpdatedIdentities(
-		ctx, repository.database.pool, identities, sourceBatchID, now,
+		ctx, repository.database.pool, identities, sourceBatchID, now, false,
 	)
 }
 
@@ -127,11 +127,9 @@ func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentitie
 	identities []credentialRepushIdentity,
 	sourceBatchID string,
 	now time.Time,
+	manualRequested bool,
 ) (int, error) {
 	if len(identities) == 0 {
-		return 0, nil
-	}
-	if !customerHubLiveAllowed() {
 		return 0, nil
 	}
 	now = now.UTC()
@@ -185,17 +183,14 @@ func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentitie
 			        )
 			  )
 			  AND hub.hub_type IN ('sub2api', 'cpa')
-			  AND hub.live_push_enabled = TRUE
-			  AND settings.auto_push_enabled = TRUE
-			  AND settings.auto_repush_on_credential_update = TRUE
-			  AND settings.execution_mode = 'live'
+			  AND (NOT $4::boolean OR hub.hub_type = 'sub2api')
 			  AND settings.hub_connection_id = warranty.hub_id
 			  AND EXISTS (
 			        SELECT 1 FROM supply_delivery_items item
 			        JOIN supply_units unit ON unit.id = item.supply_unit_id
 			        WHERE item.id = warranty.delivery_item_id
 			          AND unit.identity_id = $3::uuid
-			  )`, now, fingerprint, identityID)
+			  )`, now, fingerprint, identityID, manualRequested)
 		if err != nil {
 			return inserted, fmt.Errorf("load credential repush targets: %w", err)
 		}
@@ -248,22 +243,24 @@ func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentitie
 				INSERT INTO customer_hub_credential_repush AS existing(
 					id, organization_id, hub_id, identity_id, delivery_item_id, warranty_id,
 					fingerprint, hub_account_id, source_batch_id, state, verify_state,
-					attempt_count, next_attempt_at, created_at, updated_at
+					manual_requested, attempt_count, next_attempt_at, created_at, updated_at
 				) VALUES (
 					$1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6::uuid,
 					$7, $8, $9, 'queued', 'none',
-					0, $10, $10, $10
+					$11, 0, $10, $10, $10
 				)
 				ON CONFLICT (identity_id, hub_id, delivery_item_id, fingerprint) DO UPDATE
 				SET warranty_id=EXCLUDED.warranty_id,
 				    hub_account_id=COALESCE(NULLIF(EXCLUDED.hub_account_id,''), existing.hub_account_id),
 				    source_batch_id=COALESCE(EXCLUDED.source_batch_id, existing.source_batch_id),
+				    manual_requested=existing.manual_requested OR EXCLUDED.manual_requested,
 				    state='queued', verify_state='none', attempt_count=0,
 				    not_found_confirmations=0,
 				    next_attempt_at=EXCLUDED.next_attempt_at,
 				    lease_until=NULL, lease_token=NULL,
 				    last_error='', completed_at=NULL, updated_at=EXCLUDED.updated_at
-				WHERE NOT (
+				WHERE existing.state <> 'manual_review'
+				  AND NOT (
 				    existing.state='succeeded'
 				    AND (
 				        existing.verify_state='ok'
@@ -274,7 +271,7 @@ func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentitie
 				    )
 				)`,
 				jobID, item.orgID, item.hubID, identityID, item.deliveryItemID, item.warrantyID,
-				fingerprint, item.hubAccountID, source, now)
+				fingerprint, item.hubAccountID, source, now, manualRequested)
 			if err != nil {
 				return inserted, fmt.Errorf("insert credential repush: %w", err)
 			}
@@ -295,14 +292,7 @@ func (repository *CustomerRepository) ProcessCredentialRepushRound(ctx context.C
 	}
 	now = now.UTC()
 	if !customerHubLiveAllowed() {
-		_, err := repository.database.pool.Exec(ctx, `
-			UPDATE customer_hub_credential_repush
-			SET state='deferred', lease_until=NULL, lease_token=NULL, updated_at=$1,
-			    last_error='live hub push gate disabled',
-			    next_attempt_at=$1
-			WHERE state IN ('queued', 'retryable', 'applying')
-			  AND (lease_until IS NULL OR lease_until <= $1)`, now)
-		return 0, err
+		return 0, repository.deferCredentialRepushGlobalGate(ctx, now)
 	}
 	if client == nil {
 		client = &http.Client{Timeout: credentialRepushHTTPClientTO}
@@ -326,6 +316,46 @@ func (repository *CustomerRepository) processCredentialRepushApplies(ctx context
 	if err != nil || len(jobs) == 0 {
 		return 0, err
 	}
+	return repository.runClaimedCredentialRepushJobs(ctx, jobs, now, client)
+}
+
+func (repository *CustomerRepository) processManualCredentialRepushIdentities(
+	ctx context.Context,
+	now time.Time,
+	client *http.Client,
+	identityIDs []string,
+) (int, error) {
+	if len(identityIDs) == 0 {
+		return 0, nil
+	}
+	now = now.UTC()
+	if !customerHubLiveAllowed() {
+		return 0, repository.deferCredentialRepushGlobalGate(ctx, now)
+	}
+	if client == nil {
+		client = &http.Client{Timeout: credentialRepushHTTPClientTO}
+	}
+	if err := repository.deferIneligibleCredentialRepushJobs(ctx, now); err != nil {
+		return 0, err
+	}
+	if err := repository.skipStaleCredentialRepushJobs(ctx, now); err != nil {
+		return 0, err
+	}
+	jobs, err := repository.claimCredentialRepushJobsForIdentities(
+		ctx, now, credentialRepushClaimLimit, identityIDs, true,
+	)
+	if err != nil || len(jobs) == 0 {
+		return 0, err
+	}
+	return repository.runClaimedCredentialRepushJobs(ctx, jobs, now, client)
+}
+
+func (repository *CustomerRepository) runClaimedCredentialRepushJobs(
+	ctx context.Context,
+	jobs []credentialRepushJob,
+	now time.Time,
+	client *http.Client,
+) (int, error) {
 	byHub := map[string][]credentialRepushJob{}
 	for _, job := range jobs {
 		byHub[job.HubID] = append(byHub[job.HubID], job)
@@ -356,9 +386,20 @@ func (repository *CustomerRepository) processCredentialRepushApplies(ctx context
 	return processed, firstErr
 }
 
-// deferIneligibleCredentialRepushJobs parks open jobs when the customer turns
-// off live push / auto-repush (or hub live flag) so claim-time policy stays
-// consistent with auto-replenish and queued work cannot push after disable.
+func (repository *CustomerRepository) deferCredentialRepushGlobalGate(ctx context.Context, now time.Time) error {
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_hub_credential_repush
+		SET state='deferred', lease_until=NULL, lease_token=NULL, updated_at=$1,
+		    last_error='live hub push gate disabled',
+		    next_attempt_at=$1
+		WHERE state IN ('queued', 'retryable', 'applying')
+		  AND (lease_until IS NULL OR lease_until <= $1)`, now.UTC())
+	return err
+}
+
+// deferIneligibleCredentialRepushJobs parks open jobs when live execution is
+// disabled. A manual request bypasses only the auto-repush preference; global,
+// hub, auto-push, execution-mode, and workspace gates still apply.
 func (repository *CustomerRepository) deferIneligibleCredentialRepushJobs(ctx context.Context, now time.Time) error {
 	_, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_hub_credential_repush job
@@ -378,9 +419,9 @@ func (repository *CustomerRepository) deferIneligibleCredentialRepushJobs(ctx co
 		        OR NOT EXISTS (
 		            SELECT 1
 		            FROM customer_auto_replenish_settings settings
-		            WHERE settings.organization_id = job.organization_id
-		              AND settings.auto_push_enabled = TRUE
-		              AND settings.auto_repush_on_credential_update = TRUE
+			            WHERE settings.organization_id = job.organization_id
+			              AND settings.auto_push_enabled = TRUE
+			              AND (job.manual_requested OR settings.auto_repush_on_credential_update = TRUE)
 		              AND settings.execution_mode = 'live'
 		              AND settings.hub_connection_id = job.hub_id
 		        )
@@ -426,6 +467,16 @@ func (repository *CustomerRepository) skipStaleCredentialRepushJobs(ctx context.
 }
 
 func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Context, now time.Time, limit int) ([]credentialRepushJob, error) {
+	return repository.claimCredentialRepushJobsForIdentities(ctx, now, limit, []string{}, false)
+}
+
+func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
+	ctx context.Context,
+	now time.Time,
+	limit int,
+	identityIDs []string,
+	manualOnly bool,
+) ([]credentialRepushJob, error) {
 	if limit < 1 {
 		limit = credentialRepushClaimLimit
 	}
@@ -491,9 +542,11 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		  AND (job.lease_until IS NULL OR job.lease_until <= $1)
 		  AND hub.live_push_enabled = TRUE
 		  AND settings.auto_push_enabled = TRUE
-		  AND settings.auto_repush_on_credential_update = TRUE
+		  AND (job.manual_requested OR settings.auto_repush_on_credential_update = TRUE)
 		  AND settings.execution_mode = 'live'
 		  AND settings.hub_connection_id = job.hub_id
+		  AND (cardinality($3::uuid[]) = 0 OR job.identity_id = ANY($3::uuid[]))
+		  AND (NOT $4::boolean OR job.manual_requested = TRUE)
 		  AND identity.current_fingerprint = job.fingerprint
 		  AND NOT EXISTS (
 			SELECT 1 FROM chatgpt_workspace_kill killed
@@ -507,7 +560,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		  )
 		ORDER BY job.next_attempt_at, job.created_at
 		LIMIT $2
-		FOR UPDATE OF job SKIP LOCKED`, now, limit)
+		FOR UPDATE OF job SKIP LOCKED`, now, limit, identityIDs, manualOnly)
 	if err != nil {
 		return nil, fmt.Errorf("claim credential repush jobs: %w", err)
 	}
@@ -1353,14 +1406,21 @@ func (repository *CustomerRepository) commitCredentialRepushSuccess(
 	if strings.TrimSpace(job.WarrantyID) != "" {
 		tag, err := tx.Exec(ctx, `
 			UPDATE customer_delivery_warranties warranty
-			SET state='healthy',
+			SET state=CASE
+			        WHEN warranty.state='expired' OR warranty.warranty_expires_at <= $4 THEN 'expired'
+			        ELSE 'healthy'
+			    END,
 			    hub_account_id=COALESCE(NULLIF($3,''), hub_account_id),
 			    current_credential_fingerprint=$2,
 			    last_error='',
 			    last_http_status=200,
 			    last_checked_at=$4,
-			    next_check_at=$5,
+			    next_check_at=CASE
+			        WHEN warranty.state='expired' OR warranty.warranty_expires_at <= $4 THEN warranty.next_check_at
+			        ELSE $5
+			    END,
 			    lease_until=NULL,
+			    lease_token=NULL,
 			    consecutive_unauthorized=0,
 			    updated_at=$4,
 			    version=version+1

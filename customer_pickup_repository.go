@@ -37,26 +37,27 @@ type CustomerPickupInventory struct {
 }
 
 type CustomerPickupOrder struct {
-	InternalID           string                   `json:"-"`
-	PublicID             string                   `json:"order_id"`
-	ProductCode          string                   `json:"product"`
-	ProductName          string                   `json:"product_name"`
-	Quantity             int                      `json:"quantity"`
-	QuotedTotalFen       int64                    `json:"quoted_total_fen"`
-	ChargedFen           int64                    `json:"charged_fen,omitempty"`
-	ReleasedFen          int64                    `json:"released_fen,omitempty"`
-	State                string                   `json:"state"`
-	RequestedBy          string                   `json:"-"`
-	CreatedAt            time.Time                `json:"created_at"`
-	ReservationExpiresAt time.Time                `json:"reservation_expires_at"`
-	CompletedAt          *time.Time               `json:"completed_at,omitempty"`
-	HubPushState         string                   `json:"hub_push_state,omitempty"`
-	Source               string                   `json:"source,omitempty"`
-	DeliveredQuantity    int                      `json:"delivered_quantity,omitempty"`
-	OutstandingQuantity  int                      `json:"outstanding_quantity,omitempty"`
-	ExpiryBucketStart    *time.Time               `json:"expiry_bucket_start,omitempty"`
-	HubPushSummaries     []CustomerHubPushSummary `json:"hub_push_summaries"`
-	AftercareSummary     CustomerAftercareSummary `json:"aftercare_summary"`
+	InternalID           string                    `json:"-"`
+	PublicID             string                    `json:"order_id"`
+	ProductCode          string                    `json:"product"`
+	ProductName          string                    `json:"product_name"`
+	Quantity             int                       `json:"quantity"`
+	QuotedTotalFen       int64                     `json:"quoted_total_fen"`
+	ChargedFen           int64                     `json:"charged_fen,omitempty"`
+	ReleasedFen          int64                     `json:"released_fen,omitempty"`
+	State                string                    `json:"state"`
+	RequestedBy          string                    `json:"-"`
+	CreatedAt            time.Time                 `json:"created_at"`
+	ReservationExpiresAt time.Time                 `json:"reservation_expires_at"`
+	CompletedAt          *time.Time                `json:"completed_at,omitempty"`
+	HubPushState         string                    `json:"hub_push_state,omitempty"`
+	Source               string                    `json:"source,omitempty"`
+	DeliveredQuantity    int                       `json:"delivered_quantity,omitempty"`
+	OutstandingQuantity  int                       `json:"outstanding_quantity,omitempty"`
+	ExpiryBucketStart    *time.Time                `json:"expiry_bucket_start,omitempty"`
+	HubPushSummaries     []CustomerHubPushSummary  `json:"hub_push_summaries"`
+	AftercareSummary     CustomerAftercareSummary  `json:"aftercare_summary"`
+	AftercareTargets     []CustomerAftercareTarget `json:"aftercare_targets"`
 }
 
 func (repository *CustomerRepository) PickupInventory(ctx context.Context, productCode string, quantity int, now time.Time) (CustomerPickupInventory, error) {

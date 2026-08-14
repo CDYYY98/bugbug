@@ -129,3 +129,20 @@ func TestDeliveryWarrantyHubAccountReferenceSeparatesSub2AndCPA(t *testing.T) {
 		})
 	}
 }
+
+func TestMatchDeliveryWarrantyAccountFallsBackFromWrongStoredID(t *testing.T) {
+	account, err := matchDeliveryWarrantyAccount(t.Context(), &CustomerHubHTTPAdapter{}, []CustomerHubAccountHealth{
+		{ID: 41, Email: "other@example.test", WorkspaceID: "workspace-other"},
+		{ID: 99, Email: "wanted@example.test", WorkspaceID: "workspace-wanted"},
+	}, deliveryWarrantyRecord{
+		HubAccountID: "41",
+		Email:        "wanted@example.test",
+		WorkspaceID:  "workspace-wanted",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account.ID != 99 {
+		t.Fatalf("account id=%d want 99", account.ID)
+	}
+}

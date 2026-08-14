@@ -457,7 +457,7 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 	}
 	enqueued := 0
 	if !credentialRepushEnvDisabled() && len(updatedIdentities) > 0 {
-		enqueued, err = repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, updatedIdentities, batchID, now)
+		enqueued, err = repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, updatedIdentities, batchID, now, false)
 		if err != nil {
 			return fmt.Errorf("enqueue credential repush in shard finalise: %w", err)
 		}

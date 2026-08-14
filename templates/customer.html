@@ -309,7 +309,7 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
     <div class="section-head"><div class="section-title"><span class="ico"><svg class="ui-icon" aria-hidden="true"><use href="#i-package"></use></svg></span><div><h2>预定提货</h2><p class="sub">锁款后进入补货队列，库存到位自动发货</p></div></div><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="hint">可用 <b id="pickup-available">¥0.00</b></span><button class="ghost help-open" type="button" data-help="pickup">本页说明</button></div></div>
     <div class="notice"><b>先锁款，补货后自动发货</b><p class="hint" id="pickup-billing-note">商品各自配置基准价格与计费时长。下单后冻结锁款金额并显示等待截止时间；库存到位后系统自动发货，再按每个账号交付时的实际剩余有效秒数比例结算，未使用的锁款自动退回余额。</p></div>
     <div id="shelf-panel" style="margin-top:16px">
-      <div class="section-title" style="margin-bottom:8px"><div><h3 style="margin:0;font-size:16px">货架档位</h3><p class="sub" style="margin:4px 0 0">仅展示剩余 ≥10 分钟的档位；标注发车时间与剩余时长</p></div></div>
+      <div class="section-title" style="margin-bottom:8px"><div><h3 style="margin:0;font-size:16px">货架档位</h3><p class="sub" style="margin:4px 0 0">仅展示剩余 ≥10 分钟的档位；发车时间为北京时间</p></div></div>
       <div id="shelf-buckets" class="quote-metrics"></div>
       <p class="hint" id="shelf-selected">未选档：可下新鲜预定（有多少发多少）</p>
     </div>
@@ -573,7 +573,7 @@ const api=async(path,options={})=>{let res;try{res=await fetch(path,{credentials
 
 let selectedShelfBucket=null;let shelfTimer=null;
 function stopShelfPoll(){if(shelfTimer){clearInterval(shelfTimer);shelfTimer=null}}
-function formatBucket(ts){try{return new Date(ts).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}catch(_){return String(ts)}}
+function formatBucket(ts){try{return new Date(ts).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}catch(_){return String(ts)}}
 function remainClock(seconds){const total=Math.max(0,Math.round(Number(seconds)||0));return `${Math.floor(total/60)}min ${total%60}s`}
 function remainClockRange(minimum,maximum){const low=Math.max(0,Number(minimum)||0),high=Math.max(0,Number(maximum)||0);const a=remainClock(Math.min(low,high)),b=remainClock(Math.max(low,high));return a===b?a:`${a} – ${b}`}
 function shelfDepartureLabel(bucket){return formatBucket(bucket?.departure_at||bucket?.bucket_start)}

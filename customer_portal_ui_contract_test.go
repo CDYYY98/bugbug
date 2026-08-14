@@ -143,6 +143,8 @@ func TestCustomerPortalModuleHelpFirstVisit(t *testing.T) {
 		`查看说明`,
 		`发车时间`,
 		`function remainClock`,
+		`timeZone:'Asia/Shanghai'`,
+		`发车时间为北京时间`,
 		`id="reset-form"`,
 		`id="show-reset"`,
 	} {

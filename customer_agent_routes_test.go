@@ -68,8 +68,9 @@ func TestLegacyAgentRateProtocolRequiresUpgrade(t *testing.T) {
 	}
 }
 
-func TestCustomerAgentChildrenResponseIncludesOnlySelfInviteMeta(t *testing.T) {
+func TestCustomerAgentChildrenResponseIncludesOnlySelfPortalMeta(t *testing.T) {
 	rate := 1.4
+	parentAgentName := "直属代理"
 	response := CustomerAgentChildrenResponse{
 		Children: []AgentChildSummary{{
 			OrganizationPublic: "org_child",
@@ -81,6 +82,7 @@ func TestCustomerAgentChildrenResponseIncludesOnlySelfInviteMeta(t *testing.T) {
 			IsTopAgent:        true,
 			InviteCode:        "INV-SELF",
 			InviteDefaultRate: &rate,
+			ParentAgentName:   &parentAgentName,
 		},
 	}
 	payload, err := json.Marshal(response)
@@ -94,6 +96,9 @@ func TestCustomerAgentChildrenResponseIncludesOnlySelfInviteMeta(t *testing.T) {
 	if body["invite_code"] != "INV-SELF" || body["invite_default_rate"] != 1.4 {
 		t.Fatalf("self invite metadata missing: %s", payload)
 	}
+	if body["parent_agent_name"] != parentAgentName {
+		t.Fatalf("parent agent name missing from response root: %s", payload)
+	}
 	children, ok := body["children"].([]any)
 	if !ok || len(children) != 1 {
 		t.Fatalf("children = %#v", body["children"])
@@ -105,8 +110,26 @@ func TestCustomerAgentChildrenResponseIncludesOnlySelfInviteMeta(t *testing.T) {
 	if _, exposed := child["invite_code"]; exposed {
 		t.Fatalf("child invite code leaked in response: %s", payload)
 	}
+	if _, exposed := child["parent_agent_name"]; exposed {
+		t.Fatalf("parent agent name leaked into child item: %s", payload)
+	}
 	if strings.Count(string(payload), `"invite_code"`) != 1 {
 		t.Fatalf("invite_code must appear only at self-response root: %s", payload)
+	}
+	if strings.Count(string(payload), `"parent_agent_name"`) != 1 {
+		t.Fatalf("parent_agent_name must appear only at response root: %s", payload)
+	}
+
+	rootPayload, err := json.Marshal(CustomerAgentChildrenResponse{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rootBody map[string]any
+	if err := json.Unmarshal(rootPayload, &rootBody); err != nil {
+		t.Fatal(err)
+	}
+	if value, exists := rootBody["parent_agent_name"]; !exists || value != nil {
+		t.Fatalf("root organization parent_agent_name must be explicit null: %s", rootPayload)
 	}
 }
 

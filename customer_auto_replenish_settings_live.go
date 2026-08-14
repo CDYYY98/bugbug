@@ -270,7 +270,7 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 }
 
 func autoReplenishExecutionNote(settings CustomerAutoReplenishSettings) string {
-	modeHint := "定时触发：按间隔分钟补指定数量。"
+	modeHint := "定时触发：从开车时刻起按硬间隔补指定数量；到点释放未完成采购，已交付继续异步推送。"
 	switch settings.TriggerMode {
 	case autoReplenishTriggerWatermark:
 		modeHint = "水位补齐：可用账号跌破触发水位时补到目标水位。"

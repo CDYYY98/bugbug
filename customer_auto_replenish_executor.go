@@ -285,6 +285,254 @@ func nextFixedAutoReplenishSchedule(anchor time.Time, intervalMinutes int, now t
 	return next
 }
 
+type dueScheduleCycleRelease struct {
+	Principal      CustomerPrincipal
+	NextScheduleAt time.Time
+	PickupOrderID  string
+	HasOpenRun     bool
+}
+
+// releaseDueAutoReplenishScheduleCycles turns a due schedule cycle into a fresh
+// task. Lock order is split across short transactions: settings (discover) →
+// pickup/hold (cancel outstanding) → run then settings (complete procurement)
+// → settings (roll remaining to schedule_quantity). Never settings→run,
+// settings→pickup, or workspace/pickup_push advisory.
+func (repository *CustomerRepository) releaseDueAutoReplenishScheduleCycles(ctx context.Context, now time.Time, limit int) (int, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return 0, nil
+	}
+	if limit < 1 || limit > autoReplenishBatchLimit {
+		limit = autoReplenishBatchLimit
+	}
+	due, err := repository.claimDueScheduleCycleReleases(ctx, now, limit)
+	if err != nil {
+		return 0, err
+	}
+	released := 0
+	var releaseErrors []error
+	for _, item := range due {
+		if err := repository.releaseDueScheduleCycleProcurement(ctx, item, now); err != nil {
+			releaseErrors = append(releaseErrors, fmt.Errorf("release schedule procurement %s: %w", item.Principal.OrganizationID, err))
+			continue
+		}
+		rolled, err := repository.rollDueAutoReplenishScheduleCycle(ctx, item.Principal.OrganizationID, item.NextScheduleAt, now)
+		if err != nil {
+			releaseErrors = append(releaseErrors, fmt.Errorf("roll schedule cycle %s: %w", item.Principal.OrganizationID, err))
+			continue
+		}
+		if rolled {
+			released++
+		}
+	}
+	return released, errors.Join(releaseErrors...)
+}
+
+func (repository *CustomerRepository) claimDueScheduleCycleReleases(ctx context.Context, now time.Time, limit int) ([]dueScheduleCycleRelease, error) {
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT organization.id, organization.public_id, organization.display_name,
+		       user_account.id, user_account.login_normalized, user_account.email_normalized,
+		       user_account.display_name, user_account.role_code,
+		       settings.next_schedule_at,
+		       COALESCE(open_run.pickup_order_public_id, ''),
+		       open_run.id IS NOT NULL
+		FROM customer_auto_replenish_settings settings
+		JOIN customer_organizations organization ON organization.id = settings.organization_id
+		JOIN LATERAL (
+			SELECT * FROM customer_users
+			WHERE organization_id = settings.organization_id AND status = 'active'
+			ORDER BY created_at, id LIMIT 1
+		) user_account ON TRUE
+		LEFT JOIN customer_auto_replenish_runs open_run
+		  ON open_run.organization_id = settings.organization_id
+		 AND open_run.procurement_completed_at IS NULL
+		WHERE settings.enabled = TRUE
+		  AND settings.execution_mode = 'live'
+		  AND settings.replenish_on_schedule = TRUE
+		  AND organization.status = 'active'
+		  AND settings.policy_state IS DISTINCT FROM 'manual_review'
+		  AND settings.next_schedule_at IS NOT NULL
+		  AND settings.next_schedule_at <= $1
+		  AND (
+		    settings.schedule_remaining_quantity > 0
+		    OR open_run.id IS NOT NULL
+		  )
+		ORDER BY settings.next_schedule_at NULLS FIRST, settings.organization_id
+		FOR UPDATE OF settings SKIP LOCKED
+		LIMIT $2`, now, limit)
+	if err != nil {
+		return nil, fmt.Errorf("claim due schedule cycle releases: %w", err)
+	}
+	items := make([]dueScheduleCycleRelease, 0, limit)
+	for rows.Next() {
+		var item dueScheduleCycleRelease
+		principal := &item.Principal
+		if err := rows.Scan(
+			&principal.OrganizationID, &principal.OrganizationPublic, &principal.OrganizationName,
+			&principal.UserID, &principal.Account, &principal.Email, &principal.DisplayName, &principal.Role,
+			&item.NextScheduleAt, &item.PickupOrderID, &item.HasOpenRun,
+		); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (repository *CustomerRepository) releaseDueScheduleCycleProcurement(ctx context.Context, item dueScheduleCycleRelease, now time.Time) error {
+	if item.PickupOrderID != "" {
+		if _, err := repository.CancelPickupOrder(ctx, item.Principal, item.PickupOrderID, now); err != nil {
+			return err
+		}
+	}
+	if !item.HasOpenRun && item.PickupOrderID == "" {
+		return nil
+	}
+	return repository.completeOpenAutoReplenishProcurement(ctx, item.Principal)
+}
+
+func (repository *CustomerRepository) completeOpenAutoReplenishProcurement(ctx context.Context, principal CustomerPrincipal) error {
+	run, ok, err := repository.loadOpenAutoReplenishProcurementRun(ctx, principal)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if run.PickupOrderID == "" {
+		return repository.closeUnstartedAutoReplenishRunAtDeadline(ctx, run)
+	}
+	order, err := repository.PickupOrder(ctx, principal, run.PickupOrderID)
+	if err != nil {
+		return err
+	}
+	_, err = repository.completeAutoReplenishProcurement(ctx, run, order)
+	return err
+}
+
+func (repository *CustomerRepository) loadOpenAutoReplenishProcurementRun(ctx context.Context, principal CustomerPrincipal) (CustomerAutoReplenishRun, bool, error) {
+	var run CustomerAutoReplenishRun
+	run.Principal = principal
+	err := repository.database.pool.QueryRow(ctx, `
+		SELECT run.id, run.public_id, hub.public_id, run.product_code,
+		       COALESCE(run.pickup_order_public_id, ''), run.run_version, run.settings_version,
+		       run.requested_quantity, run.auto_push_enabled, run.schedule_cycle_started_at,
+		       run.max_budget_fen
+		FROM customer_auto_replenish_runs run
+		JOIN customer_hub_connections hub ON hub.id = run.hub_connection_id
+		WHERE run.organization_id=$1
+		  AND run.procurement_completed_at IS NULL
+		ORDER BY run.created_at
+		LIMIT 1`, principal.OrganizationID).Scan(
+		&run.InternalID, &run.PublicID, &run.HubID, &run.ProductCode,
+		&run.PickupOrderID, &run.RunVersion, &run.SettingsVersion,
+		&run.RequestedQuantity, &run.AutoPush, &run.ScheduleCycleStartedAt,
+		&run.MaxBudgetFen,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CustomerAutoReplenishRun{}, false, nil
+	}
+	if err != nil {
+		return CustomerAutoReplenishRun{}, false, err
+	}
+	return run, true, nil
+}
+
+func (repository *CustomerRepository) closeUnstartedAutoReplenishRunAtDeadline(ctx context.Context, run CustomerAutoReplenishRun) error {
+	persistCtx, cancel := autoReplenishPersistContext(ctx)
+	defer cancel()
+	_, err := repository.database.pool.Exec(persistCtx, `
+		UPDATE customer_auto_replenish_runs
+		SET state='cancelled', next_attempt_at=NULL,
+		    last_error='schedule cycle released at deadline',
+		    completed_at=clock_timestamp(), procurement_completed_at=clock_timestamp(),
+		    delivered_quantity=0, updated_at=clock_timestamp(),
+		    run_version=run_version+1
+		WHERE id=$1 AND organization_id=$2
+		  AND pickup_order_public_id IS NULL
+		  AND procurement_completed_at IS NULL
+		  AND completed_at IS NULL`,
+		run.InternalID, run.Principal.OrganizationID)
+	return err
+}
+
+func (repository *CustomerRepository) rollDueAutoReplenishScheduleCycle(ctx context.Context, organizationID string, discoveredNext, now time.Time) (bool, error) {
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var intervalMinutes, quantity int
+	var nextScheduleAt time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT settings.schedule_interval_minutes, settings.schedule_quantity, settings.next_schedule_at
+		FROM customer_auto_replenish_settings settings
+		WHERE settings.organization_id=$1
+		  AND settings.enabled=TRUE
+		  AND settings.execution_mode='live'
+		  AND settings.replenish_on_schedule=TRUE
+		  AND settings.next_schedule_at IS NOT DISTINCT FROM $2
+		  AND settings.next_schedule_at <= $3
+		  AND NOT EXISTS (
+		    SELECT 1 FROM customer_auto_replenish_runs open_run
+		    WHERE open_run.organization_id=settings.organization_id
+		      AND open_run.procurement_completed_at IS NULL
+		  )
+		FOR UPDATE OF settings`,
+		organizationID, discoveredNext, now,
+	).Scan(&intervalMinutes, &quantity, &nextScheduleAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, tx.Commit(ctx)
+	}
+	if err != nil {
+		return false, err
+	}
+	started := nextScheduleAt.UTC()
+	next := nextFixedAutoReplenishSchedule(started, intervalMinutes, now)
+	command, err := tx.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET schedule_remaining_quantity=$2,
+		    schedule_cycle_started_at=$3,
+		    next_schedule_at=$4,
+		    next_evaluation_at=$5,
+		    last_execution_at=statement_timestamp(),
+		    last_trigger_reason='schedule_cycle_released',
+		    policy_state='monitoring',
+		    last_error='',
+		    updated_at=clock_timestamp(),
+		    version=version+1
+		WHERE organization_id=$1
+		  AND next_schedule_at IS NOT DISTINCT FROM $6
+		  AND replenish_on_schedule=TRUE
+		  AND NOT EXISTS (
+		    SELECT 1 FROM customer_auto_replenish_runs open_run
+		    WHERE open_run.organization_id=$1
+		      AND open_run.procurement_completed_at IS NULL
+		  )`,
+		organizationID, quantity, started, next, now, discoveredNext,
+	)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return command.RowsAffected() == 1, nil
+}
+
 // ProcessAutoReplenishRound first evaluates due live policies and then advances
 // claimed runs. Every order uses a run-derived idempotency key. External Hub
 // calls happen only after the short claim transaction has committed.
@@ -309,11 +557,15 @@ func (repository *CustomerRepository) ProcessAutoReplenishRound(ctx context.Cont
 	if err := repository.healStaleAutoReplenishManualReview(ctx, now); err != nil {
 		processErrors = append(processErrors, err)
 	}
+	released, releaseErr := repository.releaseDueAutoReplenishScheduleCycles(ctx, now, limit)
+	if releaseErr != nil {
+		processErrors = append(processErrors, releaseErr)
+	}
 	policies, err := repository.claimDueAutoReplenishPolicies(ctx, now, limit)
 	if err != nil {
 		return 0, errors.Join(append(processErrors, err)...)
 	}
-	progressed := 0
+	progressed := released
 	for _, policy := range policies {
 		created, evalErr := repository.evaluateLiveAutoReplenishPolicy(ctx, policy, now, client)
 		if evalErr != nil {
@@ -1209,17 +1461,19 @@ func (repository *CustomerRepository) completeAutoReplenishProcurement(
 		return run, err
 	}
 	defer func() { _ = tx.Rollback(persistCtx) }()
-	var currentVersion int64
+	var currentVersion, settingsVersion int64
 	if err := tx.QueryRow(persistCtx, `
-		SELECT run_version
+		SELECT run_version, settings_version
 		FROM customer_auto_replenish_runs
 		WHERE id=$1
-		FOR UPDATE`, run.InternalID).Scan(&currentVersion); err != nil {
+		FOR UPDATE`, run.InternalID).Scan(&currentVersion, &settingsVersion); err != nil {
 		return run, err
 	}
-	if currentVersion != run.RunVersion {
-		return run, ErrAutoReplenishLeaseLost
-	}
+	// Adopt the locked generation so deadline release does not depend on a
+	// push worker's stale run_version. The procurement_completed_at CAS below
+	// still makes completion exactly-once.
+	run.RunVersion = currentVersion
+	run.SettingsVersion = settingsVersion
 	currentSettings, err := repository.autoReplenishRunConfigCurrent(persistCtx, tx, run)
 	if err != nil {
 		return run, err

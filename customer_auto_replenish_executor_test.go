@@ -156,6 +156,9 @@ func TestNormalizeAutoReplenishScheduleModeSkipsWatermarkGap(t *testing.T) {
 	if saved.ReplenishLimit != 800 || saved.ScheduleQuantity != 800 {
 		t.Fatalf("quantity = limit=%d schedule=%d, want 800/800", saved.ReplenishLimit, saved.ScheduleQuantity)
 	}
+	if !strings.Contains(saved.ExecutionNote, "硬间隔") || !strings.Contains(saved.ExecutionNote, "到点释放未完成采购") {
+		t.Fatalf("schedule execution note = %q, want hard-clock copy", saved.ExecutionNote)
+	}
 }
 
 func TestNormalizeAutoReplenishWatermarkModeRequiresTargetAboveLow(t *testing.T) {
@@ -405,6 +408,36 @@ func TestCancelledPushRestoresScheduleDeficit(t *testing.T) {
 				!strings.Contains(text, "AND NOT EXISTS (")) {
 			t.Fatal("workspace kill must keep mixed-order push runs alive")
 		}
+	}
+}
+
+func TestScheduleDeadlineReleaseUsesShortTransactionsAndProcurementCAS(t *testing.T) {
+	source, err := os.ReadFile("customer_auto_replenish_executor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	for _, required := range []string{
+		"func (repository *CustomerRepository) releaseDueAutoReplenishScheduleCycles",
+		"FOR UPDATE OF settings SKIP LOCKED",
+		"schedule_cycle_released",
+		"last_execution_at=statement_timestamp()",
+		"procurement_completed_at IS NULL",
+		"Never settings→run",
+		"Adopt the locked generation",
+		"closeUnstartedAutoReplenishRunAtDeadline",
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("deadline release missing %q", required)
+		}
+	}
+	if !strings.Contains(text, "CancelPickupOrder") {
+		t.Fatal("deadline release must cancel outstanding pickup without holding settings")
+	}
+	releaseAt := strings.Index(text, "releaseDueAutoReplenishScheduleCycles(ctx, now, limit)")
+	claimAt := strings.Index(text, "claimDueAutoReplenishPolicies(ctx, now, limit)")
+	if releaseAt < 0 || claimAt < 0 || releaseAt > claimAt {
+		t.Fatal("deadline release must run before claiming due policies")
 	}
 }
 

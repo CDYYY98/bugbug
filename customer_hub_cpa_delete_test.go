@@ -243,21 +243,30 @@ func TestCpaWorkspaceShortIDMatchesFilename(t *testing.T) {
 		wantShort string
 		wantFile  string
 	}{
-		{"857b84f8-da4a-400e-b5da-4c6b50461a5a", "a@b.com", "857b84f8", "a@b.com.857b84f8.json"},
-		{"workspace-one", "a@b.com", "workspace", "a@b.com.workspace.json"},
-		{"abcdefghijklmnop", "a@b.com", "abcdefghijklmnop", "a@b.com.abcdefghijklmnop.json"},
+		{"857b84f8-da4a-400e-b5da-4c6b50461a5a", "a@b.com", "857b84f8", "团队套餐--1小时--857b84f8.json"},
+		{"workspace-one", "a@b.com", "workspace", "团队套餐--1小时--workspace.json"},
+		{"abcdefghijklmnop", "a@b.com", "abcdefghijklmnop", "团队套餐--1小时--abcdefghijklmnop.json"},
 	}
 	for _, tc := range cases {
 		if got := cpaWorkspaceShortID(tc.workspace); got != tc.wantShort {
 			t.Fatalf("short(%s)=%q want %q", tc.workspace, got, tc.wantShort)
 		}
-		gotFile := cpaFilename([]byte(`{"email":"`+tc.email+`","account_id":"`+tc.workspace+`"}`), SupplyDeliveryItem{})
+		gotFile := cpaFilename([]byte(`{"email":"`+tc.email+`","account_id":"`+tc.workspace+`"}`), SupplyDeliveryItem{
+			ProductName: "团队套餐", EffectiveSeconds: 3600,
+		})
 		if gotFile != tc.wantFile {
 			t.Fatalf("filename(%s)=%q want %q", tc.workspace, gotFile, tc.wantFile)
 		}
 		if got := cpaWorkspaceShortFromFilename(gotFile); got != tc.wantShort {
 			t.Fatalf("fromFilename(%s)=%q want %q", gotFile, got, tc.wantShort)
 		}
+		legacyFile := tc.email + "." + tc.wantShort + ".json"
+		if got := cpaWorkspaceShortFromFilename(legacyFile); got != tc.wantShort {
+			t.Fatalf("legacy fromFilename(%s)=%q want %q", legacyFile, got, tc.wantShort)
+		}
+	}
+	if got, want := cpaWorkspaceShortFromFilename("套餐--升级版--abc12345.json"), "abc12345"; got != want {
+		t.Fatalf("delimiter fromFilename=%q want %q", got, want)
 	}
 }
 

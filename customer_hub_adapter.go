@@ -489,8 +489,8 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	}
 	// Sub2API applies the requested name when creating an account, but its
 	// update_existing branch only replaces credentials. Explicitly rename an
-	// updated account so the Hub display name stays aligned with email.shortID
-	// (same convention as CPA filenames, without the .json suffix).
+	// updated account so its display name stays aligned with the CPA auth-file
+	// name (without the .json suffix).
 	if outcome.Updated > 0 {
 		if outcome.AccountID <= 0 {
 			return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 updated account response omitted account_id", ErrSupplyOperationUncertain)
@@ -1263,6 +1263,14 @@ func cpaWorkspaceShortFromFilename(name string) string {
 	if name == "" {
 		return ""
 	}
+	// New customer-visible account names are
+	// "product--remaining--workspaceShort". Use the last delimiter so a
+	// product label containing "--" does not confuse workspace accounting.
+	if idx := strings.LastIndex(name, "--"); idx >= 0 && idx+2 < len(name) {
+		return strings.TrimSpace(name[idx+2:])
+	}
+	// Keep historical email.workspaceShort.json files observable for expiry,
+	// disabled-ratio, and 402/deactivated-workspace handling.
 	if idx := strings.LastIndexByte(name, '.'); idx >= 0 && idx+1 < len(name) {
 		return name[idx+1:]
 	}
@@ -1385,40 +1393,45 @@ func extractHubGroups(body []byte) []CustomerHubGroup {
 }
 
 func sub2ImportName(raw json.RawMessage, item SupplyDeliveryItem) string {
-	email := strings.TrimSpace(item.Email)
-	workspaceID := strings.TrimSpace(item.WorkspaceID)
-	var account struct {
-		Name        string `json:"name"`
-		Credentials struct {
-			Email string `json:"email"`
-		} `json:"credentials"`
-	}
-	if err := json.Unmarshal(raw, &account); err == nil {
-		if value := strings.TrimSpace(account.Credentials.Email); value != "" {
-			email = value
-		} else if value := strings.TrimSpace(account.Name); value != "" && strings.Contains(value, "@") {
-			email = value
-		}
-	}
-	return hubEmailShortWorkspaceName(email, workspaceID, item.Ordinal)
+	_ = raw
+	return hubDeliveryAccountName(item)
 }
 
-// hubEmailShortWorkspaceName builds "{email}.{workspaceShortID}" using the same
-// short-ID rule as CPA filenames (segment before the first '-'). Callers that
-// need a file suffix should append ".json" themselves.
-func hubEmailShortWorkspaceName(email, workspaceID string, ordinal int) string {
-	email = strings.TrimSpace(email)
-	if email == "" {
-		email = fmt.Sprintf("item-%04d", ordinal)
+// hubDeliveryAccountName is the customer-visible Hub name shared by Sub2 and
+// CPA: "product--remaining--workspaceShort". EffectiveSeconds is frozen at
+// delivery time so retries and credential repushes keep the same name.
+func hubDeliveryAccountName(item SupplyDeliveryItem) string {
+	productName := sanitizeHubDeliveryNameSegment(item.ProductName)
+	if productName == "" {
+		productName = "商品"
 	}
-	shortID := strings.TrimSpace(workspaceID)
-	if index := strings.Index(shortID, "-"); index > 0 {
-		shortID = shortID[:index]
+	workspaceShort := cpaWorkspaceShortID(item.WorkspaceID)
+	if workspaceShort == "" {
+		workspaceShort = "unknown"
 	}
-	if shortID != "" {
-		return email + "." + shortID
+	return productName + "--" + formatSub2ImportRemaining(hubDeliveryRemainingSeconds(item)) + "--" + workspaceShort
+}
+
+func hubDeliveryRemainingSeconds(item SupplyDeliveryItem) int {
+	seconds := item.EffectiveSeconds
+	if seconds <= 0 && !item.ReferenceAt.IsZero() && item.ExpiresAt.After(item.ReferenceAt) {
+		seconds = int(item.ExpiresAt.Sub(item.ReferenceAt) / time.Second)
 	}
-	return email
+	return seconds
+}
+
+func sanitizeHubDeliveryNameSegment(value string) string {
+	value = strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
+	value = strings.NewReplacer(
+		"/", "-", "\\", "-", "\x00", "",
+		":", "-", "*", "-", "?", "-", "\"", "-",
+		"<", "-", ">", "-", "|", "-",
+	).Replace(value)
+	runes := []rune(value)
+	if len(runes) > 72 {
+		value = string(runes[:72])
+	}
+	return strings.Trim(value, " .-")
 }
 
 func formatSub2ImportRemaining(seconds int) string {
@@ -1462,20 +1475,47 @@ func sub2ImportReference(name string, body []byte) string {
 }
 
 func cpaFilename(raw []byte, item SupplyDeliveryItem) string {
+	if override := trustedCPAFileNameOverride(item.CPAFileNameOverride); override != "" {
+		return override
+	}
 	var file struct {
-		Email     string `json:"email"`
 		AccountID string `json:"account_id"`
 	}
 	_ = json.Unmarshal(raw, &file)
-	email := strings.TrimSpace(file.Email)
-	if email == "" {
-		email = strings.TrimSpace(item.Email)
+	if strings.TrimSpace(item.WorkspaceID) == "" {
+		item.WorkspaceID = strings.TrimSpace(file.AccountID)
 	}
-	workspaceID := strings.TrimSpace(file.AccountID)
-	if workspaceID == "" {
-		workspaceID = strings.TrimSpace(item.WorkspaceID)
+	return hubDeliveryAccountName(item) + ".json"
+}
+
+func trustedCPAFileNameOverride(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || !strings.HasSuffix(strings.ToLower(value), ".json") || strings.ContainsAny(value, "/\\\x00\r\n") {
+		return ""
 	}
-	return hubEmailShortWorkspaceName(email, workspaceID, item.Ordinal) + ".json"
+	return value
+}
+
+// ValidateSupplyImportBatch rejects exact CPA filename collisions before any
+// upload starts. The requested three-part customer name deliberately omits an
+// email, so two seats from the same workspace can otherwise overwrite each
+// other in CPA's file-backed auth store.
+func (adapter *CustomerHubHTTPAdapter) ValidateSupplyImportBatch(items []SupplyDeliveryItem) error {
+	if adapter == nil || !strings.EqualFold(adapter.config.HubType, "cpa") {
+		return nil
+	}
+	seen := make(map[string]string, len(items))
+	for _, item := range items {
+		filename := normalizeCPAAuthFileName(cpaFilename(item.CPAAuthFile, item))
+		if filename == "" {
+			continue
+		}
+		if previousID, exists := seen[filename]; exists && previousID != item.ID {
+			return fmt.Errorf("CPA Hub account name collision: delivery items %q and %q both map to %q", previousID, item.ID, filename)
+		}
+		seen[filename] = item.ID
+	}
+	return nil
 }
 
 func trimHubBody(body []byte, fallback string) string {

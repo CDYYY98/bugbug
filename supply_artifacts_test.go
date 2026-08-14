@@ -177,6 +177,22 @@ func TestRunSupplyImportBatchIsBoundedAndIdempotent(t *testing.T) {
 	}
 }
 
+func TestRunSupplyImportBatchRejectsCPADeliveryNameCollision(t *testing.T) {
+	now := time.Date(2026, time.July, 30, 4, 0, 0, 0, time.UTC)
+	first := supplyFixtureItem("order-collision", "item-1", "identity-1", "first@example.com", 1, now)
+	second := supplyFixtureItem("order-collision", "item-2", "identity-2", "second@example.com", 2, now)
+	for _, item := range []*SupplyDeliveryItem{&first, &second} {
+		item.WorkspaceID = "sameworkspace-1111-2222-3333-444444444444"
+		item.ProductName = "同一套餐"
+		item.EffectiveSeconds = 3600
+	}
+	adapter := &CustomerHubHTTPAdapter{config: CustomerHubAdapterConfig{HubType: "cpa"}}
+	_, err := RunSupplyImportBatch(context.Background(), adapter, "order-collision", []SupplyDeliveryItem{first, second}, 2, func() time.Time { return now })
+	if err == nil || !strings.Contains(err.Error(), "name collision") {
+		t.Fatalf("collision error=%v", err)
+	}
+}
+
 func TestRunSupplyImportBatchKeepsUnknownOutcomeOutOfRetryable(t *testing.T) {
 	now := time.Date(2026, time.July, 30, 4, 0, 0, 0, time.UTC)
 	item := supplyFixtureItem("order-5", "item-1", "identity-1", "first@example.com", 1, now)

@@ -25,6 +25,7 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 			((date_trunc('hour', unit.expires_at AT TIME ZONE 'Asia/Shanghai')
 				+ make_interval(mins => (EXTRACT(MINUTE FROM unit.expires_at AT TIME ZONE 'Asia/Shanghai')::int / 10) * 10)
 			) AT TIME ZONE 'Asia/Shanghai') AS bucket_start,
+			min(unit.effective_from) AS departure_at,
 			count(*)::int AS available,
 			FLOOR(EXTRACT(EPOCH FROM (min(unit.expires_at) - $3)))::int AS min_remain,
 			FLOOR(EXTRACT(EPOCH FROM (max(unit.expires_at) - $3)))::int AS max_remain
@@ -40,9 +41,9 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 	defer rows.Close()
 	out := CustomerShelfSnapshot{ProductCode: productCode, Buckets: make([]CustomerShelfBucket, 0), AsOf: now.UTC()}
 	for rows.Next() {
-		var bucketStart time.Time
+		var bucketStart, departureAt time.Time
 		var available, minRemain, maxRemain int
-		if err := rows.Scan(&bucketStart, &available, &minRemain, &maxRemain); err != nil {
+		if err := rows.Scan(&bucketStart, &departureAt, &available, &minRemain, &maxRemain); err != nil {
 			return CustomerShelfSnapshot{}, err
 		}
 		if minRemain < 0 {
@@ -54,6 +55,7 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 		normalized := expiryBucketStart(bucketStart)
 		out.Buckets = append(out.Buckets, CustomerShelfBucket{
 			BucketStart:             normalized,
+			DepartureAt:             departureAt.In(shelfLocation),
 			Available:               available,
 			MinimumRemainingSeconds: minRemain,
 			MaximumRemainingSeconds: maxRemain,

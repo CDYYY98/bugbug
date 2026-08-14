@@ -120,3 +120,51 @@ func TestCustomerPortalInlineJavaScriptSyntax(t *testing.T) {
 		t.Fatalf("customer inline JavaScript syntax: %v\n%s", err, output)
 	}
 }
+
+func TestCustomerPortalModuleHelpFirstVisit(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`data-tab="help"`,
+		`id="help"`,
+		`id="modal-module-help"`,
+		`本模块说明不再自动弹出`,
+		`MODULE_HELP_STORAGE='bugteam.moduleHelp.v1'`,
+		`function maybeShowModuleHelp`,
+		`function activateCustomerTab`,
+		`localStorage.getItem(MODULE_HELP_STORAGE`,
+		`maybeShowModuleHelp(document.querySelector('.tab.active')?.dataset.tab||'overview')`,
+		`automation:{title:'自动补池'`,
+		`pickup:{title:'预定提货'`,
+		`agent:{title:'代理'`,
+		`data-help="automation"`,
+		`data-help="pickup"`,
+		`恢复自动弹出`,
+		`当前组织费率 / 下级组织费率`,
+		`查看说明`,
+		`发车时间`,
+		`function remainClock`,
+		`id="reset-form"`,
+		`id="show-reset"`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer module help missing %q", fragment)
+		}
+	}
+	for _, banned := range []string{`查看弹窗说明`, `剩余 ${b.minimum_remaining_seconds||0}-${b.maximum_remaining_seconds||0}s`} {
+		if strings.Contains(page, banned) {
+			t.Fatalf("customer page still has stale copy %q", banned)
+		}
+	}
+
+	start := strings.Index(page, "const MODULE_HELP={")
+	end := strings.Index(page, "const MODULE_HELP_ORDER=")
+	if start < 0 || end <= start {
+		t.Fatal("MODULE_HELP block not found")
+	}
+	help := page[start:end]
+	for _, word := range []string{"你", "您", "我的", "我们", "替你", "向你", "自己的", "请立刻", "告知对方"} {
+		if strings.Contains(help, word) {
+			t.Fatalf("MODULE_HELP still uses addressed wording %q", word)
+		}
+	}
+}

@@ -239,10 +239,27 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 
 	hubA := mustCreateCustomerHubStatusTestHub(t, repository, ownerA, "tenant-a", "tenant-a-status-secret", now)
 	hubB := mustCreateCustomerHubStatusTestHub(t, repository, ownerB, "tenant-b", "tenant-b-status-secret", now)
+	loginOnlyHub, err := repository.UpsertHubConnection(ctx, ownerA, CustomerHubUpsertInput{
+		HubType:       "sub2api",
+		Label:         "tenant-a-login-only",
+		BaseURL:       "https://tenant-a-login-only.example.invalid",
+		AdminEmail:    "operator@example.test",
+		AdminPassword: "test-admin-password",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	zero := int64(0)
 	targetA, err := repository.loadCustomerHubStatusTarget(ctx, ownerA, hubA.PublicID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	loginOnlyTarget, err := repository.loadCustomerHubStatusTarget(ctx, ownerA, loginOnlyHub.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loginOnlyTarget.CredentialsConfigured {
+		t.Fatal("Sub2 Hub with only admin login credentials must be eligible for status sampling")
 	}
 	targetB, err := repository.loadCustomerHubStatusTarget(ctx, ownerB, hubB.PublicID)
 	if err != nil {
@@ -264,10 +281,22 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(itemsA) != 1 || itemsA[0].HubID != hubA.PublicID || itemsA[0].State != "healthy" ||
-		itemsA[0].SchedulableAccounts == nil || *itemsA[0].SchedulableAccounts != 0 ||
-		itemsA[0].ConfiguredCapacity == nil || *itemsA[0].ConfiguredCapacity != 0 {
+	var tenantAStatus, loginOnlyStatus *CustomerHubStatus
+	for index := range itemsA {
+		switch itemsA[index].HubID {
+		case hubA.PublicID:
+			tenantAStatus = &itemsA[index]
+		case loginOnlyHub.PublicID:
+			loginOnlyStatus = &itemsA[index]
+		}
+	}
+	if len(itemsA) != 2 || tenantAStatus == nil || tenantAStatus.State != "healthy" ||
+		tenantAStatus.SchedulableAccounts == nil || *tenantAStatus.SchedulableAccounts != 0 ||
+		tenantAStatus.ConfiguredCapacity == nil || *tenantAStatus.ConfiguredCapacity != 0 {
 		t.Fatalf("tenant A statuses=%#v", itemsA)
+	}
+	if loginOnlyStatus == nil || loginOnlyStatus.State == "not_configured" || loginOnlyStatus.ErrorCode == "hub_not_configured" {
+		t.Fatalf("Sub2 Hub with only admin credentials must not be marked unconfigured: %#v", loginOnlyStatus)
 	}
 	if _, err := repository.loadCustomerHubStatusTarget(ctx, ownerA, hubB.PublicID); !errors.Is(err, ErrHubNotFound) {
 		t.Fatalf("tenant A loaded tenant B Hub: %v", err)
@@ -309,6 +338,99 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 	}
 	if !customerHubManager(ownerA) || !customerHubManager(CustomerPrincipal{Role: "customer_operator"}) || customerHubManager(viewer) {
 		t.Fatalf("unexpected Hub role matrix owner=%v operator=%v viewer=%v", customerHubManager(ownerA), customerHubManager(CustomerPrincipal{Role: "customer_operator"}), customerHubManager(viewer))
+	}
+}
+
+func TestCustomerHubStatusRoundSamplesSub2AdminLoginOnlyHub(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	t.Setenv("CODEXFLOW_MASTER_KEY", fmt.Sprintf("%064x", 0))
+	t.Setenv("CODEXFLOW_HUB_LIVE_READ", "1")
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	resetSupplyTestData(t, database)
+	defer func() {
+		resetCustomerTestData(t, database)
+		resetSupplyTestData(t, database)
+	}()
+
+	var logins atomic.Int32
+	var capacityReads atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodPost && request.URL.Path == sub2AdminLoginPath:
+			if request.Header.Get("Authorization") != "" || request.Header.Get("x-api-key") != "" {
+				t.Errorf("Sub2 login inherited management authentication headers")
+			}
+			logins.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"status-round-jwt"}`))
+		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
+			if request.Header.Get("Authorization") != "Bearer status-round-jwt" {
+				t.Errorf("capacity authorization=%q", request.Header.Get("Authorization"))
+			}
+			if request.URL.Query().Get("group") != "917" {
+				t.Errorf("capacity monitor group=%q", request.URL.Query().Get("group"))
+			}
+			capacityReads.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"items":[{"schedulable":true}],"total":1,"pages":1}}`))
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	repository := NewCustomerRepository(database)
+	owner := mustCreateCustomerHubStatusTestCustomer(t, repository, "status-round-admin-login", now)
+	hub, err := repository.UpsertHubConnection(ctx, owner, CustomerHubUpsertInput{
+		HubType: "sub2api", Label: "status-round-admin-login", BaseURL: server.URL,
+		AdminEmail: "operator@example.test", AdminPassword: "test-admin-password", AccountConcurrency: 4,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_hub_connections
+		SET monitor_group_id=$1, monitor_group_name=$2
+		WHERE public_id=$3 AND organization_id=$4`, 917, "codexflow-monitor-status-round", hub.PublicID, owner.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+
+	processed, err := repository.ProcessCustomerHubStatusRound(ctx, now, 10, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if processed != 1 {
+		t.Fatalf("processed=%d want 1", processed)
+	}
+	if got := logins.Load(); got != 1 {
+		t.Fatalf("login calls=%d want 1", got)
+	}
+	if got := capacityReads.Load(); got != 1 {
+		t.Fatalf("capacity reads=%d want 1", got)
+	}
+
+	items, err := repository.ListCustomerHubStatuses(ctx, owner, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].State != "healthy" || items[0].SchedulableAccounts == nil || *items[0].SchedulableAccounts != 1 ||
+		items[0].ConfiguredCapacity == nil || *items[0].ConfiguredCapacity != 4 || items[0].ErrorCode != "" {
+		t.Fatalf("status items=%#v", items)
 	}
 }
 
@@ -369,4 +491,20 @@ func mustCreateCustomerHubStatusTestViewer(t *testing.T, database *SupplyPostgre
 		t.Fatal(err)
 	}
 	return viewer
+}
+
+func TestCustomerHubLiveReadAllowedInheritsLivePushUnlessExplicitlyDisabled(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	t.Setenv("CODEXFLOW_HUB_LIVE_READ", "")
+	if !customerHubLiveReadAllowed() {
+		t.Fatal("live status reads must inherit the enabled live-push gate")
+	}
+	t.Setenv("CODEXFLOW_HUB_LIVE_READ", "0")
+	if customerHubLiveReadAllowed() {
+		t.Fatal("explicit live-read disable must override live push")
+	}
+	t.Setenv("CODEXFLOW_HUB_LIVE_READ", "1")
+	if !customerHubLiveReadAllowed() {
+		t.Fatal("explicit live-read enable must be allowed")
+	}
 }

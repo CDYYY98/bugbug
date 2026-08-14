@@ -173,6 +173,24 @@ func TestNormalizeAutoReplenishWatermarkModeRequiresTargetAboveLow(t *testing.T)
 	}
 }
 
+func TestNormalizeAutoReplenishBothModeKeepsBothTriggers(t *testing.T) {
+	now := time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
+	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", TriggerMode: autoReplenishTriggerBoth,
+		LowWatermark: 2, TargetWatermark: 5, ReplenishLimit: 10,
+		ForecastLeadMinutes: 30, ScheduleIntervalMinutes: 50, ScheduleQuantity: 3,
+		PollIntervalSeconds: 60, ExecutionMode: "live", HubID: "hub_test",
+		LivePush: true, CooldownMinutes: 10, MaxBudgetFen: 5000, PreferFreshQueue: true,
+		FreshWindowMinutes: 20,
+	}, now)
+	if err != nil {
+		t.Fatalf("both trigger mode rejected: %v", err)
+	}
+	if !saved.ReplenishOnSchedule || !saved.ReplenishOnETA || saved.TriggerMode != autoReplenishTriggerBoth {
+		t.Fatalf("both mode flags = schedule=%v eta=%v mode=%q", saved.ReplenishOnSchedule, saved.ReplenishOnETA, saved.TriggerMode)
+	}
+}
+
 func TestAutoReplenishShouldEnterPushOnPartialWaves(t *testing.T) {
 	if !autoReplenishShouldEnterPush(CustomerPickupOrder{State: "partial", DeliveredQuantity: 12}, true) {
 		t.Fatal("partial delivered seats must enter pushing")

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -22,6 +21,7 @@ import (
 const (
 	sub2ImportPath            = "/api/v1/admin/accounts/import/codex-session"
 	sub2ImportContractVersion = "sub2-codex-session-v4"
+	sub2AdminLoginPath        = "/api/v1/auth/login"
 	sub2GroupsPath            = "/api/v1/admin/groups"
 	sub2HealthPath            = "/api/v1/admin/accounts"
 	cpaAuthFilesPath          = "/v0/management/auth-files"
@@ -35,6 +35,8 @@ type CustomerHubAdapterConfig struct {
 	HubType             string
 	BaseURL             string
 	APIKey              string
+	AdminEmail          string
+	AdminPassword       string
 	GroupIDs            []int
 	MonitorGroupID      int
 	MonitorGroupName    string
@@ -71,6 +73,12 @@ type CustomerHubHTTPAdapter struct {
 	config CustomerHubAdapterConfig
 	client *http.Client
 
+	// Sub2's management endpoints use an admin-login JWT rather than the
+	// legacy x-api-key. The token deliberately exists only on this adapter;
+	// it is neither persisted nor included in request/result logging.
+	sub2AuthMu      sync.Mutex
+	sub2AccessToken string
+
 	monitorGroupMu        sync.Mutex
 	monitorGroupAttempted bool
 	monitorGroup          CustomerHubGroup
@@ -104,14 +112,16 @@ func NewCustomerHubHTTPAdapter(config CustomerHubAdapterConfig, client *http.Cli
 	config.HubType = strings.ToLower(strings.TrimSpace(config.HubType))
 	config.BaseURL = strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
 	config.APIKey = strings.TrimSpace(config.APIKey)
+	config.AdminEmail = strings.TrimSpace(strings.ToLower(config.AdminEmail))
+	config.AdminPassword = strings.TrimSpace(config.AdminPassword)
 	if config.HubType != "sub2api" && config.HubType != "cpa" {
 		return nil, ErrCustomerHub
 	}
 	if _, err := normalizeHubBaseURL(config.BaseURL); err != nil {
 		return nil, err
 	}
-	if config.APIKey == "" {
-		return nil, errors.New("hub api key is required for outbound adapter")
+	if config.APIKey == "" && !(config.HubType == "sub2api" && config.AdminEmail != "" && config.AdminPassword != "") {
+		return nil, errors.New("hub api key or sub2 admin credentials are required for outbound adapter")
 	}
 	if config.AccountConcurrency <= 0 {
 		config.AccountConcurrency = 20
@@ -463,11 +473,22 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	if err != nil {
 		return SupplyImportReceipt{}, err
 	}
-	if _, err := adapter.EnsureMonitorGroup(ctx); err != nil {
-		log.Printf("customer hub sub2 monitor group unavailable hub_public_id=%s; continuing account import: %v", strings.TrimSpace(adapter.config.HubID), err)
+	monitorGroup, err := adapter.EnsureMonitorGroup(ctx)
+	if err != nil {
+		// The account POST has not happened yet, so this is retryable instead of
+		// an uncertain import outcome. Sending it without the monitor group would
+		// make watermark accounting silently miss the delivered account.
+		return SupplyImportReceipt{}, retryableSub2MonitorGroupError(err)
+	}
+	if monitorGroup.ID <= 0 || adapter.config.MonitorGroupID != monitorGroup.ID {
+		return SupplyImportReceipt{}, retryableSub2MonitorGroupError(errors.New(errSub2MonitorGroupNotReady))
 	}
 	name := sub2ImportName(raw, operation.Item)
-	payload := BuildSub2ImportPayload(content, name, adapter.effectiveImportGroupIDs(), adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting)
+	groupIDs := adapter.effectiveImportGroupIDs()
+	if !containsHubGroupID(groupIDs, monitorGroup.ID) {
+		return SupplyImportReceipt{}, retryableSub2MonitorGroupError(errors.New(errSub2MonitorGroupNotReady))
+	}
+	payload := BuildSub2ImportPayload(content, name, groupIDs, adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting)
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2ImportPath, payload)
 	if err != nil {
 		return SupplyImportReceipt{}, err
@@ -509,6 +530,25 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 		receipt.AccountID = outcome.AccountID
 	}
 	return receipt, nil
+}
+
+func retryableSub2MonitorGroupError(cause error) error {
+	if cause == nil {
+		return ErrSub2MonitorGroupUnavailable
+	}
+	// Do not wrap the underlying error. In particular, a persistence or
+	// transport implementation must not accidentally classify this as an
+	// uncertain remote account import: no account POST was attempted.
+	return fmt.Errorf("%w: %v", ErrSub2MonitorGroupUnavailable, cause)
+}
+
+func containsHubGroupID(groupIDs []int, want int) bool {
+	for _, groupID := range groupIDs {
+		if groupID == want {
+			return true
+		}
+	}
+	return false
 }
 
 type sub2ImportOutcome struct {
@@ -1296,12 +1336,125 @@ func (adapter *CustomerHubHTTPAdapter) newJSONRequest(ctx context.Context, metho
 		request.Header.Set("Content-Type", "application/json")
 	}
 	if adapter.config.HubType == "sub2api" {
-		request.Header.Set("x-api-key", adapter.config.APIKey)
+		if adapter.usesSub2AdminJWT() {
+			token, err := adapter.sub2AdminAccessToken(ctx, "")
+			if err != nil {
+				return nil, err
+			}
+			request.Header.Set("Authorization", "Bearer "+token)
+		} else {
+			// Older Sub2 deployments accepted an x-api-key for management
+			// endpoints. Preserve that compatibility when no admin credentials
+			// were configured, but prefer the documented JWT flow above.
+			request.Header.Set("x-api-key", adapter.config.APIKey)
+		}
 	} else {
 		request.Header.Set("Authorization", "Bearer "+adapter.config.APIKey)
 		request.Header.Set("X-Management-Key", adapter.config.APIKey)
 	}
 	return request, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) usesSub2AdminJWT() bool {
+	return adapter != nil && adapter.config.HubType == "sub2api" &&
+		strings.TrimSpace(adapter.config.AdminEmail) != "" &&
+		strings.TrimSpace(adapter.config.AdminPassword) != ""
+}
+
+// sub2AdminAccessToken returns an adapter-local JWT. rejectedToken is only
+// supplied after a management request returned 401; it prevents concurrent
+// requests from all re-logging-in after one of them has already refreshed the
+// cache. No token is persisted or exposed through adapter configuration.
+func (adapter *CustomerHubHTTPAdapter) sub2AdminAccessToken(ctx context.Context, rejectedToken string) (string, error) {
+	if !adapter.usesSub2AdminJWT() {
+		return "", errors.New("sub2 admin credentials are not configured")
+	}
+	adapter.sub2AuthMu.Lock()
+	defer adapter.sub2AuthMu.Unlock()
+
+	cached := strings.TrimSpace(adapter.sub2AccessToken)
+	if cached != "" && (rejectedToken == "" || cached != rejectedToken) {
+		return cached, nil
+	}
+	// A 401 proves the cached token is no longer accepted. Clear it before
+	// logging in again so a later call cannot reuse it after a failed refresh.
+	adapter.sub2AccessToken = ""
+	token, err := adapter.loginSub2Admin(ctx)
+	if err != nil {
+		return "", err
+	}
+	adapter.sub2AccessToken = token
+	return token, nil
+}
+
+// loginSub2Admin calls the public Sub2 login endpoint directly. It must not
+// use newJSONRequest: that would attach a management token and recurse.
+func (adapter *CustomerHubHTTPAdapter) loginSub2Admin(ctx context.Context) (string, error) {
+	payload, err := json.Marshal(map[string]string{
+		"email":    adapter.config.AdminEmail,
+		"password": adapter.config.AdminPassword,
+	})
+	if err != nil {
+		return "", errors.New("encode sub2 admin login request")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, adapter.endpoint(sub2AdminLoginPath), bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Content-Type", "application/json")
+
+	response, err := adapter.client.Do(request)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		// Do not include an arbitrary login response body here: some upstream
+		// deployments echo submitted fields in diagnostics.
+		return "", fmt.Errorf("sub2 admin login http_%d", response.StatusCode)
+	}
+	token, err := extractSub2AdminAccessToken(body)
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+func extractSub2AdminAccessToken(body []byte) (string, error) {
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return "", errors.New("sub2 admin login returned invalid json")
+	}
+	if token := findSub2AdminAccessToken(decoded, 0); token != "" {
+		return token, nil
+	}
+	return "", errors.New("sub2 admin login response omitted access token")
+}
+
+func findSub2AdminAccessToken(value any, depth int) string {
+	if depth > 2 {
+		return ""
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return ""
+	}
+	for _, key := range []string{"access_token", "accessToken", "token", "jwt"} {
+		if token, ok := object[key].(string); ok && strings.TrimSpace(token) != "" {
+			return strings.TrimSpace(token)
+		}
+	}
+	for _, key := range []string{"data", "result"} {
+		if token := findSub2AdminAccessToken(object[key], depth+1); token != "" {
+			return token
+		}
+	}
+	return ""
 }
 
 func (adapter *CustomerHubHTTPAdapter) endpoint(pathname string) string {
@@ -1318,12 +1471,59 @@ func (adapter *CustomerHubHTTPAdapter) do(request *http.Request) (*http.Response
 	if err != nil {
 		return nil, nil, err
 	}
+	if adapter.shouldRetrySub2AdminUnauthorized(request, response) {
+		// This is intentionally a single re-login/retry. Closing without reading
+		// the first 401 is safe because its body is discarded and only the final
+		// response is returned to the caller.
+		_ = response.Body.Close()
+		retry, retryErr := adapter.newSub2AdminRetryRequest(request)
+		if retryErr != nil {
+			return nil, nil, retryErr
+		}
+		response, err = adapter.client.Do(retry)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	defer response.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if readErr != nil {
 		return response, nil, readErr
 	}
 	return response, body, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) shouldRetrySub2AdminUnauthorized(request *http.Request, response *http.Response) bool {
+	if !adapter.usesSub2AdminJWT() || request == nil || response == nil || response.StatusCode != http.StatusUnauthorized {
+		return false
+	}
+	authorization := strings.TrimSpace(request.Header.Get("Authorization"))
+	return strings.HasPrefix(strings.ToLower(authorization), "bearer ")
+}
+
+func (adapter *CustomerHubHTTPAdapter) newSub2AdminRetryRequest(request *http.Request) (*http.Request, error) {
+	if request == nil {
+		return nil, errors.New("sub2 retry request is nil")
+	}
+	retry := request.Clone(request.Context())
+	if request.Body != nil {
+		if request.GetBody == nil {
+			return nil, errors.New("sub2 retry request body cannot be replayed")
+		}
+		body, err := request.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		retry.Body = body
+		retry.GetBody = request.GetBody
+	}
+	staleToken := strings.TrimSpace(strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer "))
+	token, err := adapter.sub2AdminAccessToken(request.Context(), staleToken)
+	if err != nil {
+		return nil, err
+	}
+	retry.Header.Set("Authorization", "Bearer "+token)
+	return retry, nil
 }
 
 func extractHubGroups(body []byte) []CustomerHubGroup {

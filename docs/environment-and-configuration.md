@@ -26,7 +26,7 @@
 | `CODEXFLOW_ARTIFACT_KEY_ID` | R2 加解密 | 无 | 密钥版本 id |
 | `CODEXFLOW_ARTIFACT_KEY` | R2 加解密 | 无 | 32-byte key 的 base64/编码材料 |
 | `CODEXFLOW_HUB_LIVE_PUSH` | 客户 Hub 外部写入 | 空（关闭） | 仅值为 `1` 时允许真实 Hub validate/import/propagate；还需客户 Hub 自身 `live_push_enabled=true` |
-| `CODEXFLOW_HUB_LIVE_READ` | 客户 Hub 状态读取 | 空（关闭） | 仅值为 `1` 时启用正式 Hub 的只读状态采样和受控手动刷新；与 `CODEXFLOW_HUB_LIVE_PUSH` 独立，绝不因此打开 Hub 写入 |
+| `CODEXFLOW_HUB_LIVE_READ` | 客户 Hub 状态采样 | 跟随 `CODEXFLOW_HUB_LIVE_PUSH` | `1` 强制启用、`0` 强制关闭；未设置时，实时推送已开启则自动进行只读容量采样 |
 | `CODEXFLOW_TEST_DATABASE_URL` | 仅测试 | 无 | 集成测试；生产勿设 |
 | `CODEXFLOW_SMTP_ENABLED` | 邮箱 OTP/到货信 | 空 | `1` 启用发信 |
 | `CODEXFLOW_SMTP_HOST` | SMTP | 空 | 如 `smtp.resend.com` |
@@ -120,7 +120,7 @@ R2 只改变下载存储方式，不改变 PostgreSQL 结算幂等性。上传�
 - teampro 首供 + 售后使用 `scope=admin + role=operator` 的 Admin API Key，并固定绑定首次供货的 `operator_username`；普通外部供货默认使用 `scope=supplier`。
 - Key 不写入本服务 `.env`；应保存在 teampro 的受控 secret store。轮换顺序为“同绑定新 Key → Probe → 滚动切流 → 撤销旧 Key”，详见 `knowledge/supply-identity-ttl/11-teampro-supply-contract.md`。
 - `CODEXFLOW_HUB_LIVE_PUSH` 默认关闭。只有已授权联调才设为 `1`；关闭时 propagate 返回明确阻断，不得把它当随机重试错误。
-- `CODEXFLOW_HUB_LIVE_READ` 默认关闭。设为 `1` 后，客户门户才会从**已保存且有 API Key 的正式 Hub**读取脱敏状态样本；它不依赖、也不会修改 `CODEXFLOW_HUB_LIVE_PUSH` 或客户的 `live_push_enabled`。状态读取不能替代推送授权。
+- `CODEXFLOW_HUB_LIVE_READ` 未设置时跟随 `CODEXFLOW_HUB_LIVE_PUSH`：已开启实时推送的部署会自动进行只读容量采样；设为 `0` 可显式关闭，设为 `1` 可在不启用推送时单独读取。它绝不因此开启 Hub 写入，状态读取也不能替代推送授权。
 - 应用接受最大 **256 MiB** `application/x-ndjson` upload body（旧 multipart 同步上传已移除）。反向代理建议 `client_max_body_size 258m`、`proxy_request_buffering off`、upload/scan 读写超时至少 120 秒。
 - 若有 CDN/WAF/LB，必须逐层同步 body 和 timeout；生产开启 teampro Live 前先完成 3000 账号 HTTP 验收。
 
@@ -158,18 +158,18 @@ go run . -host 127.0.0.1 -port 8000
 
 ### 5.2 正式 Hub 状态读取
 
-客户控制台的 Hub 监控读取的是已绑定 Hub 的**正式在线采样**，不是本机文件快照。先确保数据库已应用 `047_customer_hub_status.sql`，再在生产进程的 secrets/env 文件中显式开启：
+客户控制台的 Hub 监控读取的是已绑定 Hub 的**正式在线采样**，不是本机文件快照。先确保数据库已应用 `047_customer_hub_status.sql`。若已设置 `CODEXFLOW_HUB_LIVE_PUSH=1`，状态读取会自动启用；只想读取而不启用推送时，显式设置：
 
 ```text
 CODEXFLOW_HUB_LIVE_READ=1
 ```
 
-此开关默认关闭，且与 `CODEXFLOW_HUB_LIVE_PUSH` 完全独立。只为查看状态时保持 `CODEXFLOW_HUB_LIVE_PUSH` 关闭；不得因为启用读取而顺带打开 validate、import 或 propagate 等写入流程。
+设为 `0` 可在已开启实时推送的部署中关闭采样。无论该开关取值如何，都不得因为状态读取而顺带打开 validate、import 或 propagate 等写入流程。
 
 #### 采样与展示语义
 
 - 启用读取后，服务启动时会先执行一轮采样，随后约每 60 秒检查到期的 Hub。多实例通过 PostgreSQL advisory lock 保证同一轮只由一个实例执行；单轮最多处理 50 个目标、最多 4 个并发，单个 Hub 请求最长 15 秒，整轮最长 45 秒。目标较多或 Hub 变慢时，剩余目标会留待后续轮次。
-- 仅已保存且配置了 API Key 的 Hub 会被主动采样。`GET /api/customer/hub-status` 返回当前组织内各 Hub 的已保存样本；`customer_owner` 和 `customer_operator` 可调用 `POST /api/customer/hubs/{hub_id}/status/refresh` 立即更新单个 Hub，同一组织、同一 Hub 最多 4 次/分钟。
+- 仅已保存且配置了可用认证的 Hub 会被主动采样；Sub2 可使用兼容 API Key，或保存的管理员邮箱/密码登录后取得短期 JWT。`GET /api/customer/hub-status` 返回当前组织内各 Hub 的已保存样本；`customer_owner` 和 `customer_operator` 可调用 `POST /api/customer/hubs/{hub_id}/status/refresh` 立即更新单个 Hub，同一组织、同一 Hub 最多 4 次/分钟。
 - 样本中的“可调度账号数”来自 Hub 返回的聚合；“配置并发容量”仅为 `可调度账号数 × 已保存的每账号并发`，是配置推导值，**不是**实时占用并发。明确返回 `0` 才表示无可调度账号；没有可用样本时该值为空，不能当作 `0`。
 - `approximate=true` 或 `degraded` 表示上游只提供近似汇总。健康/降级样本超过 180 秒未更新会显示为 `stale`。OAuth 额度、消耗速率、实时并发占用和连续供给预测没有可靠数据源时必须显示“未提供”，不能填 `$0` 或伪造数值。
 - 失败只暴露固定错误码，例如 `hub_not_configured`、`live_read_disabled`、`monitor_group_required`、`unauthorized`、`forbidden`、`not_found`、`rate_limited`、`timeout`、`protocol_error`、`configuration_error`、`hub_unavailable`；不返回上游响应正文或错误原文。关闭读取开关后，后台不会再向 Hub 发请求；已有样本保留，未采样的已配置 Hub 显示 `disabled` / `live_read_disabled`，手动刷新返回冲突。

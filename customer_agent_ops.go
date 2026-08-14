@@ -201,14 +201,17 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 	}
 	var meta AgentOrganizationPortalMeta
 	var defaultRate sql.NullFloat64
+	var parentAgentName sql.NullString
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT
-			COALESCE(rate::float8, 1),
-			COALESCE(is_top_agent, FALSE),
-			CASE WHEN invite_code_active THEN COALESCE(invite_code, '') ELSE '' END,
-			CASE WHEN invite_code_active THEN invite_default_rate::float8 ELSE NULL END
-		FROM customer_organizations
-		WHERE id=$1`, organizationID).Scan(&meta.Rate, &meta.IsTopAgent, &meta.InviteCode, &defaultRate)
+			COALESCE(child.rate::float8, 1),
+			COALESCE(child.is_top_agent, FALSE),
+			CASE WHEN child.invite_code_active THEN COALESCE(child.invite_code, '') ELSE '' END,
+			CASE WHEN child.invite_code_active THEN child.invite_default_rate::float8 ELSE NULL END,
+			parent.display_name
+		FROM customer_organizations child
+		LEFT JOIN customer_organizations parent ON parent.id = child.parent_organization_id
+		WHERE child.id=$1`, organizationID).Scan(&meta.Rate, &meta.IsTopAgent, &meta.InviteCode, &defaultRate, &parentAgentName)
 	if err != nil {
 		return AgentOrganizationPortalMeta{}, err
 	}
@@ -218,6 +221,10 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 	if defaultRate.Valid {
 		rate := defaultRate.Float64
 		meta.InviteDefaultRate = &rate
+	}
+	if parentAgentName.Valid {
+		name := parentAgentName.String
+		meta.ParentAgentName = &name
 	}
 	return meta, nil
 }

@@ -353,6 +353,7 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
     <div class="section-head"><div class="section-title"><span class="ico"><svg class="ui-icon" aria-hidden="true"><use href="#i-users"></use></svg></span><div><h2>代理管理</h2><p class="sub">管理直属下级：添加用户、调整费率、余额充值。</p></div></div><button class="ghost help-open" type="button" data-help="agent">本页说明</button></div>
     <div class="agent-shell">
       <div class="agent-meta">
+        <span>上级代理 <b id="agent-parent-name">加载中…</b></span><span class="sep" aria-hidden="true"></span>
         <span>当前费率 <b id="agent-rate">—</b></span><span class="sep" aria-hidden="true"></span>
         <span>顶级代理 <b id="agent-top">否</b></span><span class="sep" aria-hidden="true"></span>
         <span>可用余额 <b id="agent-available">¥0.00</b></span><span class="sep" aria-hidden="true"></span>
@@ -847,8 +848,13 @@ function renderAgentChildren(kids){const rows=$('#agent-child-rows');if(!rows)re
   mk('btn-info','修改费率',()=>{$('#agent-rate-child').value=org;$('#agent-rate-target').textContent=`下级：${account} · 当前费率 ${Number(c.rate).toFixed(1)}`;fillRateOptions($('#agent-rate-value'),agentMyRate,Number(c.rate));setInlineError('#agent-rate-error',null);invalidateRatePreview();openAgentModal('#modal-agent-rate')}),
   mk('btn-danger-soft','重置密码',()=>{$('#agent-reset-child').value=org;$('#agent-reset-target').textContent=`下级：${account}`;$('#agent-reset-password').value='';$('#agent-reset-result').hidden=true;$('#agent-reset-copy').hidden=true;setInlineError('#agent-reset-error',null);openAgentModal('#modal-agent-reset')})
 );td.append(actions);rows.append(tr)}}
+function setAgentParentName(value){const node=$('#agent-parent-name');if(node)node.textContent=value}
 async function loadAgent(){
-  const data=await api('/api/customer/agent/children');
+  setAgentParentName('加载中…');
+  let data;
+  try{data=await api('/api/customer/agent/children')}catch(error){setAgentParentName('加载失败');throw error}
+  const parentAgentName=String(data.parent_agent_name||'').trim();
+  setAgentParentName(parentAgentName||(data.is_top_agent?'平台主管':'未配置'));
   const tiers=await api('/api/customer/agent/tiers');
   const dash=dashboard||{};
   agentMyRate=Number(data.rate||0);

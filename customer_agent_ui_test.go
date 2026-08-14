@@ -41,6 +41,11 @@ func TestCustomerAgentMoneyAndInviteUIContracts(t *testing.T) {
 	}
 	page := string(payload)
 	for _, fragment := range []string{
+		`上级代理 <b id="agent-parent-name">加载中…</b>`,
+		`function setAgentParentName(value){const node=$('#agent-parent-name');if(node)node.textContent=value}`,
+		`const parentAgentName=String(data.parent_agent_name||'').trim()`,
+		`data.is_top_agent?'平台主管':'未配置'`,
+		`setAgentParentName('加载失败')`,
 		`下级到账金额（元）`,
 		`expected_debit_fen`,
 		`确认线下已收款`,

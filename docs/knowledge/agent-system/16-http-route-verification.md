@@ -52,10 +52,20 @@ curl -i https://bugteam.team/api/customer/agent/children
 发布后还应在真实代理账号登录状态下确认响应为 `200`，并包含：
 
 ```json
-{"children":[],"rate":1.0,"is_top_agent":true}
+{"children":[],"rate":1.2,"is_top_agent":false,"parent_agent_name":"直属代理名称"}
 ```
 
-字段值以实际账号为准，但三个顶层字段必须存在。
+`parent_agent_name` 只返回当前客户直属上级组织的公开 `display_name`，不会额外返回
+上级的组织 ID、登录账号、邮箱、费率或邀请码字段。当前系统自动开户的组织名称默认
+形如“账号 的组织”，运营也可以维护为独立代理名称。顶级代理、平台直客等没有上级
+组织的账号仍返回 `200`，并显式返回：
+
+```json
+{"children":[],"rate":1.0,"is_top_agent":true,"parent_agent_name":null}
+```
+
+字段值以实际账号为准，但 `children`、`rate`、`is_top_agent` 和
+`parent_agent_name` 四个顶层字段必须存在。
 
 ## 发布清单
 

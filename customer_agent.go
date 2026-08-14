@@ -61,6 +61,7 @@ type AgentOrganizationPortalMeta struct {
 	IsTopAgent        bool     `json:"is_top_agent"`
 	InviteCode        string   `json:"invite_code"`
 	InviteDefaultRate *float64 `json:"invite_default_rate"`
+	ParentAgentName   *string  `json:"parent_agent_name"`
 }
 
 type CustomerAgentChildrenResponse struct {

@@ -1,15 +1,15 @@
 openapi: 3.0.3
 info:
   title: Codex Flow Customer API (Deployed)
-  version: "0.1.0-deployed"
+  version: "0.2.0-deployed"
   description: |
     Machine-readable draft of the **currently deployed** customer surface on
     https://example.com. Paths use `/api/customer/*` (not `/api/v1`).
 
     Source of truth for prose: docs/customer-api-and-state-machine.md.
     This file is an engineering draft, not a signed public contract.
-    Known gaps: no pagination,
-    auto-replenish is shadow-only, no live Hub/Provider fulfillment.
+    Known gaps: no signed `/api/v1` compatibility contract and no external
+    Provider sourcing; customer fulfillment consumes platform-managed stock.
   contact:
     name: Codex Flow engineering docs
 servers:
@@ -22,6 +22,7 @@ tags:
   - name: auth
   - name: catalog
   - name: pickup
+  - name: recovery
   - name: credentials
   - name: settings
 paths:
@@ -420,6 +421,158 @@ paths:
           $ref: "#/components/responses/Error"
         "409":
           $ref: "#/components/responses/Error"
+  /api/customer/recoveries:
+    get:
+      tags: [recovery]
+      summary: List delivered-account 401 recovery records
+      description: |
+        Lists only recovery records owned by the authenticated customer
+        organization. `repairing` records never expose a ticket. A
+        `claimable` record carries a claim ticket valid for at most one hour and
+        never beyond `recovery_expires_at`; the ticket must be sent in
+        `X-Recovery-Ticket` to claim exactly one repaired account. Each list call
+        rotates a ticket and the server keeps at most three unconsumed tickets
+        per recovery.
+
+        Recovery download and Hub repush are independent. A Hub repush may
+        still be pending or may have failed while the repaired JSON remains
+        claimable here.
+      security:
+        - CustomerToken: []
+        - CustomerBearer: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [repairing, claimable, claimed, manual_review, expired]
+          description: Optional exact recovery-state filter.
+        - name: before_id
+          in: query
+          required: false
+          schema:
+            type: string
+            example: rec_01k2example
+          description: Return records older than this recovery ID.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Recovery page. Only claimable items contain claim credentials.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecoveryPage"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "429":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+  /api/customer/recoveries/{id}/claim:
+    post:
+      tags: [recovery]
+      summary: Claim one repaired 401 account as Sub2 JSON
+      description: |
+        Consumes a recovery ticket valid for at most one hour (and never past
+        `recovery_expires_at`) and returns a canonical Sub2 JSON document
+        containing exactly one repaired account. The monotonically
+        increasing credential version is returned in `X-Credential-Version`,
+        not inside the Sub2 document, so the downloaded JSON remains directly
+        importable.
+
+        A successful claim consumes the selected ticket and invalidates the
+        other unconsumed tickets for that recovery. Retrying with the original
+        ticket and the same `Idempotency-Key` returns the exact same encrypted
+        response snapshot for 10 minutes after success, capped by
+        `recovery_expires_at`. A new logical claim must first refresh the
+        recovery list and use the newly issued ticket. Payload generation or
+        credential-store failures do not consume the ticket.
+      security:
+        - CustomerToken: []
+        - CustomerBearer: []
+      parameters:
+        - $ref: "#/components/parameters/RecoveryId"
+        - $ref: "#/components/parameters/RecoveryTicket"
+        - $ref: "#/components/parameters/RecoveryClaimIdempotencyKey"
+      responses:
+        "200":
+          description: Standard Sub2 JSON containing exactly one repaired account.
+          headers:
+            X-Recovery-ID:
+              required: true
+              schema:
+                type: string
+                example: rec_01k2example
+            X-Credential-Version:
+              required: true
+              schema:
+                type: integer
+                format: int64
+                minimum: 2
+              description: Version of the repaired credential in this file.
+            X-Content-SHA256:
+              required: true
+              schema:
+                type: string
+                pattern: "^[0-9a-f]{64}$"
+              description: SHA-256 of the exact response body.
+            Content-Disposition:
+              required: true
+              schema:
+                type: string
+              description: Attachment filename for the one-account Sub2 JSON.
+            Cache-Control:
+              required: true
+              schema:
+                type: string
+                example: no-store, private
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SingleAccountSub2Document"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: Recovery does not exist or belongs to another organization.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "409":
+          description: |
+            Recovery is not claimable, the ticket is expired/replayed/stale,
+            or the Idempotency-Key conflicts. Refresh `GET /api/customer/recoveries`
+            before retrying with a new ticket when applicable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "422":
+          description: The current repaired credential cannot form a valid one-account Sub2 document; the ticket is not consumed and may be retried after the stored credential is corrected.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "429":
+          $ref: "#/components/responses/Error"
+        "503":
+          description: Credential storage is temporarily unavailable; the ticket is not consumed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /api/customer/pickup/orders/{id}/cancel:
     post:
       tags: [pickup]
@@ -584,6 +737,10 @@ components:
       in: header
       name: X-Customer-Token
       description: Alternatively Authorization Bearer cfk_...
+    CustomerBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: cfk_ customer API token
   parameters:
     IdempotencyKey:
       name: Idempotency-Key
@@ -602,6 +759,34 @@ components:
       required: true
       schema:
         type: string
+    RecoveryId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        example: rec_01k2example
+    RecoveryTicket:
+      name: X-Recovery-Ticket
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 32
+      description: One-time claim ticket valid for at most one hour and never beyond recovery_expires_at.
+    RecoveryClaimIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 256
+      description: |
+        Makes transport retries safe for this recovery claim. Reusing the
+        original ticket with the same organization + recovery + key returns the
+        exact same response snapshot for up to 10 minutes after success, capped
+        by recovery_expires_at; conflicting reuse returns 409.
   responses:
     Error:
       description: Error
@@ -638,6 +823,100 @@ components:
           type: integer
           minimum: 0
           description: Seconds until retry, mirrored from Retry-After when available.
+    RecoveryPage:
+      type: object
+      required: [recoveries, limit]
+      properties:
+        recoveries:
+          type: array
+          items:
+            $ref: "#/components/schemas/Recovery"
+        next_before_id:
+          type: string
+          nullable: true
+          description: Pass this value as `before_id` to fetch the next page.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+    Recovery:
+      type: object
+      required:
+        - recovery_id
+        - order_id
+        - workspace_id
+        - product
+        - item_ordinal
+        - delivery_status
+        - detected_at
+        - recovery_expires_at
+      properties:
+        recovery_id:
+          type: string
+          example: rec_01k2example
+        order_id:
+          type: string
+        workspace_id:
+          type: string
+          description: Delivered account identity; reusable secrets are never included in the list.
+        product:
+          type: string
+        item_ordinal:
+          type: integer
+          minimum: 1
+        delivery_status:
+          type: string
+          enum: [repairing, claimable, claimed, manual_review, expired]
+        credential_version:
+          type: integer
+          format: int64
+          minimum: 2
+          description: Present after a repaired credential version exists.
+        detected_at:
+          type: string
+          format: date-time
+        claimable_at:
+          type: string
+          format: date-time
+          nullable: true
+        claimed_at:
+          type: string
+          format: date-time
+          nullable: true
+        recovery_expires_at:
+          type: string
+          format: date-time
+          description: Last time at which this delivered account can still be repaired or claimed.
+        claim_url:
+          type: string
+          description: Present only while claimable; never contains the ticket.
+          example: /api/customer/recoveries/rec_01k2example/claim
+        claim_ticket:
+          type: string
+          description: Present only while claimable; send it promptly in X-Recovery-Ticket because later list calls rotate old tickets.
+        claim_expires_at:
+          type: string
+          format: date-time
+          description: At most one hour after issuance and never later than recovery_expires_at; present only while claimable.
+    SingleAccountSub2Document:
+      type: object
+      additionalProperties: false
+      required: [accounts, exported_at, proxies]
+      properties:
+        accounts:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            additionalProperties: true
+          description: Exactly one repaired account object in standard Sub2 shape.
+        exported_at:
+          type: string
+          format: date-time
+        proxies:
+          type: array
+          items: {}
     RegisterRequest:
       type: object
       additionalProperties: false

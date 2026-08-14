@@ -301,7 +301,7 @@ func (repository *CustomerRepository) incrementDeliveryWarrantyUnauthorized(ctx 
 		return fmt.Errorf("begin unauthorized warranty event: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var deliveryItemID, hubID string
+	var deliveryItemID, hubID, sourceFingerprint string
 	err = tx.QueryRow(ctx, `
 		UPDATE customer_delivery_warranties
 		SET state='suspected_401',
@@ -314,9 +314,17 @@ func (repository *CustomerRepository) incrementDeliveryWarrantyUnauthorized(ctx 
 		    updated_at=$5,
 		    version=version+1
 		WHERE id=$1
-		RETURNING delivery_item_id::text, hub_id::text`,
-		warrantyID, hubAccountID, safeWarrantyError(message), httpStatus, now.UTC()).Scan(&deliveryItemID, &hubID)
+		RETURNING delivery_item_id::text, hub_id::text,
+		          COALESCE(current_credential_fingerprint, '')`,
+		warrantyID, hubAccountID, safeWarrantyError(message), httpStatus, now.UTC()).Scan(
+		&deliveryItemID, &hubID, &sourceFingerprint,
+	)
 	if err != nil {
+		return err
+	}
+	if err := upsertCredentialRecoveryForDeliveryItemTx(
+		ctx, tx, deliveryItemID, sourceFingerprint, now,
+	); err != nil && !errors.Is(err, ErrCustomerRecoverySuperseded) {
 		return err
 	}
 	if err := recordOrderAftercareEvent(
@@ -339,13 +347,14 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 		return result, fmt.Errorf("acquire workspace repair connection: %w", err)
 	}
 	defer connection.Release()
-	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, warranty.WorkspaceID); err != nil {
+	mutationKey := supplyAccountMutationLockKey(warranty.WorkspaceID, warranty.Email)
+	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, mutationKey); err != nil {
 		return result, fmt.Errorf("lock warranty workspace: %w", err)
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, warranty.WorkspaceID)
+		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, mutationKey)
 	}()
 
 	var identityID, email, workspaceID, secretRef, activeFingerprint string
@@ -418,6 +427,12 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 	if currentFingerprint != activeFingerprint {
 		return result, errors.New("credential changed while repair was running")
 	}
+	if err := upsertCredentialRecoveryForDeliveryItemTx(
+		ctx, tx, warranty.DeliveryItemID, activeFingerprint, now,
+	); err != nil {
+		return result, err
+	}
+	nextSecretRef := sub2PersonSecretRef(warranty.WorkspaceID, warranty.Email)
 	if err := repository.store.UpsertAuthorizedSub2Account(ctx, warranty.WorkspaceID, warranty.Email, newAccount, now.UTC().Format(time.RFC3339Nano)); err != nil {
 		return result, fmt.Errorf("store repaired credential: %w", err)
 	}
@@ -439,15 +454,43 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 	if err != nil {
 		return result, err
 	}
-	if _, err := tx.Exec(ctx, `
+	var targetRevisionID string
+	if err := tx.QueryRow(ctx, `
 		INSERT INTO supply_credential_revisions(
 			id, identity_id, kind, secret_ref, fingerprint, expires_at,
 			observed_at, revoked_at, created_at)
 		VALUES ($1,$2,'session',$3,$4,$5,$6,NULL,$6)
 		ON CONFLICT (identity_id, kind, fingerprint) DO UPDATE
 		SET secret_ref=EXCLUDED.secret_ref, expires_at=EXCLUDED.expires_at,
-		    observed_at=EXCLUDED.observed_at, revoked_at=NULL`,
-		revisionID, identityID, secretRef, result.TargetFingerprint, result.ExpiresAt, now.UTC()); err != nil {
+		    observed_at=EXCLUDED.observed_at, revoked_at=NULL
+		RETURNING id::text`,
+		revisionID, identityID, nextSecretRef, result.TargetFingerprint, result.ExpiresAt, now.UTC()).Scan(&targetRevisionID); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE supply_identities
+		SET current_fingerprint=$2,
+		    current_secret_ref=$3,
+		    updated_at=$4,
+		    version=version+1
+		WHERE id=$1`,
+		identityID, result.TargetFingerprint, nextSecretRef, now.UTC()); err != nil {
+		return result, err
+	}
+	if !strings.EqualFold(activeFingerprint, result.TargetFingerprint) {
+		if err := attachCredentialRecoveryTargetForDeliveryItemTx(
+			ctx, tx, warranty.DeliveryItemID, activeFingerprint,
+			targetRevisionID, result.TargetFingerprint, now,
+		); err != nil {
+			return result, err
+		}
+	}
+	// Customer download readiness is independent from the later Hub apply.
+	// Once the replacement revision is durable, expose it to the customer even
+	// if the Hub is temporarily unavailable and must be retried separately.
+	if err := verifyCredentialRecoveryForDeliveryItemTx(
+		ctx, tx, warranty.DeliveryItemID, result.TargetFingerprint, now,
+	); err != nil {
 		return result, err
 	}
 	if err := tx.Commit(ctx); err != nil {

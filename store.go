@@ -385,6 +385,108 @@ func (s *Store) decrypt(value []byte) (string, error) {
 	return string(plain), nil
 }
 
+func (s *Store) customerRecoveryReplayPayloadKey(recoveryID string, credentialVersion int64, responseSHA string) (string, error) {
+	trimmedRecoveryID := strings.TrimSpace(recoveryID)
+	if trimmedRecoveryID != recoveryID || recoveryID == "" || len(recoveryID) > 128 {
+		return "", errors.New("customer recovery id is invalid")
+	}
+	for _, character := range recoveryID {
+		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') || character == '-' || character == '_' {
+			continue
+		}
+		return "", errors.New("customer recovery id is invalid")
+	}
+	if credentialVersion < 1 {
+		return "", errors.New("customer recovery credential version is invalid")
+	}
+	if strings.TrimSpace(responseSHA) != responseSHA {
+		return "", errors.New("customer recovery response sha256 is invalid")
+	}
+	responseSHA = strings.ToLower(responseSHA)
+	decodedSHA, err := hex.DecodeString(responseSHA)
+	if err != nil || len(decodedSHA) != sha256.Size {
+		return "", errors.New("customer recovery response sha256 is invalid")
+	}
+	return s.key("customer:credential_recovery:replay:" + recoveryID + ":v" + strconv.FormatInt(credentialVersion, 10) + ":" + responseSHA), nil
+}
+
+// PutCustomerRecoveryReplayPayload stores the immutable response artifact used
+// for an idempotent customer recovery claim replay. The response digest is part
+// of the key, so retrying the same write may replace only the same artifact and
+// cannot overwrite another credential version or response.
+func (s *Store) PutCustomerRecoveryReplayPayload(
+	ctx context.Context,
+	recoveryID string,
+	credentialVersion int64,
+	responseSHA string,
+	payload []byte,
+	replayUntil time.Time,
+) error {
+	if s == nil || s.client == nil || s.aead == nil {
+		return errors.New("customer recovery replay store is unavailable")
+	}
+	key, err := s.customerRecoveryReplayPayloadKey(recoveryID, credentialVersion, responseSHA)
+	if err != nil {
+		return err
+	}
+	if len(payload) == 0 || !json.Valid(payload) {
+		return errors.New("customer recovery replay payload is invalid json")
+	}
+	if !strings.EqualFold(sha256Hex(payload), responseSHA) {
+		return errors.New("customer recovery replay payload sha256 does not match")
+	}
+	replayUntil = replayUntil.UTC()
+	ttl := time.Until(replayUntil)
+	if ttl <= 0 {
+		return errors.New("customer recovery replay expiry must be in the future")
+	}
+	ciphertext, err := s.encrypt(string(payload))
+	if err != nil {
+		return fmt.Errorf("encrypt customer recovery replay payload: %w", err)
+	}
+	if err := s.client.Set(ctx, key, ciphertext, ttl).Err(); err != nil {
+		return fmt.Errorf("store customer recovery replay payload: %w", err)
+	}
+	return nil
+}
+
+// CustomerRecoveryReplayPayload loads and authenticates a previously stored
+// idempotent claim response. Callers receive their own copy of the plaintext.
+func (s *Store) CustomerRecoveryReplayPayload(
+	ctx context.Context,
+	recoveryID string,
+	credentialVersion int64,
+	responseSHA string,
+) ([]byte, error) {
+	if s == nil || s.client == nil || s.aead == nil {
+		return nil, errors.New("customer recovery replay store is unavailable")
+	}
+	key, err := s.customerRecoveryReplayPayloadKey(recoveryID, credentialVersion, responseSHA)
+	if err != nil {
+		return nil, err
+	}
+	ciphertext, err := s.client.Get(ctx, key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load customer recovery replay payload: %w", err)
+	}
+	plain, err := s.decrypt(ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt customer recovery replay payload: %w", err)
+	}
+	payload := append([]byte(nil), plain...)
+	if len(payload) == 0 || !json.Valid(payload) {
+		return nil, errors.New("customer recovery replay payload is invalid json")
+	}
+	if !strings.EqualFold(sha256Hex(payload), responseSHA) {
+		return nil, errors.New("customer recovery replay payload sha256 does not match")
+	}
+	return payload, nil
+}
+
 var upsertAccountScript = redis.NewScript(`
 local workspaceID = ARGV[1]
 local email = ARGV[2]

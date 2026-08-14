@@ -245,6 +245,266 @@ func TestDeliveryWarrantyRepairsDeliveredSub2AccountEndToEnd(t *testing.T) {
 	if balanceAfter != balanceBefore || ledgerAfter != ledgerBefore || captureAfter != captureBefore {
 		t.Fatalf("warranty repair charged customer: balance %d->%d ledger %d->%d capture %d->%d", balanceBefore, balanceAfter, ledgerBefore, ledgerAfter, captureBefore, captureAfter)
 	}
+
+	var warrantyID string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT id::text
+		FROM customer_delivery_warranties
+		LIMIT 1`).Scan(&warrantyID); err != nil {
+		t.Fatal(err)
+	}
+	delayedAt := now.Add(10 * time.Second)
+	const delayedLeaseToken = "00000000-0000-4000-8000-000000000071"
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_delivery_warranty_repairs
+		SET state='verifying', target_credential_fingerprint=$2,
+		    updated_at=$3, completed_at=NULL
+		WHERE warranty_id=$1::uuid`, warrantyID, newFingerprint, delayedAt.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_delivery_warranties
+		SET state='verifying', lease_token=$2::uuid, lease_until=$3,
+		    updated_at=$4, version=version+1
+		WHERE id=$1::uuid`, warrantyID, delayedLeaseToken, delayedAt.Add(-time.Second), delayedAt.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.completeActiveWarrantyRepair(ctx, warrantyID, fmt.Sprint(hubAccountID), delayedAt); err != nil {
+		t.Fatal(err)
+	}
+	var delayedRepairState string
+	var remainingLeaseToken *string
+	var remainingLeaseUntil *time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT repair.state, warranty.lease_token::text, warranty.lease_until
+		FROM customer_delivery_warranties warranty
+		JOIN customer_delivery_warranty_repairs repair ON repair.warranty_id=warranty.id
+		WHERE warranty.id=$1::uuid`, warrantyID).Scan(&delayedRepairState, &remainingLeaseToken, &remainingLeaseUntil); err != nil {
+		t.Fatal(err)
+	}
+	if delayedRepairState != "succeeded" || remainingLeaseToken != nil || remainingLeaseUntil != nil {
+		t.Fatalf("delayed completion state=%s lease_token=%v lease_until=%v", delayedRepairState, remainingLeaseToken, remainingLeaseUntil)
+	}
+	if err := repository.markDeliveryWarranty(
+		ctx, warrantyID, "healthy", fmt.Sprint(hubAccountID), "", http.StatusOK,
+		delayedAt.Add(deliveryWarrantyPollInterval), delayedAt, true,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT state FROM customer_delivery_warranties WHERE id=$1::uuid`, warrantyID).Scan(&warrantyState); err != nil {
+		t.Fatal(err)
+	}
+	if warrantyState != "healthy" {
+		t.Fatalf("warranty state after delayed completion=%s, want healthy", warrantyState)
+	}
+
+	// A callback waiting for the account mutation lock must not hold the
+	// warranty row lock. Manual propagation takes these locks in the opposite
+	// direction, so taking FOR UPDATE first would deadlock both paths.
+	lockConnection, err := database.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConnection.Release()
+	mutationKey := supplyAccountMutationLockKey(workspaceID, email)
+	if _, err := lockConnection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, mutationKey); err != nil {
+		t.Fatal(err)
+	}
+	lockHeld := true
+	defer func() {
+		if lockHeld {
+			_, _ = lockConnection.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1,0))`, mutationKey)
+		}
+	}()
+	completionCtx, cancelCompletion := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelCompletion()
+	completionDone := make(chan error, 1)
+	go func() {
+		completionDone <- repository.completeActiveWarrantyRepair(
+			completionCtx, warrantyID, fmt.Sprint(hubAccountID), delayedAt.Add(time.Second),
+		)
+	}()
+
+	waitingForAdvisory := false
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if err := database.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_stat_activity
+				WHERE pid<>pg_backend_pid()
+				  AND wait_event_type='Lock'
+				  AND wait_event='advisory'
+				  AND query ILIKE '%pg_advisory_xact_lock%'
+			)`).Scan(&waitingForAdvisory); err != nil {
+			t.Fatal(err)
+		}
+		if waitingForAdvisory {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var rowUpdateErr error
+	if waitingForAdvisory {
+		updateCtx, cancelUpdate := context.WithTimeout(ctx, 2*time.Second)
+		_, rowUpdateErr = database.pool.Exec(updateCtx, `
+			UPDATE customer_delivery_warranties
+			SET updated_at=updated_at
+			WHERE id=$1::uuid`, warrantyID)
+		cancelUpdate()
+	}
+	_, unlockErr := lockConnection.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended($1,0))`, mutationKey)
+	lockHeld = false
+	completionErr := <-completionDone
+	if !waitingForAdvisory {
+		t.Fatal("warranty completion did not wait on the account mutation advisory lock")
+	}
+	if rowUpdateErr != nil {
+		t.Fatalf("warranty callback held the row lock while waiting for advisory lock: %v", rowUpdateErr)
+	}
+	if unlockErr != nil {
+		t.Fatal(unlockErr)
+	}
+	if completionErr != nil {
+		t.Fatal(completionErr)
+	}
+}
+
+func TestDeliveryWarrantyRefreshIsClaimableWhenHubApplyFails(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	t.Setenv("CODEXFLOW_DELIVERY_WARRANTY_ENABLED", "1")
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	t.Setenv("CODEXFLOW_MASTER_KEY", fmt.Sprintf("%064x", 0))
+
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	resetSupplyTestData(t, database)
+	defer func() {
+		resetCustomerTestData(t, database)
+		resetSupplyTestData(t, database)
+	}()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const (
+		productCode = "warranty-recovery-before-hub"
+		email       = "warranty-hub-failure@example.test"
+		workspaceID = "workspace-warranty-hub-failure"
+		oldRefresh  = "hub-failure-old-refresh"
+		newRefresh  = "hub-failure-new-refresh"
+		oldIDToken  = "hub-failure-old-id"
+		newIDToken  = "hub-failure-new-id"
+		hubAPIKey   = "hub-failure-management-key"
+	)
+	oldAccess := supplyUploadTestJWT(t, map[string]any{
+		"email":                       email,
+		"exp":                         now.Add(time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	newAccess := supplyUploadTestJWT(t, map[string]any{
+		"email":                       email,
+		"exp":                         now.Add(2 * time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	oldFingerprint := supplyCredentialFingerprint(oldAccess, oldRefresh, oldIDToken)
+	hubState := &deliveryWarrantyIntegrationHub{
+		email: email, workspaceID: workspaceID, apiKey: hubAPIKey, accountID: 72,
+		oldAccess: oldAccess, newAccess: newAccess,
+		oldRefresh: oldRefresh, newRefresh: newRefresh, newIDToken: newIDToken,
+		failApply: true,
+	}
+	hubServer := httptest.NewTLSServer(http.HandlerFunc(hubState.serveHTTP))
+	defer hubServer.Close()
+
+	store := openTestStore(t)
+	defer store.Close()
+	repository := NewCustomerRepository(database).WithStore(store)
+	principal, err := repository.CreateCustomer(ctx, CreateCustomerInput{
+		OrganizationName: "Warranty Hub Failure", Email: "hub-failure-owner@example.test",
+		DisplayName: "Hub Failure Owner", Password: "hub-failure-integration-password",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.UpsertProduct(ctx, AdminProductInput{
+		Code: productCode, Name: "Warranty Hub Failure", FulfillmentKind: supplyFormatSub2,
+		PriceFen: 500, BillingBaseSeconds: 3600, Enabled: true,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.AdminTopup(ctx, AdminTopupInput{
+		Account: principal.Email, AmountFen: 5000, Note: "warranty_hub_failure",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	seedWarrantySub2Inventory(
+		t, database, store, productCode, workspaceID, email,
+		oldAccess, oldRefresh, oldIDToken, oldFingerprint, now,
+	)
+	order, err := repository.CreatePickupOrder(ctx, principal, productCode, 1, "warranty-hub-failure-order", now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.TakePickupOrder(ctx, principal, order.PublicID, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	hub, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
+		HubType: "sub2api", Label: "hub-failure", BaseURL: hubServer.URL,
+		APIKey: hubAPIKey, GroupIDs: []int{7}, AccountConcurrency: 1,
+		UpdateExisting: &enabled, LivePushEnabled: &enabled,
+	}, now.Add(3*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pushed, err := repository.PushPickupOrderToHub(
+		ctx, principal, order.PublicID, hub.PublicID, now.Add(4*time.Second), hubServer.Client(),
+	); err != nil || pushed.State != "succeeded" {
+		t.Fatalf("initial Hub push=%#v err=%v", pushed, err)
+	}
+	refresher := NewCodexRefreshClient(hubServer.Client(), hubServer.URL+"/oauth/token")
+	processed, processErr := repository.ProcessDeliveryWarrantyRound(
+		ctx, now.Add(5*time.Second), hubServer.Client(), refresher,
+	)
+	if processed != 1 || processErr != nil {
+		t.Fatalf("Hub apply failure processed=%d err=%v, want 1/nil after retry scheduling", processed, processErr)
+	}
+	if snapshot := hubState.snapshot(); snapshot.applyCredentials != 1 || snapshot.tests != 1 {
+		t.Fatalf("Hub failure calls apply/tests=%d/%d, want 1/1", snapshot.applyCredentials, snapshot.tests)
+	}
+	page, err := repository.ListCredentialRecoveries(
+		ctx, principal, "claimable", "", 50, now.Add(6*time.Second),
+	)
+	if err != nil || len(page.Recoveries) != 1 || page.Recoveries[0].ClaimTicket == "" {
+		t.Fatalf("claimable after Hub failure page=%#v err=%v", page, err)
+	}
+	claimed, err := repository.ClaimCredentialRecovery(
+		ctx, principal, page.Recoveries[0].RecoveryID, page.Recoveries[0].ClaimTicket,
+		"claim-before-hub-retry", now.Add(7*time.Second),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document Sub2Document
+	if err := json.Unmarshal(claimed.Payload, &document); err != nil || len(document.Accounts) != 1 {
+		t.Fatalf("claimed payload accounts=%d err=%v", len(document.Accounts), err)
+	}
+	claimedRefresh, err := sub2AccountCredentialString(document.Accounts[0], "refresh_token")
+	if err != nil || claimedRefresh != newRefresh {
+		t.Fatalf("claim before Hub retry refresh=%q err=%v", claimedRefresh, err)
+	}
 }
 
 type deliveryWarrantyIntegrationHub struct {
@@ -263,6 +523,7 @@ type deliveryWarrantyIntegrationHub struct {
 	repairIDToken                             string
 	repairEmail                               string
 	repairWorkspaceID                         string
+	failApply                                 bool
 	failure                                   string
 }
 
@@ -406,7 +667,12 @@ func (hub *deliveryWarrantyIntegrationHub) handleApplyOAuthCredentials(w http.Re
 	hub.repairIDToken = payload.Credentials.IDToken
 	hub.repairEmail = payload.Credentials.Email
 	hub.repairWorkspaceID = payload.Credentials.WorkspaceID
+	failApply := hub.failApply
 	hub.mu.Unlock()
+	if failApply {
+		http.Error(w, "temporary Hub apply failure", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = fmt.Fprintf(w, `{"data":{"id":%d,"updated":true}}`, hub.accountID)
 }

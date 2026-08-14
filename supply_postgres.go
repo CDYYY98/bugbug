@@ -42,6 +42,7 @@ var requiredSupplyMigrations = []string{
 	"042_customer_order_aftercare.sql",
 	"043_hub_account_priority.sql",
 	"044_hub_monitor_group.sql",
+	"045_customer_credential_recoveries.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -400,6 +401,52 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%retryable%'
 				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%dead%'
 			)`,
+		},
+		{
+			label: "customer_delivery_recoveries",
+			query: `SELECT to_regclass('customer_delivery_recoveries') IS NOT NULL`,
+		},
+		{
+			label: "customer_delivery_recoveries recovery claim columns",
+			query: `SELECT count(*)=11
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_delivery_recoveries'
+				  AND column_name IN (
+				      'source_revision_id', 'target_revision_id',
+				      'source_credential_fingerprint', 'target_credential_fingerprint',
+				      'credential_version', 'recovery_expires_at',
+				      'detected_at', 'repaired_at',
+				      'claim_idempotency_key_sha256', 'claim_response_sha256',
+				      'claim_replay_until'
+				  )`,
+		},
+		{
+			label: "customer_delivery_recoveries active item index",
+			query: `SELECT to_regclass('customer_delivery_recoveries_one_active_item_uq') IS NOT NULL`,
+		},
+		{
+			label: "customer_delivery_recoveries organization idempotency index",
+			query: `SELECT to_regclass('customer_delivery_recoveries_org_idempotency_uq') IS NOT NULL`,
+		},
+		{
+			label: "customer_delivery_recovery_tickets",
+			query: `SELECT to_regclass('customer_delivery_recovery_tickets') IS NOT NULL`,
+		},
+		{
+			label: "customer_delivery_recovery_tickets claim columns",
+			query: `SELECT count(*)=6
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_delivery_recovery_tickets'
+				  AND column_name IN (
+				      'recovery_id', 'credential_version', 'token_sha256',
+				      'expires_at', 'consumed_at', 'consumed_idempotency_key_sha256'
+				  )`,
+		},
+		{
+			label: "customer_delivery_recovery_tickets consumed index",
+			query: `SELECT to_regclass('customer_delivery_recovery_tickets_one_consumed_uq') IS NOT NULL`,
 		},
 	}
 	for _, check := range checks {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1632,6 +1633,11 @@ func (repository *CustomerRepository) finishPickupPushOperation(ctx context.Cont
 		}
 		redacted["message"] = message
 	}
+	var sub2AccountID any
+	if result.State == supplyOperationSucceeded && result.Receipt.AccountID > 0 {
+		sub2AccountID = result.Receipt.AccountID
+		redacted["sub2_account_id"] = result.Receipt.AccountID
+	}
 	encoded, _ := json.Marshal(redacted)
 	externalReference := strings.TrimSpace(result.Receipt.ExternalReference)
 	if len(externalReference) > 240 {
@@ -1639,8 +1645,11 @@ func (repository *CustomerRepository) finishPickupPushOperation(ctx context.Cont
 	}
 	command, err := repository.database.pool.Exec(ctx, `
 		UPDATE supply_adapter_operations
-		SET state=$2, external_reference=NULLIF($3,''), result_redacted=$4, updated_at=$5
-		WHERE id=$1 AND state='running'`, operationID, string(result.State), externalReference, encoded, now.UTC())
+		SET state=$2, external_reference=NULLIF($3,''),
+		    hub_sub2_account_id=COALESCE($5::BIGINT, hub_sub2_account_id),
+		    result_redacted=$4, updated_at=$6
+		WHERE id=$1 AND state='running'`,
+		operationID, string(result.State), externalReference, encoded, sub2AccountID, now.UTC())
 	if err != nil {
 		return fmt.Errorf("finish pickup push operation: %w", err)
 	}
@@ -1683,11 +1692,13 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 	for _, item := range delivery.Items {
 		key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
 		var operationID, state, existingDigest, externalReference string
+		var storedSub2AccountID int64
 		err := repository.database.pool.QueryRow(ctx, `
-			SELECT id, state, request_digest, COALESCE(external_reference, '')
+			SELECT id, state, request_digest, COALESCE(external_reference, ''),
+			       COALESCE(hub_sub2_account_id, 0)
 			FROM supply_adapter_operations
 			WHERE hub_id = $1 AND operation = 'import' AND idempotency_key = $2`,
-			config.InternalID, key).Scan(&operationID, &state, &existingDigest, &externalReference)
+			config.InternalID, key).Scan(&operationID, &state, &existingDigest, &externalReference, &storedSub2AccountID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
@@ -1712,13 +1723,15 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 			if !ok {
 				continue
 			}
-			account, verifyErr := httpAdapter.MatchSub2Account(ctx, item.Email, item.WorkspaceID)
+			storedID := ""
+			if storedSub2AccountID > 0 {
+				storedID = strconv.FormatInt(storedSub2AccountID, 10)
+			}
+			account, verifyErr := httpAdapter.ResolveSub2Account(ctx, storedID, item.Email, item.WorkspaceID)
 			switch {
 			case verifyErr == nil:
 				present = true
-				if filename == "" && account.ID > 0 {
-					filename = fmt.Sprint(account.ID)
-				}
+				storedSub2AccountID = account.ID
 			case errors.Is(verifyErr, ErrCustomerHubAccountNotFound):
 				present = false
 			default:
@@ -1741,14 +1754,19 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 		}
 		redacted := map[string]string{"reason": reason}
 		encoded, _ := json.Marshal(redacted)
+		var resolvedAccountID any
+		if storedSub2AccountID > 0 {
+			resolvedAccountID = storedSub2AccountID
+		}
 		if _, err := repository.database.pool.Exec(ctx, `
 			UPDATE supply_adapter_operations
 			SET state=$2, request_digest=CASE WHEN $6 THEN $7 ELSE request_digest END,
 			    external_reference=COALESCE(NULLIF(external_reference,''), NULLIF($3,'')),
+			    hub_sub2_account_id=COALESCE($9::BIGINT, hub_sub2_account_id),
 			    result_redacted=$4, updated_at=$5
 			WHERE id=$1 AND state='uncertain' AND request_digest=$8`,
 			operationID, nextState, filename, encoded, now.UTC(), generationChanged && !present,
-			requestDigest, existingDigest); err != nil {
+			requestDigest, existingDigest, resolvedAccountID); err != nil {
 			return fmt.Errorf("reconcile uncertain pickup push operation: %w", err)
 		}
 	}

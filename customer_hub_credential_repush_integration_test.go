@@ -313,6 +313,21 @@ func TestCredentialRepushReimportsWhenSub2AccountGone(t *testing.T) {
 	if err != nil || processed < 1 {
 		t.Fatalf("process gone-account processed=%d err=%v", processed, err)
 	}
+	assertRepushJobState(t, ctx, database, fp2, "retryable")
+	var confirmations int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT not_found_confirmations
+		FROM customer_hub_credential_repush
+		WHERE fingerprint=$1`, strings.ToLower(fp2)).Scan(&confirmations); err != nil {
+		t.Fatal(err)
+	}
+	if confirmations != 1 {
+		t.Fatalf("first complete absence confirmation=%d, want 1", confirmations)
+	}
+	processed, err = repository.ProcessCredentialRepushRound(ctx, now.Add(11*time.Second), hubServer.Client())
+	if err != nil || processed < 1 {
+		t.Fatalf("confirm gone-account processed=%d err=%v", processed, err)
+	}
 	assertRepushJobState(t, ctx, database, fp2, "succeeded")
 	assertWarrantyFingerprint(t, ctx, database, fp2)
 	assertWarrantyHubAccountID(t, ctx, database, "99")
@@ -642,6 +657,9 @@ func (hub *credentialRepushGoneHub) serveHTTP(w http.ResponseWriter, request *ht
 		hub.applies++
 		hub.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true}`))
+	case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/test"):
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"test_complete\",\"success\":true}\n\n"))
 	case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/schedulable"):
 		_, _ = w.Write([]byte(`{"success":true}`))
 	case request.Method == http.MethodPut:

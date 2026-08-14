@@ -28,9 +28,12 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`name="utilization_threshold_percent"`,
 		`name="account_load_factor"`,
 		`name="monitor_interval_seconds"`,
+		`Hub 健康采样间隔（秒）`,
+		`补池策略评估间隔（秒）`,
 		`name="openai_passthrough"`,
 		`id="model-tags"`,
 		`id="model-input"`,
+		`<div class="hub-import-controls">`,
 		`id="mode-schedule-fields"`,
 		`id="runtime-last-execution"`,
 		`id="runtime-next-evaluation"`,
@@ -73,6 +76,9 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`到点释放未完成采购`,
 		`已交付继续异步推送`,
 		`function renderSettingsEvaluation`,
+		`function hubConnectionConfidence`,
+		`function renderHubConnectionConfidence`,
+		`监控分组未就绪`,
 		`const evaluationBlockedReasons`,
 		`hub_capacity_unavailable`,
 		`function settingsEvaluationMessage`,
@@ -92,6 +98,13 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 	}
 	if strings.Contains(page, `<input type="radio" name="trigger_mode"`) {
 		t.Fatal("customer UI still makes replenish triggers mutually exclusive")
+	}
+	advancedHubSettings := strings.Index(page, `<details class="advanced-settings hub-advanced">`)
+	for _, fragment := range []string{`name="openai_passthrough"`, `id="model-tags"`} {
+		position := strings.Index(page, fragment)
+		if position < 0 || advancedHubSettings < 0 || position > advancedHubSettings {
+			t.Fatalf("customer UI must keep %q visible before advanced Hub settings", fragment)
+		}
 	}
 	if strings.Count(page, `id="settings-reason"`) != 1 {
 		t.Fatal("customer UI must keep the evaluation reason ID unique")

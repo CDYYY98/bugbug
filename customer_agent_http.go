@@ -26,8 +26,17 @@ func (s *Server) customerAgentChildren(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		children, err := s.customers.ListDirectChildren(r.Context(), principal, time.Now())
+		query, err := parseAgentChildListQuery(r)
 		if err != nil {
+			writeError(w, errors.New("分页或查询参数无效"), http.StatusBadRequest)
+			return
+		}
+		listed, err := s.customers.ListAgentDownline(r.Context(), principal, query, time.Now())
+		if err != nil {
+			if errors.Is(err, ErrAgentListQueryInvalid) {
+				writeError(w, errors.New("分页或查询参数无效"), http.StatusBadRequest)
+				return
+			}
 			writeError(w, errors.New("无法加载下级"), http.StatusServiceUnavailable)
 			return
 		}
@@ -36,10 +45,8 @@ func (s *Server) customerAgentChildren(w http.ResponseWriter, r *http.Request) {
 			writeError(w, errors.New("无法加载当前代理资料"), http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(w, CustomerAgentChildrenResponse{
-			Children:                    children,
-			AgentOrganizationPortalMeta: meta,
-		}, http.StatusOK)
+		listed.AgentOrganizationPortalMeta = meta
+		writeJSON(w, listed, http.StatusOK)
 	case http.MethodPost:
 		body, ok := decodeCustomerJSON[struct {
 			Email             string  `json:"email"`
@@ -372,6 +379,32 @@ func (s *Server) adminSetTopAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) customerAgentTopupHistory(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	uid, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("uid")), 10, 64)
+	if err != nil || uid < 1001 {
+		writeError(w, errors.New("请输入有效 UID"), http.StatusBadRequest)
+		return
+	}
+	entries, err := s.customers.ListAgentTopupHistory(r.Context(), principal, uid, 50)
+	switch {
+	case errors.Is(err, ErrAgentForbidden), errors.Is(err, ErrAgentNotDirectChild):
+		writeError(w, errors.New("不能查看该组织的充值记录"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentRateInvalid):
+		writeError(w, errors.New("请输入有效 UID"), http.StatusBadRequest)
+	case err != nil:
+		writeError(w, errors.New("无法加载充值记录"), http.StatusBadRequest)
+	default:
+		writeJSON(w, map[string]any{"entries": entries, "uid": uid}, http.StatusOK)
+	}
 }
 
 func (s *Server) customerAgentDirectory(w http.ResponseWriter, r *http.Request) {

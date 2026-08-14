@@ -33,6 +33,7 @@ func TestRegisterAgentRoutes(t *testing.T) {
 		{name: "mint CDK", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/cdk/mint", pattern: "POST /api/customer/agent/cdk/mint"},
 		{name: "list CDK batches", mux: publicMux, method: http.MethodGet, path: "/api/customer/agent/cdk/batches", pattern: "GET /api/customer/agent/cdk/batches"},
 		{name: "revoke CDK batch", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/cdk/revoke", pattern: "POST /api/customer/agent/cdk/revoke"},
+		{name: "topup history", mux: publicMux, method: http.MethodGet, path: "/api/customer/agent/topup-history", pattern: "GET /api/customer/agent/topup-history"},
 		{name: "directory", mux: publicMux, method: http.MethodGet, path: "/api/customer/agent/directory", pattern: "GET /api/customer/agent/directory"},
 		{name: "permissions", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/permissions", pattern: "POST /api/customer/agent/permissions"},
 		{name: "reparent", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/reparent", pattern: "POST /api/customer/agent/reparent"},

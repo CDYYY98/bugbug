@@ -158,6 +158,10 @@ func (repository *CustomerRepository) LookupAgentDirectory(ctx context.Context, 
 				SELECT SUM(CASE WHEN h.state IN ('held','uncertain') AND h.expires_at > $2
 					THEN h.original_fen-h.captured_fen-h.released_fen ELSE 0 END)
 				FROM customer_wallet_holds h WHERE h.wallet_id = w.id
+			),0),
+			COALESCE((
+				SELECT SUM(l.amount_fen) FROM customer_wallet_ledger l
+				WHERE l.wallet_id = w.id AND l.kind = 'agent_topup_credit'
 			),0)
 		FROM customer_organizations org
 		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
@@ -168,7 +172,8 @@ func (repository *CustomerRepository) LookupAgentDirectory(ctx context.Context, 
 		LEFT JOIN customer_wallets w ON w.organization_id = org.id
 		WHERE org.uid=$1 AND org.status='active'`, uid, now).Scan(
 		&child.Uid, &parentUID, &child.OrganizationPublic, &child.OrganizationName, &child.Account,
-		&child.Rate, &child.IsTopAgent, &child.AllowCrossTopup, &child.BalanceFen, &child.AvailableFen)
+		&child.Rate, &child.IsTopAgent, &child.AllowCrossTopup, &child.BalanceFen, &child.AvailableFen,
+		&child.TotalTopupFen)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AgentChildSummary{}, ErrAgentNotDirectChild
 	}

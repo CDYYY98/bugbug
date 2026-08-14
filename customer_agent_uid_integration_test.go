@@ -36,15 +36,27 @@ func TestAgent_R_UID_KHCZ_REPARENT_SITEADMIN(t *testing.T) {
 		t.Fatalf("R-UID-01 assigned uids root=%d branch=%d target=%d", root.Uid, branch.Uid, target.Uid)
 	}
 
-	children, err := repo.ListDirectChildren(ctx, root, now)
+	listed, err := repo.ListAgentDownline(ctx, root, AgentChildListQuery{Page: 1, PageSize: 10}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(children) != 2 {
-		t.Fatalf("root children=%d want 2", len(children))
+	if listed.Total != 4 || len(listed.Children) != 4 {
+		t.Fatalf("site admin downline total=%d children=%d want 4", listed.Total, len(listed.Children))
 	}
-	if children[0].Uid == 0 || children[0].ParentUid == nil || *children[0].ParentUid != root.Uid {
-		t.Fatalf("child identity missing uid/parent_uid: %+v", children[0])
+	if listed.Children[0].Uid == 0 || listed.Children[0].ParentUid == nil {
+		t.Fatalf("child identity missing uid/parent_uid: %+v", listed.Children[0])
+	}
+	var sawGrandchild bool
+	for _, child := range listed.Children {
+		if child.Uid == target.Uid {
+			sawGrandchild = true
+			if child.Direct || child.Depth < 2 || child.ParentUid == nil || *child.ParentUid != branch.Uid {
+				t.Fatalf("grandchild row=%+v", child)
+			}
+		}
+	}
+	if !sawGrandchild {
+		t.Fatal("site admin list must include grandchild under branch")
 	}
 
 	if _, err := repo.PreviewAgentTopup(ctx, branch, strconv.FormatInt(peer.Uid, 10), 1400); err != ErrAgentNotDirectChild {

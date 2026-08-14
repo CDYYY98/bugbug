@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -55,6 +55,7 @@ type credentialRepushJob struct {
 	Fingerprint    string
 	HubAccountID   string
 	AttemptCount   int
+	NotFoundCount  int
 	LeaseToken     string
 	Email          string
 	WorkspaceID    string
@@ -65,6 +66,21 @@ type credentialRepushJob struct {
 type credentialRepushIdentity struct {
 	IdentityID  string
 	Fingerprint string
+}
+
+type credentialRepushResolvedJob struct {
+	job       credentialRepushJob
+	accountID int64
+}
+
+type credentialRepushAccountSnapshot struct {
+	accounts []CustomerHubAccountHealth
+	err      error
+}
+
+type credentialRepushStore interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 }
 
 func credentialRepushConcurrency() int {
@@ -100,6 +116,18 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return 0, errors.New("customer repository is not initialized")
 	}
+	return repository.enqueueCredentialRepushForUpdatedIdentities(
+		ctx, repository.database.pool, identities, sourceBatchID, now,
+	)
+}
+
+func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentities(
+	ctx context.Context,
+	store credentialRepushStore,
+	identities []credentialRepushIdentity,
+	sourceBatchID string,
+	now time.Time,
+) (int, error) {
 	if len(identities) == 0 {
 		return 0, nil
 	}
@@ -114,19 +142,48 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 		if identityID == "" || fingerprint == "" {
 			continue
 		}
-		rows, err := repository.database.pool.Query(ctx, `
+		rows, err := store.Query(ctx, `
 			SELECT warranty.id::text, warranty.delivery_item_id::text, warranty.hub_id::text,
-			       warranty.organization_id::text, COALESCE(warranty.hub_account_id, ''),
+			       warranty.organization_id::text,
+			       CASE
+			         WHEN hub.hub_type='sub2api' THEN COALESCE(binding.hub_sub2_account_id::TEXT, '')
+			         ELSE COALESCE(warranty.hub_account_id, '')
+			       END,
 			       warranty.email_normalized, warranty.workspace_external_id, hub.hub_type
 			FROM customer_delivery_warranties warranty
 			JOIN customer_hub_connections hub ON hub.id = warranty.hub_id
+			LEFT JOIN LATERAL (
+			    SELECT operation.hub_sub2_account_id
+			    FROM supply_adapter_operations operation
+			    WHERE operation.hub_id = warranty.hub_id
+			      AND operation.delivery_item_id = warranty.delivery_item_id
+			      AND operation.operation = 'import'
+			      AND operation.state = 'succeeded'
+			    ORDER BY operation.updated_at DESC, operation.id DESC
+			    LIMIT 1
+			) binding ON TRUE
 			JOIN customer_auto_replenish_settings settings
 			  ON settings.organization_id = warranty.organization_id
 			WHERE warranty.workspace_external_id IS NOT NULL
 			  AND warranty.email_normalized IS NOT NULL
 			  AND warranty.warranty_expires_at > $1
 			  AND warranty.state <> 'expired'
-			  AND COALESCE(warranty.current_credential_fingerprint, '') <> $2
+			  AND (
+			        COALESCE(warranty.current_credential_fingerprint, '') <> $2
+			        OR NOT EXISTS (
+			            SELECT 1
+			            FROM customer_hub_credential_repush existing
+			            WHERE existing.identity_id=$3::uuid
+			              AND existing.hub_id=warranty.hub_id
+			              AND existing.delivery_item_id=warranty.delivery_item_id
+			              AND existing.fingerprint=$2
+			              AND existing.state='succeeded'
+			              AND (
+			                    existing.verify_state='ok'
+			                    OR hub.hub_type='cpa'
+			              )
+			        )
+			  )
 			  AND hub.hub_type IN ('sub2api', 'cpa')
 			  AND hub.live_push_enabled = TRUE
 			  AND settings.auto_push_enabled = TRUE
@@ -170,7 +227,7 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 			if strings.TrimSpace(sourceBatchID) != "" {
 				source = sourceBatchID
 			}
-			if _, err := repository.database.pool.Exec(ctx, `
+			if _, err := store.Exec(ctx, `
 				UPDATE customer_hub_credential_repush
 				SET state='skipped',
 				    verify_state='none',
@@ -183,12 +240,12 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 				  AND hub_id=$2::uuid
 				  AND delivery_item_id=$3::uuid
 				  AND fingerprint <> $4
-				  AND state IN ('queued', 'retryable', 'deferred', 'applying')`,
+				  AND state IN ('queued', 'retryable', 'deferred', 'applying', 'failed', 'manual_review')`,
 				identityID, item.hubID, item.deliveryItemID, fingerprint, now); err != nil {
 				return inserted, fmt.Errorf("supersede older credential repush jobs: %w", err)
 			}
-			tag, err := repository.database.pool.Exec(ctx, `
-				INSERT INTO customer_hub_credential_repush(
+			tag, err := store.Exec(ctx, `
+				INSERT INTO customer_hub_credential_repush AS existing(
 					id, organization_id, hub_id, identity_id, delivery_item_id, warranty_id,
 					fingerprint, hub_account_id, source_batch_id, state, verify_state,
 					attempt_count, next_attempt_at, created_at, updated_at
@@ -197,7 +254,25 @@ func (repository *CustomerRepository) EnqueueCredentialRepushForUpdatedIdentitie
 					$7, $8, $9, 'queued', 'none',
 					0, $10, $10, $10
 				)
-				ON CONFLICT (identity_id, hub_id, delivery_item_id, fingerprint) DO NOTHING`,
+				ON CONFLICT (identity_id, hub_id, delivery_item_id, fingerprint) DO UPDATE
+				SET warranty_id=EXCLUDED.warranty_id,
+				    hub_account_id=COALESCE(NULLIF(EXCLUDED.hub_account_id,''), existing.hub_account_id),
+				    source_batch_id=COALESCE(EXCLUDED.source_batch_id, existing.source_batch_id),
+				    state='queued', verify_state='none', attempt_count=0,
+				    not_found_confirmations=0,
+				    next_attempt_at=EXCLUDED.next_attempt_at,
+				    lease_until=NULL, lease_token=NULL,
+				    last_error='', completed_at=NULL, updated_at=EXCLUDED.updated_at
+				WHERE NOT (
+				    existing.state='succeeded'
+				    AND (
+				        existing.verify_state='ok'
+				        OR EXISTS (
+				            SELECT 1 FROM customer_hub_connections existing_hub
+				            WHERE existing_hub.id=existing.hub_id AND existing_hub.hub_type='cpa'
+				        )
+				    )
+				)`,
 				jobID, item.orgID, item.hubID, identityID, item.deliveryItemID, item.warrantyID,
 				fingerprint, item.hubAccountID, source, now)
 			if err != nil {
@@ -316,10 +391,9 @@ func (repository *CustomerRepository) deferIneligibleCredentialRepushJobs(ctx co
 	return nil
 }
 
-// skipStaleCredentialRepushJobs marks open jobs skipped when the warranty has
-// expired or identity.current_fingerprint no longer matches the job. Claim
-// JOIN already excludes these rows, so without a sweep they sit in
-// queued/retryable forever.
+// skipStaleCredentialRepushJobs marks jobs skipped only when their durable
+// target disappeared or a newer fingerprint took responsibility. A job that
+// was accepted while warranty was valid remains owed after warranty expiry.
 func (repository *CustomerRepository) skipStaleCredentialRepushJobs(ctx context.Context, now time.Time) error {
 	_, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_hub_credential_repush job
@@ -337,7 +411,6 @@ func (repository *CustomerRepository) skipStaleCredentialRepushJobs(ctx context.
 		            SELECT 1
 		            FROM customer_delivery_warranties warranty
 		            WHERE warranty.id = job.warranty_id
-		              AND warranty.warranty_expires_at > $1
 		        )
 		        OR NOT EXISTS (
 		            SELECT 1
@@ -388,7 +461,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 	rows, err := tx.Query(ctx, `
 		SELECT job.id::text, job.organization_id::text, job.hub_id::text, job.identity_id::text,
 		       job.delivery_item_id::text, COALESCE(job.warranty_id::text, ''), job.fingerprint,
-		       COALESCE(job.hub_account_id, ''), job.attempt_count,
+		       COALESCE(job.hub_account_id, ''), job.attempt_count, job.not_found_confirmations,
 		       warranty.email_normalized, warranty.workspace_external_id,
 		       revision.secret_ref,
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
@@ -416,7 +489,6 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		      )
 		  AND job.next_attempt_at <= $1
 		  AND (job.lease_until IS NULL OR job.lease_until <= $1)
-		  AND warranty.warranty_expires_at > $1
 		  AND hub.live_push_enabled = TRUE
 		  AND settings.auto_push_enabled = TRUE
 		  AND settings.auto_repush_on_credential_update = TRUE
@@ -449,7 +521,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobs(ctx context.Cont
 		var monitorGroupName string
 		if err := rows.Scan(
 			&job.ID, &job.OrganizationID, &job.HubID, &job.IdentityID, &job.DeliveryItemID,
-			&job.WarrantyID, &job.Fingerprint, &job.HubAccountID, &job.AttemptCount,
+			&job.WarrantyID, &job.Fingerprint, &job.HubAccountID, &job.AttemptCount, &job.NotFoundCount,
 			&job.Email, &job.WorkspaceID, &job.SecretRef,
 			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
 		); err != nil {
@@ -535,70 +607,292 @@ func (repository *CustomerRepository) runCredentialRepushHubBatch(
 	if strings.EqualFold(strings.TrimSpace(jobs[0].Config.HubType), "cpa") {
 		return repository.runCredentialRepushCPAHubBatch(ctx, adapter, jobs, concurrency, now)
 	}
-	needList := false
+	known := make([]credentialRepushJob, 0, len(jobs))
+	fallback := make([]credentialRepushJob, 0, len(jobs))
 	for _, job := range jobs {
-		id, err := strconv.ParseInt(strings.TrimSpace(job.HubAccountID), 10, 64)
-		if err != nil || id <= 0 {
-			needList = true
-			break
-		}
-	}
-	var listed []CustomerHubAccountHealth
-	if needList {
-		listed, err = adapter.ListSub2Accounts(ctx)
-		if err != nil {
-			for _, job := range jobs {
-				_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", job.HubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
-			}
-			return err
-		}
-	}
-	type resolved struct {
-		job       credentialRepushJob
-		accountID int64
-	}
-	ready := make([]resolved, 0, len(jobs))
-	for _, job := range jobs {
-		accountID, resolveErr := resolveCredentialRepushAccountID(ctx, adapter, listed, job)
-		if resolveErr != nil {
-			if isSub2AccountNotFound(resolveErr) {
-				log.Printf("credential repush sub2 resolve miss; re-import hub=%s email=%s ws=%s", job.Config.HubID, job.Email, job.WorkspaceID)
-				repository.reimportCredentialRepushSub2Job(ctx, adapter, job, now)
-				continue
-			}
-			state := "retryable"
-			if errors.Is(resolveErr, ErrCustomerHubAccountAmbiguous) {
-				state = "failed"
-			}
-			_ = repository.finishCredentialRepush(ctx, job, state, "none", job.HubAccountID, resolveErr.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		if job.AttemptCount >= credentialRepushMaxAttempts {
+			_ = repository.finishCredentialRepush(ctx, job, "manual_review", "failed", job.HubAccountID, "automatic repush attempt limit reached", now, now)
 			continue
 		}
-		ready = append(ready, resolved{job: job, accountID: accountID})
+		if accountID, parseErr := strconv.ParseInt(strings.TrimSpace(job.HubAccountID), 10, 64); parseErr == nil && accountID > 0 {
+			known = append(known, job)
+		} else {
+			fallback = append(fallback, job)
+		}
 	}
-	if concurrency > len(ready) {
-		concurrency = len(ready)
+
+	var snapshotChannel chan credentialRepushAccountSnapshot
+	if len(fallback) > 0 {
+		snapshotChannel = make(chan credentialRepushAccountSnapshot, 1)
+		go func() {
+			accounts, listErr := adapter.ListSub2Accounts(ctx)
+			snapshotChannel <- credentialRepushAccountSnapshot{accounts: accounts, err: listErr}
+		}()
 	}
-	if concurrency < 1 {
+
+	knownReady := make([]credentialRepushResolvedJob, 0, len(known))
+	for _, job := range known {
+		accountID, _ := strconv.ParseInt(strings.TrimSpace(job.HubAccountID), 10, 64)
+		account, getErr := adapter.GetSub2Account(ctx, accountID)
+		if getErr != nil {
+			if isSub2AccountNotFound(getErr) || errors.Is(getErr, ErrCustomerHubAccountIdentityMismatch) {
+				fallback = append(fallback, job)
+				continue
+			}
+			_ = repository.finishCredentialRepushResolutionError(ctx, job, getErr, now)
+			continue
+		}
+		if !sub2AccountMatchesIdentity(account, job.Email, job.WorkspaceID) {
+			fallback = append(fallback, job)
+			continue
+		}
+		if err := repository.persistSub2AccountBinding(ctx, job.HubID, job.DeliveryItemID, accountID); err != nil {
+			_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", strconv.FormatInt(accountID, 10), err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+			continue
+		}
+		knownReady = append(knownReady, credentialRepushResolvedJob{job: job, accountID: accountID})
+	}
+	repository.applyCredentialRepushResolvedJobs(ctx, adapter, knownReady, concurrency, now)
+
+	if len(fallback) == 0 {
 		return nil
 	}
-	jobsCh := make(chan resolved)
+	var snapshot credentialRepushAccountSnapshot
+	if snapshotChannel != nil {
+		snapshot = <-snapshotChannel
+	} else {
+		snapshot.accounts, snapshot.err = adapter.ListSub2Accounts(ctx)
+	}
+	if snapshot.err != nil {
+		for _, job := range fallback {
+			_ = repository.finishCredentialRepushResolutionError(ctx, job, snapshot.err, now)
+		}
+		return snapshot.err
+	}
+
+	fallbackReady := make([]credentialRepushResolvedJob, 0, len(fallback))
+	details := make(map[int64]CustomerHubAccountHealth)
+	for _, job := range fallback {
+		matches, matchErr := matchSub2AccountCandidates(
+			ctx, adapter, snapshot.accounts, job.Email, job.WorkspaceID, details,
+		)
+		if matchErr != nil {
+			_ = repository.finishCredentialRepushResolutionError(ctx, job, matchErr, now)
+			continue
+		}
+		switch len(matches) {
+		case 0:
+			confirmed, confirmErr := repository.confirmCredentialRepushAccountAbsent(ctx, job, now)
+			if confirmErr != nil {
+				continue
+			}
+			if confirmed {
+				repository.reimportCredentialRepushSub2Job(ctx, adapter, job, now)
+			}
+			continue
+		case 1:
+			accountID := matches[0].ID
+			if err := repository.persistSub2AccountBinding(ctx, job.HubID, job.DeliveryItemID, accountID); err != nil {
+				_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", strconv.FormatInt(accountID, 10), err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+				continue
+			}
+			fallbackReady = append(fallbackReady, credentialRepushResolvedJob{job: job, accountID: accountID})
+		default:
+			_ = repository.finishCredentialRepush(ctx, job, "manual_review", "failed", job.HubAccountID, ErrCustomerHubAccountAmbiguous.Error(), now, now)
+		}
+	}
+	repository.applyCredentialRepushResolvedJobs(ctx, adapter, fallbackReady, concurrency, now)
+	return nil
+}
+
+func (repository *CustomerRepository) applyCredentialRepushResolvedJobs(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	jobs []credentialRepushResolvedJob,
+	concurrency int,
+	now time.Time,
+) {
+	if concurrency > len(jobs) {
+		concurrency = len(jobs)
+	}
+	if concurrency < 1 {
+		return
+	}
+	jobsChannel := make(chan credentialRepushResolvedJob)
 	var wait sync.WaitGroup
 	for range concurrency {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			for item := range jobsCh {
+			for item := range jobsChannel {
 				repository.applyCredentialRepushJob(ctx, adapter, item.job, item.accountID, now)
 			}
 		}()
 	}
-	for _, item := range ready {
-		jobsCh <- item
+	for _, item := range jobs {
+		jobsChannel <- item
 	}
-	close(jobsCh)
+	close(jobsChannel)
 	wait.Wait()
-	_ = hubID
+}
+
+func customerHubConfigurationBlocked(err error) bool {
+	var management *CustomerHubManagementError
+	return errors.As(err, &management) && management.ConfigurationBlocked()
+}
+
+func customerHubStatusConfigurationBlocked(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden
+}
+
+func (repository *CustomerRepository) finishCredentialRepushResolutionError(
+	ctx context.Context,
+	job credentialRepushJob,
+	resolveErr error,
+	now time.Time,
+) error {
+	if customerHubConfigurationBlocked(resolveErr) {
+		return repository.deferCredentialRepushConfigurationBlocked(ctx, job, resolveErr.Error(), now)
+	}
+	state := "retryable"
+	verifyState := "none"
+	next := now.Add(credentialRepushBackoff(job.AttemptCount))
+	if errors.Is(resolveErr, ErrCustomerHubAccountAmbiguous) || errors.Is(resolveErr, ErrCustomerHubAccountIdentityMismatch) {
+		state = "manual_review"
+		verifyState = "failed"
+		next = now
+	}
+	return repository.finishCredentialRepush(ctx, job, state, verifyState, job.HubAccountID, resolveErr.Error(), next, now)
+}
+
+func (repository *CustomerRepository) deferCredentialRepushConfigurationBlocked(
+	ctx context.Context,
+	job credentialRepushJob,
+	message string,
+	now time.Time,
+) error {
+	message = safeManualAccountError(message)
+	tag, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_hub_credential_repush
+		SET state='deferred', verify_state='none',
+		    attempt_count=GREATEST(attempt_count-1, 0),
+		    last_error=$2, next_attempt_at=$3,
+		    lease_until=NULL, lease_token=NULL,
+		    completed_at=NULL, updated_at=$4
+		WHERE id=$1::uuid
+		  AND state='applying'
+		  AND lease_token=$5::uuid`,
+		job.ID, message, now.Add(5*time.Minute).UTC(), now.UTC(), job.LeaseToken)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("credential repush %s lease was superseded", job.ID)
+	}
+	return repository.markHubManagementUnauthorized(ctx, job.HubID, message, now)
+}
+
+func (repository *CustomerRepository) confirmCredentialRepushAccountAbsent(
+	ctx context.Context,
+	job credentialRepushJob,
+	now time.Time,
+) (bool, error) {
+	tx, err := repository.database.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var confirmations int
+	err = tx.QueryRow(ctx, `
+		UPDATE customer_hub_credential_repush
+		SET not_found_confirmations=LEAST(2, not_found_confirmations+1)::smallint,
+		    hub_account_id='', verify_state='none', updated_at=$2
+		WHERE id=$1::uuid
+		  AND state='applying'
+		  AND lease_token=$3::uuid
+		RETURNING not_found_confirmations`, job.ID, now.UTC(), job.LeaseToken).Scan(&confirmations)
+	if err != nil {
+		return false, err
+	}
+	if err := clearCredentialRepushSub2Binding(ctx, tx, job); err != nil {
+		return false, err
+	}
+	if confirmations < 2 {
+		message := fmt.Sprintf("complete Sub2 scan confirmed account absent (%d/2)", confirmations)
+		tag, err := tx.Exec(ctx, `
+			UPDATE customer_hub_credential_repush
+			SET state='retryable', last_error=$2, next_attempt_at=$3,
+			    lease_until=NULL, lease_token=NULL, completed_at=NULL, updated_at=$4
+			WHERE id=$1::uuid
+			  AND state='applying'
+			  AND lease_token=$5::uuid`,
+			job.ID, message, now.Add(credentialRepushBackoff(job.AttemptCount)).UTC(), now.UTC(), job.LeaseToken)
+		if err != nil {
+			return false, err
+		}
+		if tag.RowsAffected() != 1 {
+			return false, fmt.Errorf("credential repush %s lease was superseded", job.ID)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return confirmations >= 2, nil
+}
+
+func clearCredentialRepushSub2Binding(ctx context.Context, tx pgx.Tx, job credentialRepushJob) error {
+	expectedID, err := strconv.ParseInt(strings.TrimSpace(job.HubAccountID), 10, 64)
+	if err != nil || expectedID <= 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE supply_adapter_operations
+		SET hub_sub2_account_id=NULL, updated_at=NOW()
+		WHERE hub_id=$1::uuid AND delivery_item_id=$2::uuid
+		  AND operation='import' AND state='succeeded'
+		  AND hub_sub2_account_id=$3`, job.HubID, job.DeliveryItemID, expectedID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE customer_delivery_warranties
+		SET hub_account_id=NULL, updated_at=NOW(), version=version+1
+		WHERE hub_id=$1::uuid AND delivery_item_id=$2::uuid
+		  AND hub_account_id=$3`, job.HubID, job.DeliveryItemID, strconv.FormatInt(expectedID, 10)); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (repository *CustomerRepository) retryCredentialRepushMissingBinding(
+	ctx context.Context,
+	job credentialRepushJob,
+	message string,
+	now time.Time,
+) error {
+	tx, err := repository.database.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := clearCredentialRepushSub2Binding(ctx, tx, job); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE customer_hub_credential_repush
+		SET state='retryable', verify_state='none', hub_account_id='',
+		    not_found_confirmations=0, last_error=$2, next_attempt_at=$3,
+		    lease_until=NULL, lease_token=NULL, completed_at=NULL, updated_at=$4
+		WHERE id=$1::uuid
+		  AND state='applying'
+		  AND lease_token=$5::uuid`,
+		job.ID, safeManualAccountError(message), now.Add(credentialRepushBackoff(job.AttemptCount)).UTC(), now.UTC(), job.LeaseToken)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("credential repush %s lease was superseded", job.ID)
+	}
+	return tx.Commit(ctx)
 }
 
 func (repository *CustomerRepository) runCredentialRepushCPAHubBatch(
@@ -640,6 +934,13 @@ func (repository *CustomerRepository) runCredentialRepushCPAHubBatch(
 }
 
 func resolveCredentialRepushAccountID(ctx context.Context, adapter *CustomerHubHTTPAdapter, listed []CustomerHubAccountHealth, job credentialRepushJob) (int64, error) {
+	if listed == nil {
+		account, err := adapter.ResolveSub2Account(ctx, job.HubAccountID, job.Email, job.WorkspaceID)
+		if err != nil {
+			return 0, err
+		}
+		return account.ID, nil
+	}
 	storedGone := false
 	if id, err := strconv.ParseInt(strings.TrimSpace(job.HubAccountID), 10, 64); err == nil && id > 0 {
 		detail, err := adapter.GetSub2Account(ctx, id)
@@ -716,7 +1017,7 @@ func (repository *CustomerRepository) applyCredentialRepushJob(
 		return
 	}
 	if job.AttemptCount >= credentialRepushMaxAttempts {
-		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", hubAccountID, "max attempts exceeded", now, now)
+		_ = repository.finishCredentialRepush(ctx, job, "manual_review", "failed", hubAccountID, "max attempts exceeded", now, now)
 		return
 	}
 	current, err := repository.identityFingerprintCurrent(ctx, job.IdentityID, job.Fingerprint)
@@ -743,7 +1044,7 @@ func (repository *CustomerRepository) applyCredentialRepushJob(
 		if err != nil {
 			message = err.Error()
 		}
-		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", hubAccountID, message, now, now)
+		_ = repository.finishCredentialRepush(ctx, job, "manual_review", "failed", hubAccountID, message, now, now)
 		return
 	}
 	idempotencyKey := "credential-repush:" + job.DeliveryItemID + ":" + job.Fingerprint
@@ -751,18 +1052,34 @@ func (repository *CustomerRepository) applyCredentialRepushJob(
 	defer jobCancel()
 	if err := adapter.ApplySub2OAuthCredentials(jobCtx, accountID, credentialJSON, idempotencyKey); err != nil {
 		if isSub2AccountNotFound(err) {
-			log.Printf("credential repush sub2 id=%d gone; re-import hub=%s email=%s ws=%s", accountID, job.Config.HubID, job.Email, job.WorkspaceID)
-			repository.importCredentialRepushSub2(ctx, adapter, job, credentialJSON, now)
+			_ = repository.retryCredentialRepushMissingBinding(ctx, job, err.Error(), now)
+			return
+		}
+		if customerHubConfigurationBlocked(err) {
+			_ = repository.deferCredentialRepushConfigurationBlocked(ctx, job, err.Error(), now)
 			return
 		}
 		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 		return
 	}
-	verifyState := "none"
-	if shouldSampleCredentialRepushVerify(job.ID) {
-		verifyState = "pending"
+	verify, verifyErr := adapter.TestSub2Account(jobCtx, accountID)
+	if verifyErr != nil || customerHubStatusConfigurationBlocked(verify.HubStatusCode) || verify.AccountUnauthorized || !verify.OK {
+		message := "credential applied; Sub2 account verification failed"
+		if verifyErr != nil {
+			message = verifyErr.Error()
+		} else if strings.TrimSpace(verify.ErrorMessage) != "" {
+			message = verify.ErrorMessage
+		}
+		if customerHubConfigurationBlocked(verifyErr) || customerHubStatusConfigurationBlocked(verify.HubStatusCode) {
+			_ = repository.deferCredentialRepushConfigurationBlocked(ctx, job, message, now)
+		} else if verify.AccountUnauthorized {
+			_ = repository.finishCredentialRepush(ctx, job, "manual_review", "failed", hubAccountID, message, now, now)
+		} else {
+			_ = repository.finishCredentialRepush(ctx, job, "retryable", "failed", hubAccountID, message, now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		}
+		return
 	}
-	if err := repository.commitCredentialRepushSuccess(ctx, job, hubAccountID, verifyState, now); err != nil {
+	if err := repository.commitCredentialRepushSuccess(ctx, job, hubAccountID, "ok", now); err != nil {
 		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 	}
 }
@@ -774,7 +1091,7 @@ func (repository *CustomerRepository) reimportCredentialRepushSub2Job(
 	now time.Time,
 ) {
 	if job.AttemptCount >= credentialRepushMaxAttempts {
-		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", "", "max attempts exceeded", now, now)
+		_ = repository.finishCredentialRepush(ctx, job, "manual_review", "failed", "", "max attempts exceeded", now, now)
 		return
 	}
 	current, err := repository.identityFingerprintCurrent(ctx, job.IdentityID, job.Fingerprint)
@@ -801,7 +1118,7 @@ func (repository *CustomerRepository) reimportCredentialRepushSub2Job(
 		if err != nil {
 			message = err.Error()
 		}
-		_ = repository.finishCredentialRepush(ctx, job, "failed", "none", "", message, now, now)
+		_ = repository.finishCredentialRepush(ctx, job, "manual_review", "failed", "", message, now, now)
 		return
 	}
 	repository.importCredentialRepushSub2(ctx, adapter, job, credentialJSON, now)
@@ -848,11 +1165,29 @@ func (repository *CustomerRepository) importCredentialRepushSub2(
 		}
 		hubAccountID = strconv.FormatInt(matched.ID, 10)
 	}
-	verifyState := "none"
-	if shouldSampleCredentialRepushVerify(job.ID) {
-		verifyState = "pending"
+	accountID, parseErr := strconv.ParseInt(hubAccountID, 10, 64)
+	if parseErr != nil || accountID <= 0 {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, "reimport returned an invalid Sub2 account id", now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
 	}
-	if err := repository.commitCredentialRepushSuccess(ctx, job, hubAccountID, verifyState, now); err != nil {
+	if err := repository.persistSub2AccountBinding(ctx, job.HubID, job.DeliveryItemID, accountID); err != nil {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	verifyCtx, verifyCancel := context.WithTimeout(context.Background(), credentialRepushJobTimeout())
+	defer verifyCancel()
+	verify, verifyErr := reimport.TestSub2Account(verifyCtx, accountID)
+	if verifyErr != nil || verify.HubUnauthorized || verify.AccountUnauthorized || !verify.OK {
+		message := "credential reimported; Sub2 account verification failed"
+		if verifyErr != nil {
+			message = verifyErr.Error()
+		} else if strings.TrimSpace(verify.ErrorMessage) != "" {
+			message = verify.ErrorMessage
+		}
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "failed", hubAccountID, message, now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	if err := repository.commitCredentialRepushSuccess(ctx, job, hubAccountID, "ok", now); err != nil {
 		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 	}
 }
@@ -1088,7 +1423,7 @@ func (repository *CustomerRepository) finishCredentialRepush(
 	if len(message) > 500 {
 		message = message[:500]
 	}
-	if state == "succeeded" || state == "failed" || state == "skipped" {
+	if state == "succeeded" || state == "failed" || state == "skipped" || state == "manual_review" {
 		tag, err := repository.database.pool.Exec(ctx, `
 			UPDATE customer_hub_credential_repush
 			SET state=$2,
@@ -1162,7 +1497,6 @@ func (repository *CustomerRepository) processCredentialRepushVerifies(ctx contex
 		JOIN customer_hub_connections hub ON hub.id = job.hub_id
 		WHERE job.state = 'succeeded'
 		  AND job.verify_state = 'pending'
-		  AND warranty.warranty_expires_at > $1
 		  AND (job.lease_until IS NULL OR job.lease_until <= $1)
 		ORDER BY job.updated_at
 		LIMIT $2

@@ -44,6 +44,7 @@ var requiredSupplyMigrations = []string{
 	"044_hub_monitor_group.sql",
 	"045_customer_credential_recoveries.sql",
 	"046_agent_uid_site_admin.sql",
+	"047_sub2_account_binding.sql",
 }
 
 type RequiredSupplySchemaError struct {

@@ -229,7 +229,7 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "failed", "", 0, err.Error(), clock())
 			continue
 		}
-		hubAccount, err := adapter.MatchSub2Account(ctx, target.Email, target.WorkspaceID)
+		hubAccount, err := adapter.ResolveSub2Account(ctx, target.HubAccountID, target.Email, target.WorkspaceID)
 		if err != nil {
 			result.Failed++
 			targetErrors = append(targetErrors, fmt.Errorf("Hub %s account match: %w", target.Config.HubID, err))
@@ -246,6 +246,14 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 			continue
 		}
 		hubAccountID := strconv.FormatInt(hubAccount.ID, 10)
+		if err := repository.persistSub2AccountBinding(ctx, target.HubID, target.DeliveryItemID, hubAccount.ID); err != nil {
+			result.Failed++
+			targetErrors = append(targetErrors, fmt.Errorf("Hub %s account binding: %w", target.Config.HubID, err))
+			failedAt := clock()
+			_ = repository.finishSupplyAccountPropagation(ctx, idempotencyKey, "retryable", hubAccountID, 0, safeManualAccountError(err.Error()), failedAt)
+			_ = repository.markDeliveryWarranty(ctx, target.WarrantyID, "retry_wait", hubAccountID, safeManualAccountError(err.Error()), 0, failedAt.Add(deliveryWarrantyPollInterval), failedAt, false)
+			continue
+		}
 		if err := adapter.ApplySub2OAuthCredentials(ctx, hubAccount.ID, credentialJSON, idempotencyKey); err != nil {
 			result.Failed++
 			targetErrors = append(targetErrors, fmt.Errorf("Hub %s credential apply: %w", target.Config.HubID, err))
@@ -357,7 +365,7 @@ func supplyAccountReadyToPropagate(state string, credentialsUpdatedAt, lastCheck
 func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx context.Context, identityID string, now time.Time) ([]supplyAccountPropagationTarget, error) {
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT warranty.id, warranty.delivery_item_id, warranty.hub_id, warranty.organization_id,
-		       COALESCE(warranty.hub_account_id,''), warranty.email_normalized,
+		       COALESCE(binding.hub_sub2_account_id::TEXT, warranty.hub_account_id,''), warranty.email_normalized,
 		       warranty.workspace_external_id, warranty.warranty_expires_at,
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
@@ -366,6 +374,16 @@ func (repository *CustomerRepository) loadSupplyAccountPropagationTargets(ctx co
 		JOIN supply_delivery_items item ON item.id=warranty.delivery_item_id
 		JOIN supply_units unit ON unit.id=item.supply_unit_id
 		JOIN customer_hub_connections hub ON hub.id=warranty.hub_id
+		LEFT JOIN LATERAL (
+		    SELECT operation.hub_sub2_account_id
+		    FROM supply_adapter_operations operation
+		    WHERE operation.hub_id=warranty.hub_id
+		      AND operation.delivery_item_id=warranty.delivery_item_id
+		      AND operation.operation='import'
+		      AND operation.state='succeeded'
+		    ORDER BY operation.updated_at DESC, operation.id DESC
+		    LIMIT 1
+		) binding ON TRUE
 		WHERE unit.identity_id=$1
 		  AND warranty.warranty_expires_at>$2
 		  AND hub.hub_type='sub2api'

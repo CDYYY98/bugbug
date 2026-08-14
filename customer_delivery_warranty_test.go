@@ -91,3 +91,41 @@ func TestDeliveryWarrantySignalsOnlyRepairAuthenticationFailures(t *testing.T) {
 		t.Fatal("warranty fingerprint validation failed")
 	}
 }
+
+func TestDeliveryWarrantyHubAccountReferenceSeparatesSub2AndCPA(t *testing.T) {
+	tests := []struct {
+		name              string
+		hubType           string
+		sub2AccountID     int64
+		externalReference string
+		want              string
+	}{
+		{
+			name:              "sub2 numeric binding",
+			hubType:           "sub2api",
+			sub2AccountID:     71,
+			externalReference: "user@example.test.workspace",
+			want:              "71",
+		},
+		{
+			name:              "sub2 never falls back to display name",
+			hubType:           "sub2api",
+			externalReference: "12345",
+			want:              "",
+		},
+		{
+			name:              "cpa keeps filename",
+			hubType:           "cpa",
+			sub2AccountID:     71,
+			externalReference: "12345.json",
+			want:              "12345.json",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := deliveryWarrantyHubAccountReference(test.hubType, test.sub2AccountID, test.externalReference); got != test.want {
+				t.Fatalf("reference=%q want %q", got, test.want)
+			}
+		})
+	}
+}

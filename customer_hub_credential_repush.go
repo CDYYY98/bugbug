@@ -46,21 +46,23 @@ func credentialRepushJobTimeout() time.Duration {
 }
 
 type credentialRepushJob struct {
-	ID             string
-	OrganizationID string
-	HubID          string
-	IdentityID     string
-	DeliveryItemID string
-	WarrantyID     string
-	Fingerprint    string
-	HubAccountID   string
-	AttemptCount   int
-	NotFoundCount  int
-	LeaseToken     string
-	Email          string
-	WorkspaceID    string
-	SecretRef      string
-	Config         CustomerHubAdapterConfig
+	ID               string
+	OrganizationID   string
+	HubID            string
+	IdentityID       string
+	DeliveryItemID   string
+	WarrantyID       string
+	Fingerprint      string
+	HubAccountID     string
+	AttemptCount     int
+	NotFoundCount    int
+	LeaseToken       string
+	Email            string
+	WorkspaceID      string
+	ProductName      string
+	EffectiveSeconds int
+	SecretRef        string
+	Config           CustomerHubAdapterConfig
 }
 
 type credentialRepushIdentity struct {
@@ -515,6 +517,8 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 		       COALESCE(job.hub_account_id, ''), job.attempt_count, job.not_found_confirmations,
 		       warranty.email_normalized, warranty.workspace_external_id,
 		       revision.secret_ref,
+		       COALESCE(NULLIF(take.product_name_snapshot, ''), NULLIF(product.name, ''), product.code, ''),
+		       COALESCE(delivery_item.effective_seconds, 0),
 		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
 		       hub.account_concurrency, hub.account_priority
@@ -524,6 +528,12 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 		JOIN customer_auto_replenish_settings settings
 		  ON settings.organization_id = job.organization_id
 		JOIN supply_identities identity ON identity.id = job.identity_id
+		LEFT JOIN supply_delivery_items delivery_item ON delivery_item.id = job.delivery_item_id
+		LEFT JOIN supply_delivery_batches delivery_batch ON delivery_batch.id = delivery_item.batch_id
+		LEFT JOIN customer_pickup_orders pickup ON pickup.id = delivery_batch.commerce_order_id
+		LEFT JOIN customer_products product ON product.id = pickup.product_id
+		LEFT JOIN customer_pickup_takes take
+		  ON take.pickup_order_id = pickup.id AND take.wave_ordinal = delivery_batch.wave_ordinal
 		JOIN LATERAL (
 			SELECT credential.secret_ref
 			FROM supply_credential_revisions credential
@@ -576,6 +586,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 			&job.ID, &job.OrganizationID, &job.HubID, &job.IdentityID, &job.DeliveryItemID,
 			&job.WarrantyID, &job.Fingerprint, &job.HubAccountID, &job.AttemptCount, &job.NotFoundCount,
 			&job.Email, &job.WorkspaceID, &job.SecretRef,
+			&job.ProductName, &job.EffectiveSeconds,
 			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
 		); err != nil {
 			rows.Close()
@@ -1196,11 +1207,14 @@ func (repository *CustomerRepository) importCredentialRepushSub2(
 		DeliveryItemID: job.DeliveryItemID,
 		IdempotencyKey: "credential-repush-reimport:" + job.DeliveryItemID + ":" + job.Fingerprint,
 		Item: SupplyDeliveryItem{
-			ID:          job.DeliveryItemID,
-			Email:       job.Email,
-			WorkspaceID: job.WorkspaceID,
-			Sub2Account: credentialJSON,
-			State:       supplyItemAllocated,
+			ID:               job.DeliveryItemID,
+			IdentityID:       job.IdentityID,
+			Email:            job.Email,
+			WorkspaceID:      job.WorkspaceID,
+			ProductName:      job.ProductName,
+			EffectiveSeconds: job.EffectiveSeconds,
+			Sub2Account:      credentialJSON,
+			State:            supplyItemAllocated,
 		},
 	})
 	if err != nil {
@@ -1291,10 +1305,14 @@ func (repository *CustomerRepository) applyCredentialRepushCPAJob(
 		return
 	}
 	item := SupplyDeliveryItem{
-		ID:          job.DeliveryItemID,
-		Email:       job.Email,
-		WorkspaceID: job.WorkspaceID,
-		CPAAuthFile: cpaFile,
+		ID:                  job.DeliveryItemID,
+		IdentityID:          job.IdentityID,
+		Email:               job.Email,
+		WorkspaceID:         job.WorkspaceID,
+		ProductName:         job.ProductName,
+		EffectiveSeconds:    job.EffectiveSeconds,
+		CPAAuthFile:         cpaFile,
+		CPAFileNameOverride: trustedCPAFileNameOverride(job.HubAccountID),
 	}
 	filename := cpaFilename(cpaFile, item)
 	if filename == "" {

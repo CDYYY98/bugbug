@@ -30,6 +30,10 @@ type SupplyImportAdapter interface {
 	Import(context.Context, SupplyImportOperation) (SupplyImportReceipt, error)
 }
 
+type supplyImportBatchValidator interface {
+	ValidateSupplyImportBatch([]SupplyDeliveryItem) error
+}
+
 // SupplyAuthPresenceChecker optionally lets push reconcile uncertain ops against
 // the remote hub (e.g. CPA auth-file list) before deciding retry vs keep.
 type SupplyAuthPresenceChecker interface {
@@ -81,6 +85,11 @@ func RunSupplyImportBatch(
 	sorted, err := validateSupplyDeliveryItems(orderID, items, now())
 	if err != nil {
 		return nil, err
+	}
+	if validator, ok := adapter.(supplyImportBatchValidator); ok {
+		if err := validator.ValidateSupplyImportBatch(sorted); err != nil {
+			return nil, err
+		}
 	}
 	if concurrency > len(sorted) {
 		concurrency = len(sorted)

@@ -36,6 +36,10 @@ type SupplyDeliveryItem struct {
 	ExpiresAt        time.Time
 	Sub2Account      json.RawMessage
 	CPAAuthFile      json.RawMessage
+	// CPAFileNameOverride is an in-memory target used only when refreshing an
+	// existing CPA auth-file. It keeps legacy deliveries on their recorded Hub
+	// filename instead of creating a duplicate during credential repush.
+	CPAFileNameOverride string
 }
 
 // CPAAuthFile is the flat Codex auth-file shape accepted by CLIProxyAPI's

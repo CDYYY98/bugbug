@@ -22,6 +22,44 @@ func (cpaWorkspaceModule) PinCandidates(ctx context.Context, repository *Custome
 	if repository == nil || repository.database == nil || repository.database.pool == nil || workspaceID == "" {
 		return nil, nil
 	}
+	seen := map[string]struct{}{}
+	pins := make([]ProbePin, 0, 10)
+	add := func(ref string) {
+		ref = trustedCPAFileNameOverride(ref)
+		if ref == "" {
+			return
+		}
+		key := normalizeCPAAuthFileName(ref)
+		if _, exists := seen[key]; exists || len(pins) >= 10 {
+			return
+		}
+		seen[key] = struct{}{}
+		pins = append(pins, ProbePin{Ref: ref, WorkspaceID: workspaceID})
+	}
+	// Prefer the exact filename recorded when this Hub received the delivery.
+	// This supports both the current product--remaining--workspace naming and
+	// historical email.workspace files without guessing from an email address.
+	if adapter != nil && strings.TrimSpace(adapter.config.InternalID) != "" {
+		rows, err := repository.database.pool.Query(ctx, `
+			SELECT DISTINCT warranty.hub_account_id
+			FROM customer_delivery_warranties warranty
+			WHERE warranty.hub_id=$1::uuid
+			  AND lower(warranty.workspace_external_id)=$2
+			  AND lower(COALESCE(warranty.hub_account_id, '')) LIKE '%.json'
+			LIMIT 10`, adapter.config.InternalID, workspaceID)
+		if err == nil {
+			for rows.Next() {
+				var ref string
+				if scanErr := rows.Scan(&ref); scanErr == nil {
+					add(ref)
+				}
+			}
+			rows.Close()
+		}
+	}
+	if len(pins) > 0 {
+		return pins, nil
+	}
 	short := hubWorkspaceShortID(workspaceID)
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT DISTINCT lower(email)
@@ -44,7 +82,6 @@ func (cpaWorkspaceModule) PinCandidates(ctx context.Context, repository *Custome
 		return nil, err
 	}
 	defer rows.Close()
-	pins := make([]ProbePin, 0, 10)
 	for rows.Next() {
 		var email string
 		if err := rows.Scan(&email); err != nil {
@@ -54,13 +91,13 @@ func (cpaWorkspaceModule) PinCandidates(ctx context.Context, repository *Custome
 		if email == "" || short == "" {
 			continue
 		}
-		pins = append(pins, ProbePin{Ref: email + "." + short + ".json", WorkspaceID: workspaceID})
+		add(email + "." + short + ".json")
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	if len(pins) == 0 && short != "" {
-		pins = append(pins, ProbePin{Ref: "probe." + short + ".json", WorkspaceID: workspaceID})
+		add("probe." + short + ".json")
 	}
 	return pins, nil
 }

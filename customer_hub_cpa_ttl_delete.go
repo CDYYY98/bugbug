@@ -241,7 +241,7 @@ func (repository *CustomerRepository) markDeliveryWarrantiesExpired(ctx context.
 	}
 	command, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_delivery_warranties
-		SET state='expired', lease_until=NULL, updated_at=$2, version=version+1
+		SET state='expired', lease_until=NULL, lease_token=NULL, updated_at=$2, version=version+1
 		WHERE id = ANY($1::uuid[]) AND state <> 'expired'`, ids, now.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("mark delivery warranties expired: %w", err)

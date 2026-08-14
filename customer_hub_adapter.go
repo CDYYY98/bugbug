@@ -27,7 +27,23 @@ const (
 	cpaAuthFilesPath          = "/v0/management/auth-files"
 	cpaAuthFilesStatusPath    = "/v0/management/auth-files/status"
 	cpaAuthNamesCacheTTL      = 15 * time.Second
+	customerHubBodyLimit      = int64(8 << 20)
 )
+
+type CustomerHubResponseTooLargeError struct {
+	Limit         int64
+	ContentLength int64
+}
+
+func (err *CustomerHubResponseTooLargeError) Error() string {
+	if err == nil {
+		return "customer Hub response exceeded the safety limit"
+	}
+	if err.ContentLength > 0 {
+		return fmt.Sprintf("customer Hub response is too large: content_length=%d limit=%d", err.ContentLength, err.Limit)
+	}
+	return fmt.Sprintf("customer Hub response is too large: limit=%d", err.Limit)
+}
 
 type CustomerHubAdapterConfig struct {
 	InternalID          string
@@ -487,27 +503,30 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	if err != nil {
 		return SupplyImportReceipt{}, err
 	}
+	if outcome.Updated > 0 && outcome.AccountID <= 0 {
+		return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 updated account response omitted account_id", ErrSupplyOperationUncertain)
+	}
+	if outcome.AccountID <= 0 {
+		matched, matchErr := adapter.ResolveSub2Account(ctx, "", operation.Item.Email, operation.Item.WorkspaceID)
+		if matchErr != nil {
+			return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 import succeeded but numeric account id could not be resolved: %v", ErrSupplyOperationUncertain, matchErr)
+		}
+		outcome.AccountID = matched.ID
+	}
 	// Sub2API applies the requested name when creating an account, but its
 	// update_existing branch only replaces credentials. Explicitly rename an
 	// updated account so its display name stays aligned with the CPA auth-file
 	// name (without the .json suffix).
 	if outcome.Updated > 0 {
-		if outcome.AccountID <= 0 {
-			return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 updated account response omitted account_id", ErrSupplyOperationUncertain)
-		}
 		if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
 			return SupplyImportReceipt{}, err
 		}
 	}
-	if outcome.AccountID > 0 {
-		if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
-			return SupplyImportReceipt{}, err
-		}
+	if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
+		return SupplyImportReceipt{}, err
 	}
 	receipt := SupplyImportReceipt{ExternalReference: name}
-	if outcome.AccountID > 0 {
-		receipt.AccountID = outcome.AccountID
-	}
+	receipt.AccountID = outcome.AccountID
 	return receipt, nil
 }
 
@@ -1332,17 +1351,41 @@ func (adapter *CustomerHubHTTPAdapter) endpoint(pathname string) string {
 	return parsed.String()
 }
 
+func (adapter *CustomerHubHTTPAdapter) doRaw(request *http.Request) (*http.Response, error) {
+	return adapter.client.Do(request)
+}
+
 func (adapter *CustomerHubHTTPAdapter) do(request *http.Request) (*http.Response, []byte, error) {
-	response, err := adapter.client.Do(request)
+	response, err := adapter.doRaw(request)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer response.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	if readErr != nil {
-		return response, nil, readErr
+	body, err := readCustomerHubResponseBody(response, customerHubBodyLimit)
+	return response, body, err
+}
+
+func readCustomerHubResponseBody(response *http.Response, limit int64) ([]byte, error) {
+	if response == nil || response.Body == nil {
+		return nil, errors.New("customer Hub response body is unavailable")
 	}
-	return response, body, nil
+	if response.ContentLength > limit {
+		return nil, &CustomerHubResponseTooLargeError{
+			Limit:         limit,
+			ContentLength: response.ContentLength,
+		}
+	}
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if readErr != nil {
+		return nil, readErr
+	}
+	if int64(len(body)) > limit {
+		return nil, &CustomerHubResponseTooLargeError{
+			Limit:         limit,
+			ContentLength: response.ContentLength,
+		}
+	}
+	return body, nil
 }
 
 func extractHubGroups(body []byte) []CustomerHubGroup {

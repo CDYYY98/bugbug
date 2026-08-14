@@ -198,6 +198,40 @@ func newSub2HealthTestAdapter(t *testing.T, server *httptest.Server) *CustomerHu
 	return adapter
 }
 
+func TestApplySub2OAuthCredentialsEnablesScheduling(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	var applyCalls, enableCalls int
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == sub2HealthPath+"/21/apply-oauth-credentials":
+			applyCalls++
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case r.Method == http.MethodPut && r.URL.Path == sub2HealthPath+"/21":
+			enableCalls++
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload["schedulable"] != true {
+				t.Fatalf("enable payload = %#v", payload)
+			}
+			_, _ = w.Write([]byte(`{"success":true}`))
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	adapter := newSub2HealthTestAdapter(t, server)
+	accountJSON := json.RawMessage(`{"credentials":{"access_token":"new-access","refresh_token":"new-refresh","email":"match@example.com"}}`)
+	if err := adapter.ApplySub2OAuthCredentials(t.Context(), 21, accountJSON, "idem-apply"); err != nil {
+		t.Fatal(err)
+	}
+	if applyCalls != 1 || enableCalls != 1 {
+		t.Fatalf("apply=%d enable=%d, want 1 each", applyCalls, enableCalls)
+	}
+}
+
 func healthTestJWT(t *testing.T, payload map[string]any) string {
 	t.Helper()
 	raw, err := json.Marshal(payload)

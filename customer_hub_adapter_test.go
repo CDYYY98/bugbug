@@ -35,7 +35,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload["concurrency"].(float64) != 77 || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
+		if payload["concurrency"].(float64) != 77 || payload["priority"].(float64) != 4 || payload["schedulable"] != true || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
 			t.Fatalf("unexpected payload flags: %#v", payload)
 		}
 		wantName := "first@example.com.workspace"
@@ -65,7 +65,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
 	}))
 	defer server.Close()
-	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, AccountConcurrency: 77, UpdateExisting: false}, server.Client())
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, AccountConcurrency: 77, AccountPriority: 4, UpdateExisting: false}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,6 +114,9 @@ func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 			}
 			if payload["name"] != wantName {
 				t.Fatalf("updated account name = %v, want %q", payload["name"], wantName)
+			}
+			if payload["schedulable"] != true {
+				t.Fatalf("re-added account schedulable = %v, want true", payload["schedulable"])
 			}
 			_, _ = w.Write([]byte(`{"data":{"id":321,"name":"ok"}}`))
 		default:

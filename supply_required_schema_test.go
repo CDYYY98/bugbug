@@ -25,6 +25,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"040_auto_replenish_pipeline.sql",
 		"041_auto_replenish_recovery_hardening.sql",
 		"042_customer_order_aftercare.sql",
+		"043_hub_account_priority.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -52,6 +53,25 @@ func TestCustomerOrderAftercareMigrationContract(t *testing.T) {
 	} {
 		if !strings.Contains(source, required) {
 			t.Fatalf("migration 042 missing %q", required)
+		}
+	}
+}
+
+func TestHubAccountPriorityMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/043_hub_account_priority.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"customer_hub_connections",
+		"account_priority",
+		"DEFAULT 0",
+		"account_priority >= 0",
+		"account_priority <= 1000",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 043 missing %q", required)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -131,6 +132,10 @@ func (adapter *CustomerHubHTTPAdapter) ApplySub2OAuthCredentials(ctx context.Con
 	}
 	if message := sub2ManagementEnvelopeError(body); message != "" {
 		return &CustomerHubManagementError{Operation: "apply_oauth_credentials", StatusCode: response.StatusCode, Message: message}
+	}
+	if err := adapter.enableSub2AccountScheduling(ctx, id); err != nil {
+		log.Printf("sub2 account %d credentials applied but enabling schedulable failed: %v", id, err)
+		return err
 	}
 	return nil
 }

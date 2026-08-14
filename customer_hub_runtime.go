@@ -19,11 +19,11 @@ func (repository *CustomerRepository) LoadCustomerHubAdapterConfig(ctx context.C
 	var keyCipher, groupRaw []byte
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT id, public_id, hub_type, base_url, api_key_cipher, group_ids_json,
-		       account_concurrency, update_existing, live_push_enabled
+		       account_concurrency, account_priority, update_existing, live_push_enabled
 		FROM customer_hub_connections
 		WHERE public_id = $1 AND organization_id = $2`, publicID, principal.OrganizationID).Scan(
 		&config.InternalID, &config.HubID, &config.HubType, &config.BaseURL, &keyCipher, &groupRaw,
-		&config.AccountConcurrency, &config.UpdateExisting, &config.LivePushEnabled,
+		&config.AccountConcurrency, &config.AccountPriority, &config.UpdateExisting, &config.LivePushEnabled,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CustomerHubAdapterConfig{}, ErrHubNotFound

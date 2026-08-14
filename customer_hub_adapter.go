@@ -20,7 +20,7 @@ import (
 
 const (
 	sub2ImportPath            = "/api/v1/admin/accounts/import/codex-session"
-	sub2ImportContractVersion = "sub2-codex-session-v3"
+	sub2ImportContractVersion = "sub2-codex-session-v4"
 	sub2GroupsPath            = "/api/v1/admin/groups"
 	sub2HealthPath            = "/api/v1/admin/accounts"
 	cpaAuthFilesPath          = "/v0/management/auth-files"
@@ -36,6 +36,7 @@ type CustomerHubAdapterConfig struct {
 	APIKey             string
 	GroupIDs           []int
 	AccountConcurrency int
+	AccountPriority    int
 	UpdateExisting     bool
 	LivePushEnabled    bool
 }
@@ -105,6 +106,7 @@ func NewCustomerHubHTTPAdapter(config CustomerHubAdapterConfig, client *http.Cli
 	if config.AccountConcurrency <= 0 {
 		config.AccountConcurrency = 20
 	}
+	config.AccountPriority = normalizeHubAccountPriority(config.AccountPriority)
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
@@ -440,7 +442,7 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 		return SupplyImportReceipt{}, err
 	}
 	name := sub2ImportName(raw, operation.Item)
-	payload := BuildSub2ImportPayload(content, name, adapter.config.GroupIDs, adapter.config.AccountConcurrency, adapter.config.UpdateExisting)
+	payload := BuildSub2ImportPayload(content, name, adapter.config.GroupIDs, adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting)
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2ImportPath, payload)
 	if err != nil {
 		return SupplyImportReceipt{}, err
@@ -518,16 +520,27 @@ func parseSub2ImportOutcome(body []byte) (sub2ImportOutcome, error) {
 }
 
 func (adapter *CustomerHubHTTPAdapter) updateSub2AccountName(ctx context.Context, accountID int64, name string) error {
-	request, err := adapter.newJSONRequest(ctx, http.MethodPut, fmt.Sprintf("%s/%d", sub2HealthPath, accountID), map[string]string{"name": name})
+	return adapter.patchSub2Account(ctx, accountID, map[string]any{"name": name, "schedulable": true}, "rename")
+}
+
+func (adapter *CustomerHubHTTPAdapter) enableSub2AccountScheduling(ctx context.Context, accountID int64) error {
+	return adapter.patchSub2Account(ctx, accountID, map[string]any{"schedulable": true}, "enable_schedulable")
+}
+
+func (adapter *CustomerHubHTTPAdapter) patchSub2Account(ctx context.Context, accountID int64, payload map[string]any, operation string) error {
+	if accountID <= 0 {
+		return errors.New("sub2 account id must be positive")
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodPut, fmt.Sprintf("%s/%d", sub2HealthPath, accountID), payload)
 	if err != nil {
 		return err
 	}
 	response, _, err := adapter.do(request)
 	if err != nil {
-		return fmt.Errorf("%w: sub2 account rename request failed", ErrSupplyOperationUncertain)
+		return fmt.Errorf("%w: sub2 account %s request failed", ErrSupplyOperationUncertain, operation)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("%w: sub2 account rename http_%d", ErrSupplyOperationUncertain, response.StatusCode)
+		return fmt.Errorf("%w: sub2 account %s http_%d", ErrSupplyOperationUncertain, operation, response.StatusCode)
 	}
 	return nil
 }

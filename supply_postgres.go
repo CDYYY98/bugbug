@@ -40,6 +40,7 @@ var requiredSupplyMigrations = []string{
 	"040_auto_replenish_pipeline.sql",
 	"041_auto_replenish_recovery_hardening.sql",
 	"042_customer_order_aftercare.sql",
+	"043_hub_account_priority.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -259,6 +260,14 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				SELECT 1 FROM information_schema.columns
 				WHERE table_schema=current_schema()
 				  AND table_name='customer_hub_credential_repush' AND column_name='lease_token'
+			)`,
+		},
+		{
+			label: "customer_hub_connections.account_priority",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_hub_connections' AND column_name='account_priority'
 			)`,
 		},
 		{

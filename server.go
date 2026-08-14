@@ -31,6 +31,7 @@ type Server struct {
 	customers           *CustomerRepository
 	registrationLimiter *customerRegistrationLimiter
 	apiLimiter          *customerAPILimiter
+	hubStatusLimiter    *customerAPILimiter
 	mailer              *SMTPMailer
 	workerContext       context.Context
 	cancelWorkers       context.CancelFunc
@@ -53,6 +54,10 @@ type requestConfigPatch struct {
 }
 
 func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error) {
+	return newServer(store, supplyDatabases...)
+}
+
+func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error) {
 	auth, err := loadServerBasicAuth()
 	if err != nil {
 		return nil, err
@@ -79,7 +84,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	workerContext, cancelWorkers := context.WithCancel(context.Background())
 	server := &Server{
 		store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers,
-		registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv(),
+		registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), hubStatusLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv(),
 		workerContext: workerContext, cancelWorkers: cancelWorkers,
 	}
 	staticFS, err := fs.Sub(webAssets, "static")
@@ -191,6 +196,8 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("PUT /api/customer/hubs", server.customerUpsertHub)
 	server.mux.HandleFunc("POST /api/customer/hubs/{id}/validate", server.customerValidateHub)
 	server.mux.HandleFunc("GET /api/customer/hubs/{id}/groups", server.customerHubGroups)
+	server.mux.HandleFunc("GET /api/customer/hub-status", server.customerHubStatus)
+	server.mux.HandleFunc("POST /api/customer/hubs/{id}/status/refresh", server.customerRefreshHubStatus)
 	server.mux.HandleFunc("GET /api/customer/api-credentials", server.customerListAPICredentials)
 	server.mux.HandleFunc("POST /api/customer/api-credentials", server.customerCreateAPICredential)
 	server.mux.HandleFunc("DELETE /api/customer/api-credentials/{id}", server.customerRevokeAPICredential)
@@ -210,6 +217,7 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 		}
 		server.startWorker(server.runCredentialRepushWorker)
 		server.startWorker(server.runHubWorkspaceProbeWorker)
+		server.startWorker(server.runCustomerHubStatusWorker)
 		server.startWorker(func() {
 			customers.RunSupplyIngestWorkers(workerContext)
 			<-workerContext.Done()

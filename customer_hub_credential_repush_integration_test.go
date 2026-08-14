@@ -642,9 +642,6 @@ func (hub *credentialRepushGoneHub) serveHTTP(w http.ResponseWriter, request *ht
 		hub.applies++
 		hub.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true}`))
-	case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/test"):
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"type\":\"test_complete\",\"success\":true}\n\n"))
 	case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/schedulable"):
 		_, _ = w.Write([]byte(`{"success":true}`))
 	case request.Method == http.MethodPut:

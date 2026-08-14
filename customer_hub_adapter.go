@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -85,6 +86,11 @@ type CustomerHubProbeResult struct {
 type CustomerHubHTTPAdapter struct {
 	config CustomerHubAdapterConfig
 	client *http.Client
+
+	monitorGroupMu        sync.Mutex
+	monitorGroupAttempted bool
+	monitorGroup          CustomerHubGroup
+	monitorGroupErr       error
 
 	// Short-lived CPA auth-files list cache. AuthFilePresent used to GET the
 	// full management list per name; during multi-hundred reconcile/import that
@@ -474,7 +480,7 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 		return SupplyImportReceipt{}, err
 	}
 	if _, err := adapter.EnsureMonitorGroup(ctx); err != nil {
-		return SupplyImportReceipt{}, err
+		log.Printf("customer hub sub2 monitor group unavailable hub_public_id=%s; continuing account import: %v", strings.TrimSpace(adapter.config.HubID), err)
 	}
 	name := sub2ImportName(raw, operation.Item)
 	payload := BuildSub2ImportPayload(content, name, adapter.effectiveImportGroupIDs(), adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting)

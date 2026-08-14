@@ -44,6 +44,7 @@ var requiredSupplyMigrations = []string{
 	"044_hub_monitor_group.sql",
 	"045_customer_credential_recoveries.sql",
 	"046_agent_uid_site_admin.sql",
+	"047_customer_hub_status.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -272,6 +273,10 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				WHERE table_schema=current_schema()
 				  AND table_name='customer_hub_connections' AND column_name='account_priority'
 			)`,
+		},
+		{
+			label: "customer_hub_status_latest",
+			query: `SELECT to_regclass('customer_hub_status_latest') IS NOT NULL`,
 		},
 		{
 			label: "agent_rate_change_audits",

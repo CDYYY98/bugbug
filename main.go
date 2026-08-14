@@ -27,6 +27,7 @@ func main() {
 	opsRepushOrder := flag.String("ops-repush-order", "", "ops: push pickup order public id to hub and exit")
 	opsRepushHub := flag.String("ops-repush-hub", "", "ops: hub public id for -ops-repush-order")
 	flag.Parse()
+	var err error
 	opsMode := strings.TrimSpace(*opsCPAProbeHub) != "" || strings.TrimSpace(*opsRepushOrder) != ""
 
 	projectDir, err := os.Getwd()

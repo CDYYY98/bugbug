@@ -75,18 +75,27 @@ func (adapter *CustomerHubHTTPAdapter) EnsureMonitorGroup(ctx context.Context) (
 	if adapter.config.HubType != "sub2api" {
 		return CustomerHubGroup{}, nil
 	}
+	adapter.monitorGroupMu.Lock()
+	defer adapter.monitorGroupMu.Unlock()
+	if adapter.monitorGroupAttempted {
+		return adapter.monitorGroup, adapter.monitorGroupErr
+	}
+	adapter.monitorGroupAttempted = true
 	group, err := adapter.resolveMonitorGroup(ctx)
 	if err != nil {
-		return CustomerHubGroup{}, err
+		adapter.monitorGroupErr = err
+		return CustomerHubGroup{}, adapter.monitorGroupErr
 	}
 	adapter.config.MonitorGroupID = group.ID
 	adapter.config.MonitorGroupName = group.Name
 	if persist := adapter.config.PersistMonitorGroup; persist != nil {
 		if err := persist(ctx, group.ID, group.Name); err != nil {
-			return CustomerHubGroup{}, err
+			adapter.monitorGroupErr = err
+			return CustomerHubGroup{}, adapter.monitorGroupErr
 		}
 	}
-	return group, nil
+	adapter.monitorGroup = group
+	return adapter.monitorGroup, nil
 }
 
 func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) (CustomerHubGroup, error) {
@@ -125,7 +134,7 @@ func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) 
 	if status >= 200 && status < 300 && created.ID > 0 {
 		return created, nil
 	}
-	if status == http.StatusConflict || status == http.StatusBadRequest {
+	if status == http.StatusConflict || status == http.StatusBadRequest || status >= http.StatusInternalServerError {
 		groups, listErr := adapter.listAllSub2Groups(ctx)
 		if listErr != nil {
 			return CustomerHubGroup{}, listErr
@@ -199,10 +208,11 @@ func (adapter *CustomerHubHTTPAdapter) listAllSub2Groups(ctx context.Context) ([
 
 func (adapter *CustomerHubHTTPAdapter) createSub2Group(ctx context.Context, name string) (CustomerHubGroup, int, []byte, error) {
 	payload := map[string]any{
-		"name":         name,
-		"description":  sub2MonitorGroupDescription,
-		"platform":     sub2MonitorGroupPlatform,
-		"is_exclusive": false,
+		"name":            name,
+		"description":     sub2MonitorGroupDescription,
+		"platform":        sub2MonitorGroupPlatform,
+		"is_exclusive":    false,
+		"rate_multiplier": 1,
 	}
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2GroupsPath, payload)
 	if err != nil {

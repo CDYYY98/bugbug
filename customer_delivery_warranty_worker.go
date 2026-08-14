@@ -37,11 +37,6 @@ func (repository *CustomerRepository) ProcessDeliveryWarrantyRound(ctx context.C
 	if _, err := repository.syncDeliveryWarranties(ctx, now); err != nil {
 		return 0, err
 	}
-	if backfilled, err := repository.backfillSub2AccountBindings(ctx, now, client); err != nil {
-		log.Printf("Sub2 account binding backfill incomplete: backfilled=%d err=%v", backfilled, err)
-	} else if backfilled > 0 {
-		log.Printf("Sub2 account binding backfill completed: backfilled=%d", backfilled)
-	}
 	if expired, deleted, err := repository.expireAndDeleteCPAAuthFiles(ctx, now, client); err != nil {
 		return 0, err
 	} else if deleted > 0 {
@@ -69,29 +64,13 @@ func (repository *CustomerRepository) ProcessDeliveryWarrantyRound(ctx context.C
 			processErrors = append(processErrors, fmt.Errorf("delivery warranty hub %s: %w", batch.Config.HubID, err))
 			continue
 		}
-		needList := false
-		for _, warranty := range batch.Items {
-			if id, parseErr := strconv.ParseInt(strings.TrimSpace(warranty.HubAccountID), 10, 64); parseErr != nil || id <= 0 {
-				needList = true
-				break
-			}
-		}
-		var accounts []CustomerHubAccountHealth
-		var listErr error
-		if needList {
-			accounts, listErr = adapter.ListSub2Accounts(ctx)
-			if listErr != nil {
-				processErrors = append(processErrors, fmt.Errorf("list warranty hub %s accounts: %w", batch.Config.HubID, listErr))
-			}
+		accounts, err := adapter.ListSub2Accounts(ctx)
+		if err != nil {
+			repository.recordWarrantyHubFailure(ctx, batch, err, now)
+			processErrors = append(processErrors, fmt.Errorf("list warranty hub %s accounts: %w", batch.Config.HubID, err))
+			continue
 		}
 		for _, warranty := range batch.Items {
-			if listErr != nil {
-				if id, parseErr := strconv.ParseInt(strings.TrimSpace(warranty.HubAccountID), 10, 64); parseErr != nil || id <= 0 {
-					_ = repository.markDeliveryWarranty(ctx, warranty.ID, "retry_wait", warranty.HubAccountID, listErr.Error(), 0, now.Add(deliveryWarrantyPollInterval), now, false)
-					processed++
-					continue
-				}
-			}
 			if err := repository.processDeliveryWarranty(ctx, adapter, accounts, warranty, refresher, now); err != nil {
 				processErrors = append(processErrors, fmt.Errorf("delivery warranty %s: %w", warranty.ID, err))
 			}
@@ -111,9 +90,6 @@ func (repository *CustomerRepository) processDeliveryWarranty(ctx context.Contex
 		return repository.markDeliveryWarranty(ctx, warranty.ID, state, warranty.HubAccountID, err.Error(), 0, now.Add(deliveryWarrantyPollInterval), now, false)
 	}
 	accountID := strconv.FormatInt(account.ID, 10)
-	if err := repository.persistSub2AccountBinding(ctx, warranty.HubID, warranty.DeliveryItemID, account.ID); err != nil {
-		return repository.markDeliveryWarranty(ctx, warranty.ID, "retry_wait", accountID, err.Error(), 0, now.Add(deliveryWarrantyPollInterval), now, false)
-	}
 	if accountSignalsHealthy(account) {
 		if err := repository.completeActiveWarrantyRepair(ctx, warranty.ID, accountID, now); err != nil {
 			return err
@@ -207,34 +183,39 @@ func (repository *CustomerRepository) processDeliveryWarranty(ctx context.Contex
 }
 
 func matchDeliveryWarrantyAccount(ctx context.Context, adapter *CustomerHubHTTPAdapter, accounts []CustomerHubAccountHealth, warranty deliveryWarrantyRecord) (CustomerHubAccountHealth, error) {
-	if accounts == nil {
-		return adapter.ResolveSub2Account(ctx, warranty.HubAccountID, warranty.Email, warranty.WorkspaceID)
-	}
 	if numericID, err := strconv.ParseInt(strings.TrimSpace(warranty.HubAccountID), 10, 64); err == nil && numericID > 0 {
 		for _, account := range accounts {
 			if account.ID != numericID {
 				continue
 			}
-			candidate := account
-			if candidate.Email == "" || candidate.WorkspaceID == "" {
-				detail, detailErr := adapter.GetSub2Account(ctx, account.ID)
-				if detailErr != nil {
-					return CustomerHubAccountHealth{}, detailErr
-				}
-				candidate = detail
+			if normalizedEmail(account.Email) != normalizedEmail(warranty.Email) {
+				return CustomerHubAccountHealth{}, ErrCustomerHubAccountAmbiguous
 			}
-			if sub2AccountMatchesIdentity(candidate, warranty.Email, warranty.WorkspaceID) {
-				return candidate, nil
+			if account.WorkspaceID == "" {
+				return adapter.GetSub2Account(ctx, account.ID)
 			}
-			break
+			if account.WorkspaceID != warranty.WorkspaceID {
+				return CustomerHubAccountHealth{}, ErrCustomerHubAccountAmbiguous
+			}
+			return account, nil
 		}
 	}
-	matches, err := matchSub2AccountCandidates(
-		ctx, adapter, accounts, warranty.Email, warranty.WorkspaceID,
-		make(map[int64]CustomerHubAccountHealth),
-	)
-	if err != nil {
-		return CustomerHubAccountHealth{}, err
+	matches := make([]CustomerHubAccountHealth, 0, 1)
+	for _, account := range accounts {
+		if normalizedEmail(account.Email) != normalizedEmail(warranty.Email) {
+			continue
+		}
+		candidate := account
+		if strings.TrimSpace(candidate.WorkspaceID) == "" {
+			detail, err := adapter.GetSub2Account(ctx, candidate.ID)
+			if err != nil {
+				return CustomerHubAccountHealth{}, err
+			}
+			candidate = detail
+		}
+		if candidate.WorkspaceID == warranty.WorkspaceID {
+			matches = append(matches, candidate)
+		}
 	}
 	if len(matches) == 0 {
 		return CustomerHubAccountHealth{}, ErrCustomerHubAccountNotFound

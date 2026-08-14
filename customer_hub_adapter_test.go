@@ -22,17 +22,6 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		if serveSub2MonitorGroupAPI(w, r) {
 			return
 		}
-		if r.URL.Path == sub2HealthPath+"/123" {
-			switch r.Method {
-			case http.MethodGet:
-				_, _ = w.Write([]byte(`{"data":{"id":123,"group_ids":[7,8]}}`))
-			case http.MethodPut:
-				_, _ = w.Write([]byte(`{"data":{"id":123}}`))
-			default:
-				t.Fatalf("account method = %s", r.Method)
-			}
-			return
-		}
 		if r.URL.Path != sub2ImportPath {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
@@ -76,7 +65,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 				t.Fatalf("flattened content forwarded forbidden key %q: %#v", forbidden, flattened)
 			}
 		}
-		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0,"account_id":123}`))
+		_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret", GroupIDs: []int{7, 8}, MonitorGroupID: 12, AccountConcurrency: 77, AccountPriority: 4, UpdateExisting: false}, server.Client())
@@ -87,8 +76,8 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.ExternalReference == "" || receipt.AccountID != 123 {
-		t.Fatalf("receipt = %#v", receipt)
+	if receipt.ExternalReference == "" {
+		t.Fatalf("empty receipt")
 	}
 }
 

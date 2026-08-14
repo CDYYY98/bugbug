@@ -455,13 +455,6 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 	if err != nil {
 		return fmt.Errorf("collect updated identities for hub repush: %w", err)
 	}
-	enqueued := 0
-	if !credentialRepushEnvDisabled() && len(updatedIdentities) > 0 {
-		enqueued, err = repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, updatedIdentities, batchID, now, false)
-		if err != nil {
-			return fmt.Errorf("enqueue credential repush in shard finalise: %w", err)
-		}
-	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -473,8 +466,10 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 		// Do not enqueue Apply until secrets are durable; next re-auth/update can retry.
 		return nil
 	}
-	if enqueued > 0 {
-		log.Printf("credential repush enqueue after shard finalise jobs=%d", enqueued)
+	if !credentialRepushEnvDisabled() && len(updatedIdentities) > 0 {
+		if _, enqueueErr := repository.EnqueueCredentialRepushForUpdatedIdentities(ctx, updatedIdentities, batchID, time.Now().UTC()); enqueueErr != nil {
+			log.Printf("credential repush enqueue after shard finalise: %v", enqueueErr)
+		}
 	}
 	return nil
 }

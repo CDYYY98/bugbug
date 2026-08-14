@@ -108,7 +108,7 @@ func TestPickupPushGenerationBindsCPADestination(t *testing.T) {
 	}
 }
 
-func TestPickupPushGenerationAcceptsLegacyDigestForMigration(t *testing.T) {
+func TestPickupPushGenerationFailsClosedForLegacyDigest(t *testing.T) {
 	item := SupplyDeliveryItem{
 		ID:          "legacy-item",
 		Email:       "legacy@example.test",
@@ -124,10 +124,19 @@ func TestPickupPushGenerationAcceptsLegacyDigestForMigration(t *testing.T) {
 	if current == legacy {
 		t.Fatal("legacy and destination-bound digests unexpectedly match")
 	}
-	if got := pickupPushGenerationCompatibility(
-		"retryable", legacy, current, legacy,
-	); got != pickupPushGenerationCompatible {
-		t.Fatalf("legacy retry compatibility=%d, want compatible", got)
+	for state, want := range map[string]pickupPushGenerationAction{
+		"queued":    pickupPushGenerationFailClosed,
+		"running":   pickupPushGenerationFailClosed,
+		"retryable": pickupPushGenerationFailClosed,
+		"uncertain": pickupPushGenerationFailClosed,
+		"succeeded": pickupPushGenerationPreserveSucceeded,
+		"cancelled": pickupPushGenerationPreserveSucceeded,
+	} {
+		t.Run(state, func(t *testing.T) {
+			if got := pickupPushGenerationCompatibility(state, legacy, current, legacy); got != want {
+				t.Fatalf("legacy %s compatibility=%d, want %d", state, got, want)
+			}
+		})
 	}
 }
 

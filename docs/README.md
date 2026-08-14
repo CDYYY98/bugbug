@@ -1,6 +1,6 @@
 # Codex Flow 文档索引
 
-> 更新：2026-08-11  
+> 更新：2026-08-14<br>
 > 读法：先分清 **已部署事实** / **目标架构** / **外部或离线调研**，避免把参考站或计划表当成线上行为。
 
 ---
@@ -9,6 +9,7 @@
 
 | 文档 | 内容 |
 |---|---|
+| [updates/2026-08-14-pr51-pr53-integration.md](./updates/2026-08-14-pr51-pr53-integration.md) | PR #51/#53 综合更新：CPA workspace 下线、自动补池恢复、迁移 041、PostgreSQL CI、发布与回滚 |
 | [customer-api-and-state-machine.md](./customer-api-and-state-machine.md) | 客户/运营商业 HTTP 契约、鉴权、订单状态机、计费守恒 |
 | [openapi-customer-v0.yaml](./openapi-customer-v0.yaml) | 已部署客户 API 的 OpenAPI 3 草案（`/api/customer/*`） |
 | [customer-portal-ui-spec-from-screenshots.md](./customer-portal-ui-spec-from-screenshots.md) | 用户截图驱动的客户台 UI 复刻规格：全局壳、6 个 Tab、字段、文案、后端映射 |

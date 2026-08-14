@@ -7,6 +7,8 @@ import (
 )
 
 func TestNormalizeHubBaseURL(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_ALLOW_INSECURE", "")
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "")
 	got, err := normalizeHubBaseURL("https://hub.example.com/v1/")
 	if err != nil {
 		t.Fatal(err)

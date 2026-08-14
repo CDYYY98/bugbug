@@ -221,6 +221,9 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 	available := 0
 	total := 0
 	pages := 1
+	approximate := false
+	// Watermark math must count schedulable accounts only. `data.total` includes
+	// 401 / unschedulable seats; substituting it for available prevents refill.
 	for page := 1; page <= pages; page++ {
 		pathname := fmt.Sprintf("%s?page=%d&page_size=%d", sub2HealthPath, page, pageSize)
 		request, err := adapter.newJSONRequest(ctx, http.MethodGet, pathname, nil)
@@ -249,11 +252,7 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 			}
 		}
 		if !exact {
-			return CustomerHubCapacitySnapshot{
-				Available: total, ObservedAt: now.UTC(), Status: "available",
-				Note:        fmt.Sprintf("live sub2 capacity total=%d (approximate: schedulable/expiry fields unavailable)", total),
-				Approximate: true,
-			}, nil
+			approximate = true
 		}
 		available += items
 	}
@@ -261,7 +260,13 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 	if forecastLead > 0 {
 		note += fmt.Sprintf(" expires_after=%s", cutoff.Format(time.RFC3339))
 	}
-	return CustomerHubCapacitySnapshot{Available: available, ObservedAt: now.UTC(), Status: "available", Note: note}, nil
+	if approximate {
+		note += " (approximate: some schedulable/expiry fields were skipped)"
+	}
+	return CustomerHubCapacitySnapshot{
+		Available: available, ObservedAt: now.UTC(), Status: "available",
+		Note: note, Approximate: approximate,
+	}, nil
 }
 
 func parseSub2CapacityPage(body []byte, cutoff time.Time, requireExpiry bool) (available, total, pages int, exact bool, err error) {
@@ -305,8 +310,8 @@ func parseSub2CapacityPage(body []byte, cutoff time.Time, requireExpiry bool) (a
 			continue
 		}
 		if requireExpiry {
-			expiresAt, exists := timeFromAny(item["expires_at"])
-			if !exists {
+			expiresAt := hubExpiryTime(item["expires_at"])
+			if expiresAt == nil {
 				exact = false
 				continue
 			}

@@ -682,3 +682,42 @@ func TestNormalizeHubBaseURLRejectsLocalTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 14, 12, 0, 0, 0, time.UTC)
+	future := now.Add(24 * time.Hour).Unix()
+	past := now.Add(-time.Hour).Unix()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != sub2HealthPath {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"items": []any{
+					map[string]any{"schedulable": true, "expires_at": future},
+					map[string]any{"schedulable": false, "expires_at": future},
+					map[string]any{"schedulable": true, "expires_at": past},
+					map[string]any{"schedulable": true},
+				},
+				"total": 500,
+				"pages": 1,
+			},
+		})
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := adapter.SnapshotCapacity(t.Context(), now, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Available != 1 {
+		t.Fatalf("available=%d, want 1 schedulable seat rather than data.total=500", snapshot.Available)
+	}
+	if !snapshot.Approximate {
+		t.Fatal("missing expiry should mark the snapshot approximate without inflating available")
+	}
+}

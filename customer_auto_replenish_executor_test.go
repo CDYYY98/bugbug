@@ -33,10 +33,20 @@ func TestParseSub2CapacityPageCountsSchedulableBeyondForecastLead(t *testing.T) 
 	if err != nil || !exact || available != 1 || total != 3 || pages != 1 {
 		t.Fatalf("capacity page = available=%d total=%d pages=%d exact=%v err=%v", available, total, pages, exact, err)
 	}
+	unixBody := []byte(`{"data":{"items":[
+		{"schedulable":true,"expires_at":1785510000},
+		{"schedulable":false,"expires_at":1785513600},
+		{"schedulable":true,"expires_at":1785500000}
+	],"total":500,"pages":1}}`)
+	unixCutoff := time.Unix(1785504000, 0).UTC()
+	available, total, _, exact, err = parseSub2CapacityPage(unixBody, unixCutoff, true)
+	if err != nil || !exact || available != 1 || total != 500 {
+		t.Fatalf("unix expiry capacity = available=%d total=%d exact=%v err=%v", available, total, exact, err)
+	}
 	missingExpiry := []byte(`{"data":{"items":[{"schedulable":true}],"total":4,"pages":1}}`)
-	_, total, _, exact, err = parseSub2CapacityPage(missingExpiry, cutoff, true)
-	if err != nil || exact || total != 4 {
-		t.Fatalf("missing expiry fallback = total=%d exact=%v err=%v", total, exact, err)
+	available, total, _, exact, err = parseSub2CapacityPage(missingExpiry, cutoff, true)
+	if err != nil || exact || total != 4 || available != 0 {
+		t.Fatalf("missing expiry fallback = available=%d total=%d exact=%v err=%v", available, total, exact, err)
 	}
 }
 
@@ -105,6 +115,22 @@ func TestCalculateAutoReplenishQuantityHonorsScheduleAndOrderCeiling(t *testing.
 	quantity, reason = calculateAutoReplenishQuantity(settings, 10, now)
 	if quantity != 150 || reason != "scheduled" {
 		t.Fatalf("scheduled quantity = %d/%q, want 150/scheduled", quantity, reason)
+	}
+}
+
+func TestCalculateAutoReplenishQuantityWatermarkUsesSchedulableNotTotal(t *testing.T) {
+	now := time.Date(2026, time.August, 14, 12, 0, 0, 0, time.UTC)
+	settings := CustomerAutoReplenishSettings{
+		LowWatermark: 50, TargetWatermark: 500, ReplenishLimit: 200,
+		ReplenishOnETA: true, ReplenishOnSchedule: false,
+	}
+	quantity, reason := calculateAutoReplenishQuantity(settings, 20, now)
+	if quantity != 200 || reason != "low_watermark" {
+		t.Fatalf("schedulable gap = %d/%q, want 200/low_watermark", quantity, reason)
+	}
+	quantity, reason = calculateAutoReplenishQuantity(settings, 500, now)
+	if quantity != 0 || reason != "above_watermark" {
+		t.Fatalf("inflated Hub total must not block as above_watermark: %d/%q", quantity, reason)
 	}
 }
 

@@ -1,9 +1,9 @@
 # 客户 API 与订单状态机（已部署契约）
 
-> 日期：2026-08-10  
+> 日期：2026-08-14
 > 状态：**货架分桶 + 新鲜预定制**；详见 `docs/shelf-bucket-fresh-reserve.md`；机器可读草案见 `docs/openapi-customer-v0.yaml`。  
 > 证据：`server.go` 路由、`customer_*.go` / `shelf_commerce.go` 实现。  
-> 相关：`docs/customer-portal-gap-audit.md`、`docs/openapi-customer-v0.yaml`、`docs/state-machine-test-vectors.md`、`docs/glossary.md`、`docs/authorization-scope-register.md`、`docs/platform-boundary-and-decision-register.md`、`docs/operations-deployment-boundaries.md`、`docs/postgresql-schema-and-migrations.md`、`docs/environment-and-configuration.md`、`docs/admin-operations-api.md`、`docs/README.md`。
+> 相关：`docs/customer-401-recovery-api.md`、`docs/customer-portal-gap-audit.md`、`docs/openapi-customer-v0.yaml`、`docs/state-machine-test-vectors.md`、`docs/glossary.md`、`docs/authorization-scope-register.md`、`docs/platform-boundary-and-decision-register.md`、`docs/operations-deployment-boundaries.md`、`docs/postgresql-schema-and-migrations.md`、`docs/environment-and-configuration.md`、`docs/admin-operations-api.md`、`docs/README.md`。
 
 ---
 
@@ -17,6 +17,7 @@
 - 组织级余额、商品、库存报价
 - 预定提货订单：创建即锁款 1 小时，按商品 FIFO 等待补货；库存到位由后台 worker 自动发货，超时自动取消并释放锁款
 - 完成订单可下载标准 Sub2 JSON 或 CPA auth-file ZIP，也可推送到已配置的 Sub2API / CPA Hub
+- 已交付账号发生 401 后可轮询修复状态；修复成功后凭一次性票据只领取该账号的新版本 Sub2 JSON
 - 账本列表
 - 余额 CDK 兑换：原子入账、账本留痕、并发单次使用
 - API Token 创建 / 列表 / 撤销
@@ -41,7 +42,7 @@
 | 客户响应缓存 | `/api/customer/*` 强制 `Cache-Control: no-store` |
 | 错误体 | 最小契约 `{"error":"...","code":"not_found|…","status":404,"fields":[]}`；可选 `field` 与秒数 `retry_after`；保留 `error` 兼容旧消费者，不回显密码、Token 原文、内部 SQL |
 | 客户可见标识 | 普通订单 DTO 只含组织 `organization_id`、订单 `order_id`，不返回内部 UUID/`unit_id`/`secret_ref`；成功 take 的敏感 `artifact.accounts` 会按订单 scope 返回客户实际购买的 Sub2 凭据 |
-| 列表分页 | `GET /api/customer/orders|ledger?limit=&cursor=` → `next_cursor` |
+| 列表分页 | 订单/账本使用 `limit=&cursor=` → `next_cursor`；401 修复列表使用 `state=&before_id=&limit=` → `next_before_id`，`limit ≤ 100` |
 | 客户 API 限流 | 约 120 次/分钟/组织（注册另有 5/15min） |
 
 ### 公开只读面（无需客户会话）
@@ -282,7 +283,68 @@ released_fen      = quoted_total_fen - charged_fen
 charged_fen + released_fen = quoted_total_fen
 ```
 
-### 3.5 API 凭据与策略
+### 3.5 已交付账号 401 修复与单账号领取
+
+| 方法 | 路径 | 成功 | 说明 |
+|---|---|---|---|
+| `GET` | `/api/customer/recoveries?state=&before_id=&limit=` | `200` | 轮询本组织修复记录；`limit` 为 1–100，默认 50 |
+| `POST` | `/api/customer/recoveries/{id}/claim` | `200` | 必须带 `X-Recovery-Ticket` 与 `Idempotency-Key`；返回只含一个账号的标准 Sub2 JSON |
+
+这两个接口面向服务端接入，使用 `X-Customer-Token: cfk_...` 或
+`Authorization: Bearer cfk_...`。列表和领取响应均强制
+`Cache-Control: no-store`；恢复列表不返回 access token、refresh token、
+`secret_ref` 或内部供给 UUID。
+
+状态与票据规则：
+
+- `repairing`：已确认 401，系统/操作员仍在更新凭据；不返回票据。
+- `claimable`：新凭据已经形成，返回 `claim_url`、`claim_ticket` 和
+  `claim_expires_at`；票据最长有效 1 小时，且不超过 `recovery_expires_at`。
+- 每次 GET 会签发新票据，同一恢复记录最多保留 3 张未消费票据；客户端应立即领取，
+  不应长期缓存旧票据。
+- `claimed`：领取已完成；成功票据和其余未消费票据立即失效。
+- `manual_review` / `expired`：不能领取；修复完成或状态变化后重新查询。
+- 票据不放进 URL，客户把 `claim_ticket` 放入 `X-Recovery-Ticket`；
+  过期、重放、版本落后或状态不再可领取均返回 `409`，随后重新 GET。
+- 同一领取请求的网络重试必须复用原票据和同一个 `Idempotency-Key`；首次成功后
+  10 分钟内且不超过权益到期时间，会返回字节完全相同的加密快照；冲突复用返回 `409`。
+
+领取成功正文保持标准 Sub2 三字段结构，并且 `accounts` 长度固定为 1：
+
+```json
+{
+  "accounts": [
+    {
+      "type": "oauth",
+      "credentials": {
+        "access_token": "<repaired-secret>",
+        "refresh_token": "<repaired-secret>",
+        "id_token": "<repaired-secret>",
+        "email": "account@example.com"
+      }
+    }
+  ],
+  "exported_at": "2026-08-14T12:00:00Z",
+  "proxies": []
+}
+```
+
+凭据版本不写入 Sub2 正文，防止破坏现有导入器；从响应头读取：
+
+```text
+X-Recovery-ID: <recovery uuid>
+X-Credential-Version: 2
+X-Content-SHA256: <response body sha256>
+Content-Disposition: attachment; filename="sub2-recovery-<id>-v2.json"
+```
+
+401 修复领取和 Hub 推送是两条独立链路：Hub 尚未重推、重推超时或最终
+失败时，只要新凭据已安全形成，客户仍可领取该单账号 JSON 手动导入。
+领取不会创建新订单、重复扣款、回收账号到公共库存或延长原有效期。
+
+完整请求、响应与错误码见 `docs/customer-401-recovery-api.md`。
+
+### 3.6 API 凭据与策略
 
 | 方法 | 路径 | 成功 |
 |---|---|---|

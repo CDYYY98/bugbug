@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
@@ -82,6 +84,108 @@ func TestStoreEncryptsSensitiveValues(t *testing.T) {
 				t.Fatal("plaintext credential found in Redis")
 			}
 		}
+	}
+}
+
+func TestCustomerRecoveryReplayPayloadRoundTripAndVersionIsolation(t *testing.T) {
+	store := openTestStore(t)
+	defer store.Close()
+	ctx := context.Background()
+	const recoveryID = "0190f62a-a04a-7ef2-aedd-cdb3420613f0"
+	first := []byte(`{"accounts":[{"credentials":{"access_token":"recovery-secret-one"}}]}`)
+	second := []byte(`{"accounts":[{"credentials":{"access_token":"recovery-secret-two"}}]}`)
+	firstSHA := sha256Hex(first)
+	secondSHA := sha256Hex(second)
+	replayUntil := time.Now().Add(5 * time.Minute)
+
+	if err := store.PutCustomerRecoveryReplayPayload(ctx, recoveryID, 1, firstSHA, first, replayUntil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutCustomerRecoveryReplayPayload(ctx, recoveryID, 2, secondSHA, second, replayUntil); err != nil {
+		t.Fatal(err)
+	}
+	// Retrying the same artifact replaces only its randomized ciphertext.
+	if err := store.PutCustomerRecoveryReplayPayload(ctx, recoveryID, 1, firstSHA, first, replayUntil); err != nil {
+		t.Fatal(err)
+	}
+
+	firstLoaded, err := store.CustomerRecoveryReplayPayload(ctx, recoveryID, 1, firstSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondLoaded, err := store.CustomerRecoveryReplayPayload(ctx, recoveryID, 2, secondSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstLoaded, first) || !bytes.Equal(secondLoaded, second) {
+		t.Fatalf("replay artifacts collided: first=%s second=%s", firstLoaded, secondLoaded)
+	}
+	firstLoaded[0] = 'X'
+	loadedAgain, err := store.CustomerRecoveryReplayPayload(ctx, recoveryID, 1, firstSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(loadedAgain, first) {
+		t.Fatalf("caller mutation changed stored replay payload: %s", loadedAgain)
+	}
+
+	firstKey, err := store.customerRecoveryReplayPayloadKey(recoveryID, 1, firstSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := store.client.Get(ctx, firstKey).Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, first) || bytes.Contains(raw, []byte("recovery-secret-one")) {
+		t.Fatal("customer recovery replay payload was stored in plaintext")
+	}
+	ttl, err := store.client.PTTL(ctx, firstKey).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttl <= 0 || ttl > 5*time.Minute {
+		t.Fatalf("replay artifact ttl = %s, want (0, 5m]", ttl)
+	}
+}
+
+func TestCustomerRecoveryReplayPayloadRejectsInvalidAndTamperedData(t *testing.T) {
+	store := openTestStore(t)
+	defer store.Close()
+	ctx := context.Background()
+	const recoveryID = "0190f62a-a04a-7ef2-aedd-cdb3420613f1"
+	payload := []byte(`{"accounts":[]}`)
+	responseSHA := sha256Hex(payload)
+
+	if err := store.PutCustomerRecoveryReplayPayload(ctx, recoveryID, 1, responseSHA, []byte(`not-json`), time.Now().Add(time.Minute)); err == nil {
+		t.Fatal("invalid json replay payload was accepted")
+	}
+	if err := store.PutCustomerRecoveryReplayPayload(ctx, recoveryID, 1, strings.Repeat("0", 64), payload, time.Now().Add(time.Minute)); err == nil {
+		t.Fatal("mismatched replay payload sha256 was accepted")
+	}
+	if err := store.PutCustomerRecoveryReplayPayload(ctx, recoveryID, 1, responseSHA, payload, time.Now()); err == nil {
+		t.Fatal("expired replay payload was accepted")
+	}
+	if _, err := store.CustomerRecoveryReplayPayload(ctx, recoveryID, 1, responseSHA); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing replay payload error = %v, want ErrNotFound", err)
+	}
+
+	if err := store.PutCustomerRecoveryReplayPayload(ctx, recoveryID, 1, responseSHA, payload, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	key, err := store.customerRecoveryReplayPayloadKey(recoveryID, 1, responseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedCiphertext, err := store.encrypt(`{"accounts":[{"tampered":true}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.client.Set(ctx, key, tamperedCiphertext, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CustomerRecoveryReplayPayload(ctx, recoveryID, 1, responseSHA); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("tampered replay payload error = %v, want sha256 validation failure", err)
 	}
 }
 

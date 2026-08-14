@@ -173,6 +173,8 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("POST /api/customer/pickup/orders/{id}/cancel", server.customerCancelPickupOrder)
 	server.mux.HandleFunc("GET /api/customer/pickup/orders/{id}/download", server.customerDownloadPickupOrder)
 	server.mux.HandleFunc("POST /api/customer/pickup/orders/{id}/push", server.customerPushPickupOrder)
+	server.mux.HandleFunc("GET /api/customer/recoveries", server.customerListCredentialRecoveries)
+	server.mux.HandleFunc("POST /api/customer/recoveries/{id}/claim", server.customerClaimCredentialRecovery)
 	server.mux.HandleFunc("GET /api/customer/orders", server.customerListOrders)
 	server.mux.HandleFunc("GET /api/customer/ledger", server.customerListLedger)
 	server.mux.HandleFunc("POST /api/customer/logout", server.customerLogout)

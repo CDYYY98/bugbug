@@ -30,6 +30,7 @@ const (
 var (
 	ErrSupplyAccountNotFound      = errors.New("supply account was not found")
 	ErrSupplyAccountNotRepairable = errors.New("supply account is not awaiting credential repair")
+	errSupplyAccountScanStale     = errors.New("supply account credentials changed while the health scan was running")
 	manualJSONSecretPattern       = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|id_token)"\s*:\s*")[^"]*(")`)
 	manualBearerSecretPattern     = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+`)
 	manualAssignedSecretPattern   = regexp.MustCompile(`(?i)((?:access_token|refresh_token|id_token)\s*[=:]\s*)[^\s,;]+`)
@@ -828,6 +829,28 @@ func (repository *CustomerRepository) recordSupplyAccountHealth(ctx context.Cont
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
+		supplyAccountMutationLockKey(account.WorkspaceID, account.Email)); err != nil {
+		return err
+	}
+	var currentFingerprint string
+	if err := tx.QueryRow(ctx, `
+		SELECT fingerprint
+		FROM supply_credential_revisions
+		WHERE identity_id=$1
+		  AND kind='session'
+		  AND revoked_at IS NULL
+		ORDER BY observed_at DESC, created_at DESC, id DESC
+		LIMIT 1
+		FOR SHARE`, account.IdentityID).Scan(&currentFingerprint); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrSupplyAccountNotFound
+		}
+		return err
+	}
+	if !strings.EqualFold(strings.TrimSpace(currentFingerprint), strings.TrimSpace(account.Fingerprint)) {
+		return fmt.Errorf("%w: expected %s", errSupplyAccountScanStale, account.Fingerprint)
+	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO supply_account_health(
 			identity_id, workspace_external_id, email_normalized, owner_operator_username, state,
@@ -851,7 +874,7 @@ func (repository *CustomerRepository) recordSupplyAccountHealth(ctx context.Cont
 		    updated_at=EXCLUDED.updated_at,
 		    version=supply_account_health.version+1`,
 		account.IdentityID, account.WorkspaceID, normalizedEmail(account.Email), account.Owner, state,
-		unauthorized, account.Fingerprint, status, safeManualAccountError(message), now.UTC(), strings.ToLower(strings.TrimSpace(actor)))
+		unauthorized, currentFingerprint, status, safeManualAccountError(message), now.UTC(), strings.ToLower(strings.TrimSpace(actor)))
 	if err != nil {
 		return err
 	}
@@ -881,6 +904,19 @@ func (repository *CustomerRepository) recordSupplyAccountHealth(ctx context.Cont
 		if _, err := tx.Exec(ctx, `
 			UPDATE supply_account_health SET quarantined_unit_ids=ARRAY[]::uuid[], quarantined_at=NULL
 			WHERE identity_id=$1`, account.IdentityID); err != nil {
+			return err
+		}
+	}
+	if state == "unauthorized" {
+		if err := upsertCredentialRecoveriesForIdentityTx(
+			ctx, tx, account.IdentityID, currentFingerprint, now,
+		); err != nil {
+			return err
+		}
+	} else if state == "healthy" {
+		if err := verifyCredentialRecoveriesForIdentityTx(
+			ctx, tx, account.IdentityID, currentFingerprint, now,
+		); err != nil {
 			return err
 		}
 	}
@@ -1050,6 +1086,13 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		return receipt, err
 	}
 	oldAccount := append(json.RawMessage(nil), secrets[0].Account...)
+	if healthState == "unauthorized" {
+		if err := upsertCredentialRecoveriesForIdentityTx(
+			ctx, tx, account.IdentityID, account.Fingerprint, now,
+		); err != nil {
+			return receipt, err
+		}
+	}
 	if err := repository.store.UpsertAuthorizedSub2Account(ctx, account.WorkspaceID, account.Email, canonical, now.UTC().Format(time.RFC3339Nano)); err != nil {
 		return receipt, err
 	}
@@ -1071,14 +1114,16 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		return receipt, err
 	}
 	secretRef := sub2PersonSecretRef(account.WorkspaceID, account.Email)
-	if _, err := tx.Exec(ctx, `
+	var targetRevisionID string
+	if err := tx.QueryRow(ctx, `
 		INSERT INTO supply_credential_revisions(
 			id, identity_id, kind, secret_ref, fingerprint, expires_at, observed_at, revoked_at, created_at)
 		VALUES ($1,$2,'session',$3,$4,$5,$6,NULL,$6)
 		ON CONFLICT (identity_id,kind,fingerprint) DO UPDATE
 		SET secret_ref=EXCLUDED.secret_ref, expires_at=EXCLUDED.expires_at,
-		    observed_at=EXCLUDED.observed_at, revoked_at=NULL`,
-		revisionID, account.IdentityID, secretRef, fingerprint, expiresAt, now.UTC()); err != nil {
+		    observed_at=EXCLUDED.observed_at, revoked_at=NULL
+		RETURNING id::text`,
+		revisionID, account.IdentityID, secretRef, fingerprint, expiresAt, now.UTC()).Scan(&targetRevisionID); err != nil {
 		return receipt, err
 	}
 	command, err := tx.Exec(ctx, `
@@ -1108,6 +1153,12 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 		    version=version+1
 		WHERE id=$1`,
 		account.IdentityID, fingerprint, secretRef, now.UTC()); err != nil {
+		return receipt, err
+	}
+	if err := attachCredentialRecoveryTargetsForIdentityTx(
+		ctx, tx, account.IdentityID, account.Fingerprint,
+		targetRevisionID, fingerprint, now,
+	); err != nil {
 		return receipt, err
 	}
 	if err := tx.Commit(ctx); err != nil {

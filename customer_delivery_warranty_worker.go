@@ -306,6 +306,52 @@ func (repository *CustomerRepository) markWarrantyRepairVerifying(ctx context.Co
 	return err
 }
 
+func lockWarrantyCredentialMutationTx(ctx context.Context, tx pgx.Tx, warrantyID string) (deliveryItemID, hubID, activeFingerprint string, err error) {
+	var workspaceID, email string
+	err = tx.QueryRow(ctx, `
+		SELECT workspace_external_id, email_normalized
+		FROM customer_delivery_warranties
+		WHERE id=$1::uuid`, warrantyID).Scan(&workspaceID, &email)
+	if err != nil {
+		return "", "", "", err
+	}
+	mutationLockKey := supplyAccountMutationLockKey(workspaceID, email)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
+		mutationLockKey); err != nil {
+		return "", "", "", err
+	}
+	var lockedWorkspaceID, lockedEmail string
+	err = tx.QueryRow(ctx, `
+		SELECT delivery_item_id::text, hub_id::text, workspace_external_id, email_normalized
+		FROM customer_delivery_warranties
+		WHERE id=$1::uuid
+		FOR UPDATE`, warrantyID).Scan(&deliveryItemID, &hubID, &lockedWorkspaceID, &lockedEmail)
+	if err != nil {
+		return "", "", "", err
+	}
+	if supplyAccountMutationLockKey(lockedWorkspaceID, lockedEmail) != mutationLockKey {
+		return "", "", "", fmt.Errorf("delivery warranty %s identity changed while acquiring credential mutation lock", warrantyID)
+	}
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(active.fingerprint,'')
+		FROM supply_delivery_items delivery
+		JOIN supply_units unit ON unit.id=delivery.supply_unit_id
+		LEFT JOIN LATERAL (
+			SELECT revision.fingerprint
+			FROM supply_credential_revisions revision
+			WHERE revision.identity_id=COALESCE(delivery.identity_id_snapshot, unit.identity_id)
+			  AND revision.kind='session' AND revision.revoked_at IS NULL
+			ORDER BY revision.observed_at DESC, revision.created_at DESC, revision.id DESC
+			LIMIT 1
+		) active ON TRUE
+		WHERE delivery.id=$1::uuid`, deliveryItemID).Scan(&activeFingerprint)
+	if err != nil {
+		return "", "", "", err
+	}
+	activeFingerprint = strings.ToLower(strings.TrimSpace(activeFingerprint))
+	return deliveryItemID, hubID, activeFingerprint, nil
+}
+
 func (repository *CustomerRepository) finishWarrantyRepair(ctx context.Context, warrantyID, fingerprint, state, externalReference, message string, succeeded bool, leaseToken string, now time.Time) error {
 	var completedAt *time.Time
 	if state == "succeeded" || state == "failed" || state == "uncertain" {
@@ -317,6 +363,18 @@ func (repository *CustomerRepository) finishWarrantyRepair(ctx context.Context, 
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	deliveryItemID, hubID, activeFingerprint, err := lockWarrantyCredentialMutationTx(ctx, tx, warrantyID)
+	if err != nil {
+		return err
+	}
+	staleCompletion := succeeded && (!validWarrantyFingerprint(activeFingerprint) || !strings.EqualFold(activeFingerprint, fingerprint))
+	if staleCompletion {
+		state = "failed"
+		succeeded = false
+		message = "credential superseded before warranty completion"
+		completed := now.UTC()
+		completedAt = &completed
+	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE customer_delivery_warranty_repairs repair
 		SET state=$3, hub_external_reference=COALESCE(NULLIF($4,''), hub_external_reference),
@@ -330,19 +388,44 @@ func (repository *CustomerRepository) finishWarrantyRepair(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	if staleCompletion && tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE customer_delivery_warranties
+			SET state='retry_wait',
+			    current_credential_fingerprint=COALESCE(NULLIF($2,''), current_credential_fingerprint),
+			    last_error=$3, next_check_at=$4,
+			    lease_until=NULL, lease_token=NULL,
+			    updated_at=$5, version=version+1
+			WHERE id=$1::uuid AND lease_token=$6::uuid`,
+			warrantyID, activeFingerprint, safeWarrantyError(message), now.UTC().Add(deliveryWarrantyPollInterval), now.UTC(), leaseToken); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return ErrCustomerRecoverySuperseded
+	}
 	if succeeded && tag.RowsAffected() > 0 {
-		var deliveryItemID, hubID string
-		err = tx.QueryRow(ctx, `
+		command, err := tx.Exec(ctx, `
 			UPDATE customer_delivery_warranties
 			SET last_repaired_at=$2,
 			    current_credential_fingerprint=$3, lease_until=NULL,
 			    updated_at=$2, version=version+1
 			WHERE id=$1
-			  AND lease_token=$4::uuid
-			RETURNING delivery_item_id::text, hub_id::text`,
-			warrantyID, now.UTC(), fingerprint, leaseToken).Scan(&deliveryItemID, &hubID)
+			  AND lease_token=$4::uuid`,
+			warrantyID, now.UTC(), fingerprint, leaseToken)
 		if err != nil {
 			return err
+		}
+		if command.RowsAffected() != 1 {
+			return fmt.Errorf("delivery warranty %s lease was superseded", warrantyID)
+		}
+		if validWarrantyFingerprint(fingerprint) {
+			if err := verifyCredentialRecoveryForDeliveryItemTx(
+				ctx, tx, deliveryItemID, fingerprint, now,
+			); err != nil {
+				return err
+			}
 		}
 		reauthKey := "credential:" + deliveryItemID + ":" + fingerprint
 		repushKey := "repush:" + deliveryItemID + ":" + hubID + ":" + fingerprint
@@ -362,42 +445,86 @@ func (repository *CustomerRepository) completeActiveWarrantyRepair(ctx context.C
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	deliveryItemID, hubID, activeFingerprint, err := lockWarrantyCredentialMutationTx(ctx, tx, warrantyID)
+	if err != nil {
+		return err
+	}
 	var repairID, fingerprint string
 	err = tx.QueryRow(ctx, `
-		WITH candidate AS (
-			SELECT repair.id
-			FROM customer_delivery_warranty_repairs repair
-			JOIN customer_delivery_warranties warranty ON warranty.id=repair.warranty_id
-			WHERE repair.warranty_id=$1
-			  AND repair.state IN ('updating_hub','verifying','retryable','uncertain')
-			  AND (warranty.lease_token IS NULL OR warranty.lease_until <= $3)
-			ORDER BY repair.updated_at DESC, repair.id DESC
-			LIMIT 1
-			FOR UPDATE OF repair
-		)
-		UPDATE customer_delivery_warranty_repairs repair
-		SET state='succeeded', hub_external_reference=COALESCE(NULLIF($2,''), hub_external_reference),
-		    last_error='', updated_at=$3, completed_at=$3
-		WHERE repair.id=(SELECT id FROM candidate)
-		RETURNING repair.id::text, COALESCE(repair.target_credential_fingerprint, '')`,
-		warrantyID, externalReference, now.UTC()).Scan(&repairID, &fingerprint)
+		SELECT repair.id::text, COALESCE(repair.target_credential_fingerprint, '')
+		FROM customer_delivery_warranty_repairs repair
+		JOIN customer_delivery_warranties warranty ON warranty.id=repair.warranty_id
+		WHERE repair.warranty_id=$1
+		  AND repair.state IN ('updating_hub','verifying','retryable','uncertain')
+		  AND (warranty.lease_token IS NULL OR warranty.lease_until <= $2)
+		ORDER BY repair.updated_at DESC, repair.id DESC
+		LIMIT 1
+		FOR UPDATE OF repair`,
+		warrantyID, now.UTC()).Scan(&repairID, &fingerprint)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if err := resolveCredentialRecoveryIfUnchangedForDeliveryItemTx(
+			ctx, tx, deliveryItemID, activeFingerprint, now,
+		); err != nil {
+			return err
+		}
+		if validWarrantyFingerprint(activeFingerprint) {
+			if _, err := tx.Exec(ctx, `
+				UPDATE customer_delivery_warranties
+				SET current_credential_fingerprint=$2, updated_at=$3, version=version+1
+				WHERE id=$1::uuid`, warrantyID, activeFingerprint, now.UTC()); err != nil {
+				return err
+			}
+		}
 		return tx.Commit(ctx)
 	}
 	if err != nil {
 		return err
 	}
-	var deliveryItemID, hubID string
-	err = tx.QueryRow(ctx, `
+	if !validWarrantyFingerprint(activeFingerprint) || !strings.EqualFold(activeFingerprint, fingerprint) {
+		if _, err := tx.Exec(ctx, `
+			UPDATE customer_delivery_warranty_repairs
+			SET state='failed', last_error='credential superseded before delayed warranty completion',
+			    updated_at=$2, completed_at=$2
+			WHERE id=$1::uuid`, repairID, now.UTC()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE customer_delivery_warranties
+			SET current_credential_fingerprint=COALESCE(NULLIF($2,''), current_credential_fingerprint),
+			    lease_until=NULL, lease_token=NULL, updated_at=$3, version=version+1
+			WHERE id=$1::uuid`, warrantyID, activeFingerprint, now.UTC()); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE customer_delivery_warranty_repairs
+		SET state='succeeded', hub_external_reference=COALESCE(NULLIF($2,''), hub_external_reference),
+		    last_error='', updated_at=$3, completed_at=$3
+		WHERE id=$1::uuid`, repairID, externalReference, now.UTC()); err != nil {
+		return err
+	}
+	command, err := tx.Exec(ctx, `
 		UPDATE customer_delivery_warranties
 		SET last_repaired_at=$2,
-		    lease_until=NULL, updated_at=$2, version=version+1
+		    current_credential_fingerprint=$3,
+		    lease_until=NULL, lease_token=NULL,
+		    updated_at=$2, version=version+1
 		WHERE id=$1
 		  AND (lease_token IS NULL OR lease_until <= $2)
-		RETURNING delivery_item_id::text, hub_id::text`,
-		warrantyID, now.UTC()).Scan(&deliveryItemID, &hubID)
+		`, warrantyID, now.UTC(), fingerprint)
 	if err != nil {
 		return err
+	}
+	if command.RowsAffected() != 1 {
+		return fmt.Errorf("delivery warranty %s completion was superseded", warrantyID)
+	}
+	if validWarrantyFingerprint(fingerprint) {
+		if err := verifyCredentialRecoveryForDeliveryItemTx(
+			ctx, tx, deliveryItemID, fingerprint, now,
+		); err != nil {
+			return err
+		}
 	}
 	reauthKey := "warranty-repair:" + repairID
 	repushKey := reauthKey

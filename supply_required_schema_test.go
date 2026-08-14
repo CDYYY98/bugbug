@@ -43,6 +43,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"042_customer_order_aftercare.sql",
 		"043_hub_account_priority.sql",
 		"044_hub_monitor_group.sql",
+		"045_customer_credential_recoveries.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -89,6 +90,56 @@ func TestHubAccountPriorityMigrationContract(t *testing.T) {
 	} {
 		if !strings.Contains(source, required) {
 			t.Fatalf("migration 043 missing %q", required)
+		}
+	}
+}
+
+func TestCustomerCredentialRecoveryMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/045_customer_credential_recoveries.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"customer_delivery_recoveries",
+		"customer_delivery_recovery_tickets",
+		"source_revision_id",
+		"target_revision_id",
+		"source_credential_fingerprint",
+		"target_credential_fingerprint",
+		"credential_version >= 2",
+		"UNIQUE (delivery_item_id, credential_version)",
+		"'repairing', 'claimable', 'claimed', 'resolved'",
+		"'manual_review', 'expired', 'superseded'",
+		"claim_idempotency_key_sha256",
+		"claim_response_sha256",
+		"claim_replay_until",
+		"token_sha256 TEXT NOT NULL UNIQUE",
+		"expires_at <= created_at + INTERVAL '1 hour'",
+		"consumed_at",
+		"consumed_idempotency_key_sha256",
+		"customer_delivery_recoveries_one_active_item_uq",
+		"WHERE state IN ('repairing', 'claimable')",
+		"customer_delivery_recoveries_org_detected_idx",
+		"(organization_id, detected_at DESC, id DESC)",
+		"customer_delivery_recoveries_org_idempotency_uq",
+		"WHERE claim_idempotency_key_sha256 IS NOT NULL",
+		"customer_delivery_recovery_tickets_expiry_idx",
+		"(expires_at, recovery_id)",
+		"customer_delivery_recovery_tickets_one_consumed_uq",
+		"WHERE consumed_at IS NOT NULL",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 045 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{
+		"token_plaintext",
+		"access_token TEXT",
+		"refresh_token TEXT",
+	} {
+		if strings.Contains(source, forbidden) {
+			t.Fatalf("migration 045 must not persist credential material %q", forbidden)
 		}
 	}
 }

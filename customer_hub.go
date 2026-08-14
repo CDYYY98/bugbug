@@ -29,28 +29,25 @@ var (
 )
 
 type CustomerHubConnection struct {
-	PublicID                string     `json:"hub_id"`
-	HubType                 string     `json:"hub_type"`
-	Label                   string     `json:"label"`
-	BaseURL                 string     `json:"base_url"`
-	APIKeyConfigured        bool       `json:"api_key_configured"`
-	AdminEmail              string     `json:"admin_email,omitempty"`
-	AdminPasswordConfigured bool       `json:"admin_password_configured"`
-	GroupIDs                []int      `json:"group_ids"`
-	MonitorGroupID          int        `json:"monitor_group_id,omitempty"`
-	MonitorGroupName        string     `json:"monitor_group_name,omitempty"`
-	AccountConcurrency      int        `json:"account_concurrency"`
-	AccountPriority         int        `json:"account_priority"`
-	UpdateExisting          bool       `json:"update_existing"`
-	LivePushEnabled         bool       `json:"live_push_enabled"`
-	LivePushAllowed         bool       `json:"live_push_allowed"`
-	LastValidatedAt         *time.Time `json:"last_validated_at,omitempty"`
-	LastValidationStatus    string     `json:"last_validation_status,omitempty"`
-	LastValidationNote      string     `json:"last_validation_note,omitempty"`
-	UpdatedAt               time.Time  `json:"updated_at"`
+	PublicID             string     `json:"hub_id"`
+	HubType              string     `json:"hub_type"`
+	Label                string     `json:"label"`
+	BaseURL              string     `json:"base_url"`
+	APIKeyConfigured     bool       `json:"api_key_configured"`
+	GroupIDs             []int      `json:"group_ids"`
+	MonitorGroupID       int        `json:"monitor_group_id,omitempty"`
+	MonitorGroupName     string     `json:"monitor_group_name,omitempty"`
+	AccountConcurrency   int        `json:"account_concurrency"`
+	AccountPriority      int        `json:"account_priority"`
+	UpdateExisting       bool       `json:"update_existing"`
+	LivePushEnabled      bool       `json:"live_push_enabled"`
+	LivePushAllowed      bool       `json:"live_push_allowed"`
+	LastValidatedAt      *time.Time `json:"last_validated_at,omitempty"`
+	LastValidationStatus string     `json:"last_validation_status,omitempty"`
+	LastValidationNote   string     `json:"last_validation_note,omitempty"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 	// write-only fields (never returned)
-	APIKey        string `json:"api_key,omitempty"`
-	AdminPassword string `json:"admin_password,omitempty"`
+	APIKey string `json:"api_key,omitempty"`
 }
 
 type CustomerHubUpsertInput struct {
@@ -58,8 +55,6 @@ type CustomerHubUpsertInput struct {
 	Label              string `json:"label"`
 	BaseURL            string `json:"base_url"`
 	APIKey             string `json:"api_key"`
-	AdminEmail         string `json:"admin_email"`
-	AdminPassword      string `json:"admin_password"`
 	GroupIDs           []int  `json:"group_ids"`
 	AccountConcurrency int    `json:"account_concurrency"`
 	AccountPriority    int    `json:"account_priority"`
@@ -80,8 +75,6 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT public_id, hub_type, label, base_url,
 			api_key_cipher IS NOT NULL AND length(api_key_cipher) > 0,
-			admin_email,
-			admin_password_cipher IS NOT NULL AND length(admin_password_cipher) > 0,
 			group_ids_json, COALESCE(monitor_group_id, 0), COALESCE(monitor_group_name, ''),
 			account_concurrency, account_priority, update_existing, live_push_enabled,
 			last_validated_at, last_validation_status, last_validation_note, updated_at
@@ -99,7 +92,7 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 		var groupRaw []byte
 		if err := rows.Scan(
 			&item.PublicID, &item.HubType, &item.Label, &item.BaseURL,
-			&item.APIKeyConfigured, &item.AdminEmail, &item.AdminPasswordConfigured,
+			&item.APIKeyConfigured,
 			&groupRaw, &item.MonitorGroupID, &item.MonitorGroupName, &item.AccountConcurrency, &item.AccountPriority, &item.UpdateExisting, &item.LivePushEnabled,
 			&item.LastValidatedAt, &item.LastValidationStatus, &item.LastValidationNote, &item.UpdatedAt,
 		); err != nil {
@@ -158,17 +151,15 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		groupIDs = []int{}
 	}
 	groupJSON, _ := json.Marshal(groupIDs)
-	adminEmail := strings.TrimSpace(strings.ToLower(input.AdminEmail))
-
 	var existingID string
-	var existingKey, existingPass []byte
+	var existingKey []byte
 	var existingLivePush bool
 	var existingMonitorGroupID int
 	err = repository.database.pool.QueryRow(ctx, `
-		SELECT id, api_key_cipher, admin_password_cipher, live_push_enabled, COALESCE(monitor_group_id, 0)
+		SELECT id, api_key_cipher, live_push_enabled, COALESCE(monitor_group_id, 0)
 		FROM customer_hub_connections
 		WHERE organization_id = $1 AND hub_type = $2 AND label = $3`,
-		principal.OrganizationID, hubType, label).Scan(&existingID, &existingKey, &existingPass, &existingLivePush, &existingMonitorGroupID)
+		principal.OrganizationID, hubType, label).Scan(&existingID, &existingKey, &existingLivePush, &existingMonitorGroupID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return CustomerHubConnection{}, fmt.Errorf("load hub connection: %w", err)
 	}
@@ -195,13 +186,8 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 	} else if len(existingKey) > 0 {
 		apiKeyFP = fingerprintSecretBytes(existingKey)
 	}
-	passCipher := existingPass
-	if strings.TrimSpace(input.AdminPassword) != "" {
-		sealed, _, sealErr := sealCustomerSecret(strings.TrimSpace(input.AdminPassword))
-		if sealErr != nil {
-			return CustomerHubConnection{}, sealErr
-		}
-		passCipher = sealed
+	if len(apiKeyCipher) == 0 {
+		return CustomerHubConnection{}, fmt.Errorf("%w: admin api key is required", ErrCustomerHub)
 	}
 
 	if existingID == "" {
@@ -217,13 +203,13 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		if _, err := repository.database.pool.Exec(ctx, `
 			INSERT INTO customer_hub_connections(
 				id, organization_id, public_id, hub_type, label, base_url,
-				api_key_cipher, api_key_fingerprint, admin_email, admin_password_cipher,
+				api_key_cipher, api_key_fingerprint,
 				group_ids_json, account_concurrency, account_priority, update_existing, live_push_enabled,
 				last_validation_status, last_validation_note, created_at, updated_at
 			) VALUES (
-				$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'saved',$16,$17,$17
+				$1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,'saved',$14,$15,$15
 			)`, id, principal.OrganizationID, publicID, hubType, label, baseURL,
-			apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
+			apiKeyCipher, apiKeyFP, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("insert hub connection: %w", err)
 		}
 	} else {
@@ -232,17 +218,15 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 				base_url = $2,
 				api_key_cipher = $3,
 				api_key_fingerprint = $4,
-				admin_email = $5,
-				admin_password_cipher = $6,
-				group_ids_json = $7::jsonb,
-				account_concurrency = $8,
-				account_priority = $9,
-				update_existing = $10,
-				live_push_enabled = $11,
+				group_ids_json = $5::jsonb,
+				account_concurrency = $6,
+				account_priority = $7,
+				update_existing = $8,
+				live_push_enabled = $9,
 				last_validation_status = 'saved',
-				last_validation_note = $12,
-				updated_at = $13
-			WHERE id = $1`, existingID, baseURL, apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
+				last_validation_note = $10,
+				updated_at = $11
+			WHERE id = $1`, existingID, baseURL, apiKeyCipher, apiKeyFP, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("update hub connection: %w", err)
 		}
 	}
@@ -296,9 +280,9 @@ func (repository *CustomerRepository) ValidateHubConnection(ctx context.Context,
 	if target.BaseURL == "" {
 		status = "invalid"
 		note = "base_url is required"
-	} else if !target.APIKeyConfigured && !(target.HubType == "sub2api" && target.AdminEmail != "" && target.AdminPasswordConfigured) {
+	} else if !target.APIKeyConfigured {
 		status = "invalid"
-		note = "api_key or admin email/password is required"
+		note = "admin api key is required"
 	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_hub_connections

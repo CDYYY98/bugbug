@@ -31,6 +31,7 @@ func TestAgent_R_UID_KHCZ_REPARENT_SITEADMIN(t *testing.T) {
 	branch := mustCreateAgentOrg(t, repo, "uid-branch", 1.2, false, root.OrganizationID, 50000, now)
 	target := mustCreateAgentOrg(t, repo, "uid-target", 1.4, false, branch.OrganizationID, 0, now)
 	peer := mustCreateAgentOrg(t, repo, "uid-peer", 1.2, false, root.OrganizationID, 0, now)
+	loop := mustCreateAgentOrg(t, repo, "uid-loop", 1.2, false, branch.OrganizationID, 0, now)
 	if root.Uid < 1001 || branch.Uid < 1001 || target.Uid < 1001 {
 		t.Fatalf("R-UID-01 assigned uids root=%d branch=%d target=%d", root.Uid, branch.Uid, target.Uid)
 	}
@@ -101,7 +102,7 @@ func TestAgent_R_UID_KHCZ_REPARENT_SITEADMIN(t *testing.T) {
 	if err := repo.ReparentAgentByUID(ctx, root, peer.Uid, target.Uid, now.Add(4*time.Second)); err != ErrAgentRateInvalid {
 		t.Fatalf("R-REPARENT invert 1.2 under 1.4 want rate-invalid, got %v", err)
 	}
-	if err := repo.ReparentAgentByUID(ctx, root, branch.Uid, target.Uid, now.Add(5*time.Second)); err != ErrAgentReparentInvalid {
+	if err := repo.ReparentAgentByUID(ctx, root, branch.Uid, loop.Uid, now.Add(5*time.Second)); err != ErrAgentReparentInvalid {
 		t.Fatalf("R-REPARENT cycle want invalid, got %v", err)
 	}
 	if err := repo.ReparentAgentByUID(ctx, root, peer.Uid, branch.Uid, now.Add(6*time.Second)); err != nil {

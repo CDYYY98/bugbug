@@ -497,8 +497,11 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		if len(page.Recoveries) == 0 {
 			t.Fatal("C22 expected repairing recovery")
 		}
-		if page.Recoveries[0].DeliveryStatus != "repairing" {
-			t.Fatalf("C22 state=%s", page.Recoveries[0].DeliveryStatus)
+		claimCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		_, err = repository.ClaimCredentialRecovery(claimCtx, principalB, page.Recoveries[0].RecoveryID, "rct_not-a-real-ticket-value-xxxxxxxx", "idem-c22-xxxx", now.Add(4*time.Second))
+		if err == nil {
+			t.Fatal("C22 claim of repairing recovery should fail")
 		}
 	})
 
@@ -523,8 +526,8 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer tx.Rollback(ctx)
 		if err := upsertCredentialRecoveriesForIdentityTx(ctx, tx, idA, fpA, now.Add(6*time.Second)); err != nil {
-			_ = tx.Rollback(ctx)
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {

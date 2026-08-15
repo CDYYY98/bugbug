@@ -484,6 +484,7 @@ func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx conte
 		if loadErr == nil && len(secrets) == 1 {
 			account, parsedFingerprint, expiresAt, parseErr := parseManualSub2Credential(secrets[0].Account, expectedEmail, expectedWorkspace)
 			if parseErr == nil && strings.EqualFold(parsedFingerprint, activeFingerprint) {
+				result.SourceFingerprint = knownFingerprint
 				result.TargetFingerprint = activeFingerprint
 				result.Account = account
 				result.ExpiresAt = expiresAt

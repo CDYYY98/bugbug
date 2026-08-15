@@ -97,7 +97,16 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(database.Close)
+	t.Cleanup(func() {
+		stop()
+		_, _ = database.pool.Exec(context.Background(), `
+			SELECT pg_terminate_backend(pid)
+			FROM pg_stat_activity
+			WHERE datname = current_database()
+			  AND pid <> pg_backend_pid()
+			  AND backend_type = 'client backend'`)
+		database.Close()
+	})
 	if err := database.ApplyMigrations(ctx); err != nil {
 		t.Fatal(err)
 	}

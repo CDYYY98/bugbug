@@ -216,6 +216,7 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 			server.startWorker(server.runDeliveryWarrantyWorker)
 		}
 		server.startWorker(server.runCredentialRepushWorker)
+		server.startWorker(server.runPickupPushWorker)
 		server.startWorker(server.runHubWorkspaceProbeWorker)
 		server.startWorker(server.runCustomerHubStatusWorker)
 		server.startWorker(func() {

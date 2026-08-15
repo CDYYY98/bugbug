@@ -16,13 +16,16 @@ import (
 )
 
 const (
-	customerHubStatusPollInterval         = time.Minute
-	customerHubStatusRequestTimeout       = 15 * time.Second
-	customerHubStatusRoundTimeout         = 45 * time.Second
-	customerHubStatusStaleAfter           = 3 * customerHubStatusPollInterval
-	customerHubStatusRoundLimit           = 50
-	customerHubStatusMaxConcurrent        = 4
-	customerHubStatusAdvisoryLock   int64 = 746314903
+	// The actual per-Hub interval is stored on customer_hub_connections. This
+	// small worker tick only makes the shortest supported five-second interval
+	// observable without turning every connection into a five-second poll.
+	customerHubStatusWorkerTick            = 5 * time.Second
+	customerHubStatusStaleMultiplier       = 3
+	customerHubStatusRequestTimeout        = 15 * time.Second
+	customerHubStatusRoundTimeout          = 45 * time.Second
+	customerHubStatusRoundLimit            = 50
+	customerHubStatusMaxConcurrent         = 4
+	customerHubStatusAdvisoryLock    int64 = 746314903
 )
 
 // CustomerHubStatus is the customer-safe projection of a Hub capacity sample.
@@ -38,16 +41,17 @@ type CustomerHubStatus struct {
 	SchedulableAccounts    *int64     `json:"schedulable_accounts,omitempty"`
 	AccountConcurrency     int        `json:"account_concurrency"`
 	ConfiguredCapacity     *int64     `json:"configured_capacity,omitempty"`
+	MonitorIntervalSeconds int        `json:"monitor_interval_seconds"`
 	Approximate            bool       `json:"approximate"`
 	ErrorCode              string     `json:"error_code,omitempty"`
 	MonitorGroupConfigured bool       `json:"monitor_group_configured"`
 }
 
 type customerHubStatusTarget struct {
-	ConnectionID          string
-	OrganizationID        string
-	HubID                 string
-	CredentialsConfigured bool
+	ConnectionID     string
+	OrganizationID   string
+	HubID            string
+	APIKeyConfigured bool
 }
 
 type customerHubStatusSample struct {
@@ -98,6 +102,18 @@ func customerHubConfiguredCapacity(available int, concurrency int) *int64 {
 // SnapshotCapacity for Sub2. SnapshotCapacity bootstraps a monitor group when
 // one is absent, which is a write. The monitoring path must be GET-only.
 func snapshotCustomerHubReadOnlyCapacity(ctx context.Context, adapter *CustomerHubHTTPAdapter, now time.Time) (CustomerHubCapacitySnapshot, error) {
+	return snapshotCustomerHubReadOnlyCapacityAtLead(ctx, adapter, now, 0)
+}
+
+func customerHubStatusStaleAfter(intervalSeconds int) time.Duration {
+	intervalSeconds = normalizeCustomerHubMonitorInterval(intervalSeconds)
+	return time.Duration(customerHubStatusStaleMultiplier*intervalSeconds) * time.Second
+}
+
+// snapshotCustomerHubReadOnlyCapacityAtLead is the GET-only form used by
+// policy previews. In particular, it must not call EnsureMonitorGroup: a
+// customer pressing “test policy” must not create or mutate Hub resources.
+func snapshotCustomerHubReadOnlyCapacityAtLead(ctx context.Context, adapter *CustomerHubHTTPAdapter, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
 	if adapter == nil {
 		return CustomerHubCapacitySnapshot{}, errors.New("hub adapter is nil")
 	}
@@ -105,12 +121,12 @@ func snapshotCustomerHubReadOnlyCapacity(ctx context.Context, adapter *CustomerH
 		if adapter.config.MonitorGroupID <= 0 {
 			return CustomerHubCapacitySnapshot{}, errors.New(errSub2MonitorGroupNotReady)
 		}
-		return adapter.snapshotSub2Capacity(ctx, now, 0)
+		return adapter.snapshotSub2Capacity(ctx, now, forecastLead)
 	}
-	return adapter.SnapshotCapacity(ctx, now, 0)
+	return adapter.SnapshotCapacity(ctx, now, forecastLead)
 }
 
-func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.Context, olderThan time.Time, limit int) ([]customerHubStatusTarget, error) {
+func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.Context, now time.Time, limit int) ([]customerHubStatusTarget, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return nil, errors.New("customer repository is not initialized")
 	}
@@ -119,28 +135,20 @@ func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.C
 	}
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT connection.id::text, connection.organization_id::text, connection.public_id,
-		       (connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0)
-		       OR (
-		         connection.hub_type = 'sub2api'
-		         AND NULLIF(btrim(connection.admin_email), '') IS NOT NULL
-		         AND connection.admin_password_cipher IS NOT NULL
-		         AND length(connection.admin_password_cipher) > 0
-		       )
+		       connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status
 		  ON status.hub_connection_id = connection.id
-		WHERE (
-		  (connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0)
-		  OR (
-		    connection.hub_type = 'sub2api'
-		    AND NULLIF(btrim(connection.admin_email), '') IS NOT NULL
-		    AND connection.admin_password_cipher IS NOT NULL
-		    AND length(connection.admin_password_cipher) > 0
+		WHERE connection.api_key_cipher IS NOT NULL
+		  AND length(connection.api_key_cipher) > 0
+		  AND (
+			status.observed_at IS NULL
+			OR status.observed_at <= $1::timestamptz - (
+				GREATEST(COALESCE(connection.monitor_interval_seconds, 5), 5) * INTERVAL '1 second'
+			)
 		  )
-		)
-		  AND (status.observed_at IS NULL OR status.observed_at <= $1)
 		ORDER BY status.observed_at NULLS FIRST, connection.updated_at, connection.id
-		LIMIT $2`, olderThan.UTC(), limit)
+		LIMIT $2`, now.UTC(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("list due Hub status targets: %w", err)
 	}
@@ -148,7 +156,7 @@ func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.C
 	targets := make([]customerHubStatusTarget, 0)
 	for rows.Next() {
 		var target customerHubStatusTarget
-		if err := rows.Scan(&target.ConnectionID, &target.OrganizationID, &target.HubID, &target.CredentialsConfigured); err != nil {
+		if err := rows.Scan(&target.ConnectionID, &target.OrganizationID, &target.HubID, &target.APIKeyConfigured); err != nil {
 			return nil, fmt.Errorf("scan due Hub status target: %w", err)
 		}
 		targets = append(targets, target)
@@ -166,16 +174,10 @@ func (repository *CustomerRepository) loadCustomerHubStatusTarget(ctx context.Co
 	var target customerHubStatusTarget
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT id::text, organization_id::text, public_id,
-		       (api_key_cipher IS NOT NULL AND length(api_key_cipher) > 0)
-		       OR (
-		         hub_type = 'sub2api'
-		         AND NULLIF(btrim(admin_email), '') IS NOT NULL
-		         AND admin_password_cipher IS NOT NULL
-		         AND length(admin_password_cipher) > 0
-		       )
+		       api_key_cipher IS NOT NULL AND length(api_key_cipher) > 0
 		FROM customer_hub_connections
 		WHERE public_id=$1 AND organization_id=$2`, strings.TrimSpace(hubID), principal.OrganizationID).Scan(
-		&target.ConnectionID, &target.OrganizationID, &target.HubID, &target.CredentialsConfigured,
+		&target.ConnectionID, &target.OrganizationID, &target.HubID, &target.APIKeyConfigured,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customerHubStatusTarget{}, ErrHubNotFound
@@ -193,7 +195,7 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 		AccountConcurrency: 20,
 		ErrorCode:          "configuration_error",
 	}
-	if !target.CredentialsConfigured {
+	if !target.APIKeyConfigured {
 		sample.State = "pending"
 		sample.ErrorCode = "hub_not_configured"
 		return sample
@@ -349,7 +351,7 @@ func (repository *CustomerRepository) ProcessCustomerHubStatusRound(ctx context.
 		_, _ = connection.Exec(unlockContext, `SELECT pg_advisory_unlock($1)`, customerHubStatusAdvisoryLock)
 	}()
 
-	targets, err := repository.listCustomerHubStatusTargets(ctx, now.Add(-customerHubStatusPollInterval), limit)
+	targets, err := repository.listCustomerHubStatusTargets(ctx, now, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -411,14 +413,9 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 	}
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT connection.public_id, connection.hub_type, connection.label,
-		       (connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0)
-		       OR (
-		         connection.hub_type = 'sub2api'
-		         AND NULLIF(btrim(connection.admin_email), '') IS NOT NULL
-		         AND connection.admin_password_cipher IS NOT NULL
-		         AND length(connection.admin_password_cipher) > 0
-		       ),
-		       connection.account_concurrency, COALESCE(connection.monitor_group_id, 0),
+		       connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0,
+		       connection.account_concurrency, COALESCE(connection.monitor_interval_seconds, 5),
+		       COALESCE(connection.monitor_group_id, 0),
 		       status.state, status.observed_at, status.schedulable_accounts,
 		       status.account_concurrency, status.configured_capacity,
 		       COALESCE(status.approximate, FALSE), COALESCE(status.error_code, '')
@@ -440,7 +437,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 		var savedConcurrency *int
 		if err := rows.Scan(
 			&item.HubID, &item.HubType, &item.Label, &configured,
-			&item.AccountConcurrency, &monitorGroupID,
+			&item.AccountConcurrency, &item.MonitorIntervalSeconds, &monitorGroupID,
 			&savedState, &item.ObservedAt, &item.SchedulableAccounts,
 			&savedConcurrency, &item.ConfiguredCapacity,
 			&item.Approximate, &savedError,
@@ -448,6 +445,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 			return nil, fmt.Errorf("scan Hub status: %w", err)
 		}
 		item.AccountConcurrency = normalizeCustomerHubConcurrency(item.AccountConcurrency)
+		item.MonitorIntervalSeconds = normalizeCustomerHubMonitorInterval(item.MonitorIntervalSeconds)
 		if savedConcurrency != nil && *savedConcurrency > 0 {
 			item.AccountConcurrency = *savedConcurrency
 		}
@@ -473,7 +471,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 			if savedError != nil {
 				item.ErrorCode = *savedError
 			}
-			if (item.State == "healthy" || item.State == "degraded") && item.ObservedAt != nil && now.UTC().Sub(*item.ObservedAt) > customerHubStatusStaleAfter {
+			if (item.State == "healthy" || item.State == "degraded") && item.ObservedAt != nil && now.UTC().Sub(*item.ObservedAt) > customerHubStatusStaleAfter(item.MonitorIntervalSeconds) {
 				item.State = "stale"
 			}
 		}
@@ -496,7 +494,7 @@ func (repository *CustomerRepository) RefreshCustomerHubStatus(ctx context.Conte
 	if err != nil {
 		return CustomerHubStatus{}, err
 	}
-	if target.CredentialsConfigured {
+	if target.APIKeyConfigured {
 		sample := repository.sampleCustomerHubStatus(ctx, target, now, client)
 		if err := repository.saveCustomerHubStatus(ctx, target, sample, now); err != nil {
 			return CustomerHubStatus{}, err

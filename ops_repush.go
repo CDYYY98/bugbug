@@ -97,11 +97,28 @@ func runOpsRepushPickup(ctx context.Context, repository *CustomerRepository, ord
 		OrganizationID: orgID, OrganizationPublic: orgPublic, OrganizationName: orgName,
 		UserID: userID, Account: login, Email: email, DisplayName: display, Role: role,
 	}
-	result, err := repository.PushPickupOrderToHub(ctx, principal, orderPublicID, hubPublicID, time.Now().UTC(), nil)
+	result, err := repository.EnqueuePickupPushJob(ctx, principal, orderPublicID, hubPublicID, "ops", time.Now().UTC())
 	if err != nil {
 		return err
 	}
-	log.Printf("ops_repush_pickup order=%s hub=%s state=%s total=%d succeeded=%d retryable=%d uncertain=%d running=%d skipped=%d message=%s",
-		result.OrderID, result.HubID, result.State, result.Total, result.Succeeded, result.Retryable, result.Uncertain, result.Running, result.Skipped, result.Message)
-	return nil
+	log.Printf("ops_repush_pickup enqueued order=%s hub=%s state=%s job_state=%s total=%d message=%s",
+		result.OrderID, result.HubID, result.State, result.JobState, result.Total, result.Message)
+	for wave := 0; wave < 32; wave++ {
+		processed, procErr := repository.ProcessPickupPushRound(ctx, time.Now().UTC(), nil)
+		if procErr != nil {
+			return procErr
+		}
+		pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, principal, orderPublicID, hubPublicID)
+		if pendingErr != nil {
+			return pendingErr
+		}
+		if pending == 0 {
+			log.Printf("ops_repush_pickup drained order=%s hub=%s waves=%d", orderPublicID, hubPublicID, wave+1)
+			return nil
+		}
+		if processed == 0 {
+			time.Sleep(2 * time.Second)
+		}
+	}
+	return fmt.Errorf("ops repush still has unpushed seats after bounded waves")
 }

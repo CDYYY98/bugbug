@@ -32,6 +32,8 @@ type CustomerPickupPushResult struct {
 	OrderID   string `json:"order_id"`
 	HubID     string `json:"hub_id"`
 	State     string `json:"state"`
+	Accepted  bool   `json:"accepted,omitempty"`
+	JobState  string `json:"job_state,omitempty"`
 	Total     int    `json:"total"`
 	Succeeded int    `json:"succeeded"`
 	Retryable int    `json:"retryable"`
@@ -437,15 +439,16 @@ func (repository *CustomerRepository) DownloadPickupArtifact(ctx context.Context
 }
 
 // loadPickupSub2Download builds a downloadable Sub2 payload for the customer
-// download API. Unlike the hub push loader it uses ReadCommitted, skips
-// push-item materialization, and only joins secret_refs needed to refresh
-// rotated credentials into the JSON artifact.
+// download API. It uses one repeatable-read snapshot so a concurrent delivery
+// wave cannot expose an old order count with new wave rows. It skips push-item
+// materialization and only joins secret_refs needed to refresh rotated
+// credentials into the JSON artifact.
 func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context, principal CustomerPrincipal, publicID string) (pickupSub2Delivery, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || repository.store == nil ||
 		principal.OrganizationID == "" || strings.TrimSpace(publicID) == "" {
 		return pickupSub2Delivery{}, ErrPickupNotFound
 	}
-	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return pickupSub2Delivery{}, fmt.Errorf("begin pickup download read: %w", err)
 	}
@@ -630,6 +633,9 @@ func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context
 func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, principal CustomerPrincipal, publicID, hubPublicID string, now time.Time, client *http.Client) (CustomerPickupPushResult, error) {
 	if !customerHubLiveAllowed() {
 		return CustomerPickupPushResult{}, ErrPickupPushDisabled
+	}
+	if client == nil {
+		client = hubImportHTTPClient()
 	}
 	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, hubPublicID)
 	if err != nil {
@@ -1461,12 +1467,12 @@ func hubPushClaimLimit() int {
 	// Cap seats claimed per PushPickupOrderToHub call so AR can wave-push
 	// asynchronously instead of leasing hundreds under one import batch.
 	// 0 disables the cap (claim every reclaimable seat).
-	return clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", 40), 0, 512)
+	return clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", 100), 0, 512)
 }
 
 func pickupPushRunningTimeout() time.Duration {
 	return clampDuration(
-		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 2*time.Minute),
+		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 10*time.Minute),
 		30*time.Second,
 		30*time.Minute,
 	)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -163,6 +164,48 @@ func TestEnsureMonitorGroupUpgradesExistingPublicGroup(t *testing.T) {
 	}
 	if !updated || group.ID != 12 || group.IsExclusive == nil || !*group.IsExclusive {
 		t.Fatalf("group=%#v updated=%v", group, updated)
+	}
+}
+
+func TestEnsureMonitorGroupRejectsUpdateWithoutPrivacyConfirmation(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	name := sub2MonitorGroupNameForHub("hub_unconfirmed")
+	description := sub2MonitorGroupDescriptionForHub("hub_unconfirmed")
+	putCalls := 0
+	verifyCalls := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsAllPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{
+				"id": 12, "name": name, "description": description, "is_exclusive": false,
+			}}})
+		case r.Method == http.MethodPut && r.URL.Path == sub2GroupsPath+"/12":
+			putCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"id": 12, "name": name, "description": description,
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsPath+"/12":
+			verifyCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"id": 12, "name": name, "description": description,
+			}})
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_unconfirmed", BaseURL: server.URL, APIKey: "sub2-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.EnsureMonitorGroup(t.Context())
+	if !errors.Is(err, ErrSub2MonitorGroupPrivacyUnconfirmed) {
+		t.Fatalf("error=%v, want privacy-unconfirmed", err)
+	}
+	if putCalls != 1 || verifyCalls != 1 {
+		t.Fatalf("put_calls=%d verify_calls=%d, want 1/1", putCalls, verifyCalls)
 	}
 }
 

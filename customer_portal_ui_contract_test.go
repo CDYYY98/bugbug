@@ -162,6 +162,19 @@ func TestCustomerPortalInlineJavaScriptSyntax(t *testing.T) {
 	}
 }
 
+func TestCustomerPortalQuoteUsesSelectedShelfBucket(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`const params=new URLSearchParams({product,quantity:String(q)})`,
+		`const bucket=new Date(selectedShelfBucket);if(!Number.isNaN(bucket.getTime()))params.set('expiry_bucket_start',bucket.toISOString())`,
+		`/api/customer/inventory?${params.toString()}`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer quote request missing selected shelf bucket binding %q", fragment)
+		}
+	}
+}
+
 func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 	page := customerPortalPage(t)
 	for _, fragment := range []string{
@@ -183,10 +196,15 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 		`已跳过`,
 		`暂无已配置密钥的 Sub2/CPA Hub`,
 		`/api/customer/pickup/orders/${encodeURIComponent(id)}`,
+		`已接受推送，后台导入中`,
+		`function sanitizeGatewayError`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("customer order status UI missing %q", fragment)
 		}
+	}
+	if !strings.Contains(page, "code===502||code===503||code===504") {
+		t.Fatal("sanitizeGatewayError must only rewrite 502/503/504, not 400 Hub auth errors")
 	}
 	for _, stale := range []string{
 		`order.source==='auto_replenish'`,

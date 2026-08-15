@@ -47,6 +47,17 @@ func TestBuildSub2ImportPayload(t *testing.T) {
 	if payload["priority"] != 3 {
 		t.Fatalf("priority = %#v, must stay independent of concurrency", payload["priority"])
 	}
+	if payload["load_factor"] != defaultCustomerHubAccountLoadFactor {
+		t.Fatalf("load_factor = %#v", payload["load_factor"])
+	}
+	extra := payload["extra"].(map[string]any)
+	if extra["openai_passthrough"] != false {
+		t.Fatalf("default passthrough extra = %#v", extra)
+	}
+	credentialExtras := payload["credential_extras"].(map[string]any)
+	if mapping := credentialExtras["model_mapping"].(map[string]string); len(mapping) != 0 {
+		t.Fatalf("default model mapping = %#v", mapping)
+	}
 	if payload["schedulable"] != true {
 		t.Fatalf("schedulable = %#v, import must default to true", payload["schedulable"])
 	}
@@ -69,6 +80,74 @@ func TestBuildSub2ImportPayloadDefaultsPriorityAndSchedulable(t *testing.T) {
 	}
 	if high["concurrency"] == high["priority"] {
 		t.Fatal("priority must not copy concurrency")
+	}
+}
+
+func TestBuildSub2ImportPayloadWithHubSettings(t *testing.T) {
+	payload := BuildSub2ImportPayloadWithHubSettings(
+		`{"email":"a@b.c"}`, "a@b.c", []int{9}, 33, 7, true,
+		81, []string{"gpt-5.6-sol", " GPT-5.6-sol ", "gpt-5.4"}, true,
+	)
+	if payload["load_factor"] != 81 {
+		t.Fatalf("load factor = %#v", payload["load_factor"])
+	}
+	extra := payload["extra"].(map[string]any)
+	if extra["openai_passthrough"] != true {
+		t.Fatalf("passthrough extra = %#v", extra)
+	}
+	credentialExtras := payload["credential_extras"].(map[string]any)
+	mapping := credentialExtras["model_mapping"].(map[string]string)
+	if len(mapping) != 2 || mapping["gpt-5.6-sol"] != "gpt-5.6-sol" || mapping["gpt-5.4"] != "gpt-5.4" {
+		t.Fatalf("model mapping = %#v", mapping)
+	}
+}
+
+func TestCustomerHubImportSettingsValidation(t *testing.T) {
+	if got := normalizeCustomerHubAccountLoadFactor(0); got != defaultCustomerHubAccountLoadFactor {
+		t.Fatalf("default load factor = %d", got)
+	}
+	if got := normalizeCustomerHubAccountLoadFactor(maxCustomerHubAccountLoadFactor + 1); got != maxCustomerHubAccountLoadFactor {
+		t.Fatalf("max load factor = %d", got)
+	}
+	invalidLoad := 0
+	if _, err := resolveCustomerHubAccountLoadFactor(10, &invalidLoad); !errors.Is(err, ErrCustomerHub) {
+		t.Fatalf("zero load factor err = %v", err)
+	}
+	if got := normalizeCustomerHubMonitorInterval(0); got != defaultCustomerHubMonitorIntervalSeconds {
+		t.Fatalf("default monitor interval = %d", got)
+	}
+	if got := normalizeCustomerHubMonitorInterval(1); got != minCustomerHubMonitorIntervalSeconds {
+		t.Fatalf("minimum monitor interval = %d", got)
+	}
+	invalidInterval := minCustomerHubMonitorIntervalSeconds - 1
+	if _, err := resolveCustomerHubMonitorInterval(5, &invalidInterval); !errors.Is(err, ErrCustomerHub) {
+		t.Fatalf("too-small monitor interval err = %v", err)
+	}
+	models, err := normalizeCustomerHubImportModels([]string{"gpt-5.6-sol", " GPT-5.6-sol ", "gpt-5.4", ""})
+	if err != nil || len(models) != 2 || models[0] != "gpt-5.6-sol" || models[1] != "gpt-5.4" {
+		t.Fatalf("normalized models = %#v err=%v", models, err)
+	}
+	if _, err := normalizeCustomerHubImportModels([]string{"gpt-5.6-sol\nforbidden"}); !errors.Is(err, ErrCustomerHub) {
+		t.Fatalf("control character model err = %v", err)
+	}
+}
+
+func TestCustomerHubUpsertInputDecodesImportSettings(t *testing.T) {
+	var input CustomerHubUpsertInput
+	if err := json.Unmarshal([]byte(`{
+        "hub_type":"sub2api",
+        "account_load_factor":17,
+        "import_models":["gpt-5.6-sol"],
+        "openai_passthrough":true,
+        "monitor_interval_seconds":15
+    }`), &input); err != nil {
+		t.Fatal(err)
+	}
+	if input.AccountLoadFactor == nil || *input.AccountLoadFactor != 17 ||
+		input.OpenAIPassthrough == nil || !*input.OpenAIPassthrough ||
+		input.MonitorIntervalSeconds == nil || *input.MonitorIntervalSeconds != 15 ||
+		len(input.ImportModels) != 1 || input.ImportModels[0] != "gpt-5.6-sol" {
+		t.Fatalf("decoded Hub import settings = %#v", input)
 	}
 }
 

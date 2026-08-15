@@ -60,6 +60,7 @@ func TestScheduleDeadlineEarlyCompleteWaitsForHardInterval(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 40, 1, 5000), now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	seedRealSub2Inventory(t, database, repository.store, productCode, "workspace-deadline-early", "deadline-early@example.test", 3600, now.Add(time.Second))
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(2*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
@@ -118,6 +119,7 @@ func TestScheduleDeadlineReleasesPartialProcurementAndStartsFreshQuantity(t *tes
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 40, 2, 5000), now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
@@ -247,6 +249,7 @@ func TestScheduleDeadlineKillDoesNotAddToNewCycleRemaining(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 40, 1, 5000), now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
@@ -309,6 +312,7 @@ func TestScheduleDeadlineCooldownDoesNotBlockDueSlot(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	seedRealSub2Inventory(t, database, repository.store, productCode, "workspace-deadline-cooldown", "deadline-cooldown@example.test", 3600, now.Add(time.Second))
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(2*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
@@ -343,6 +347,7 @@ func TestScheduleDeadlineDoesNotCancelDetachedCompletedOrder(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 40, 1, 5000), now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	seedRealSub2Inventory(t, database, repository.store, productCode, "workspace-deadline-detached", "deadline-detached@example.test", 3600, now.Add(time.Second))
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(2*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
@@ -402,6 +407,7 @@ func TestScheduleDeadlineUnstartedRunOpensFreshCycleDespiteLongCooldown(t *testi
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
@@ -564,6 +570,7 @@ func TestScheduleDeadlineReleaseHoldingRunDoesNotBlockTopup(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 40, 1, 500), now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
@@ -630,6 +637,7 @@ func TestScheduleDeadlineDetachedSettingsCASDoesNotRewriteRolledCycle(t *testing
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 20, 2, 5000), now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}

@@ -75,54 +75,95 @@ func requireAutoReplenishRunLease(command pgconn.CommandTag, err error) error {
 	return nil
 }
 
-// EvaluateAutoReplenishPreview is read-only. For live settings it observes
-// the selected Hub and computes the next quantity, but never creates a run or
-// touches the wallet. This keeps the customer/admin preview endpoint safe.
+// EvaluateAutoReplenishPreview is the customer-facing, read-only policy test.
+// It always observes the selected Hub, even when the saved policy is in shadow
+// mode or live push is disabled. A manual “test” must answer the question the
+// customer asked (what the Hub has now), without creating a run, mutating Hub
+// groups, or touching a wallet.
 func (repository *CustomerRepository) EvaluateAutoReplenishPreview(ctx context.Context, principal CustomerPrincipal, now time.Time, client *http.Client) (AutoReplenishEvaluation, error) {
 	settings, err := repository.AutoReplenishSettings(ctx, principal, now)
 	if err != nil {
 		return AutoReplenishEvaluation{}, err
 	}
-	if settings.ExecutionMode != "live" {
-		return repository.EvaluateAutoReplenishShadow(ctx, principal, now)
-	}
+	return repository.evaluateAutoReplenishPreviewWithSettings(ctx, principal, settings, now, client)
+}
+
+// evaluateAutoReplenishPreviewWithSettings shares the same read-only Hub
+// observation with a saved policy and an unsaved customer draft. It never
+// creates runs, locks wallet funds, or writes policy state.
+func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(ctx context.Context, principal CustomerPrincipal, settings CustomerAutoReplenishSettings, now time.Time, client *http.Client) (AutoReplenishEvaluation, error) {
 	result := AutoReplenishEvaluation{
-		OrganizationPublicID: principal.OrganizationPublic,
-		Enabled:              settings.Enabled,
-		ProductCode:          settings.ProductCode,
-		LowWatermark:         settings.LowWatermark,
-		ExecutionMode:        "live",
-		AvailableSource:      "customer_hub",
-		EvaluatedAt:          now.UTC(),
+		OrganizationPublicID:    principal.OrganizationPublic,
+		Enabled:                 settings.Enabled,
+		ProductCode:             settings.ProductCode,
+		LowWatermark:            settings.LowWatermark,
+		ExecutionMode:           "preview",
+		ConfiguredExecutionMode: settings.ExecutionMode,
+		AvailableSource:         "customer_hub",
+		UtilizationStatus:       "disabled",
+		EvaluatedAt:             now.UTC(),
 	}
 	if !settings.Enabled {
 		result.Reason = "disabled"
 		return result, nil
 	}
-	if !customerHubLiveAllowed() || !settings.LivePush || settings.HubID == "" {
-		result.Reason = "blocked_hub"
+	if settings.ProductCode == "" {
+		result.Reason = "missing_product"
+		return result, nil
+	}
+	if !customerHubLiveReadAllowed() {
+		result.Reason = "hub_live_read_disabled"
+		return result, nil
+	}
+	if settings.HubID == "" {
+		result.Reason = "hub_not_selected"
 		return result, nil
 	}
 	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, settings.HubID)
-	if err != nil || !config.LivePushEnabled {
-		result.Reason = "blocked_hub"
+	if err != nil {
+		result.Reason = "hub_not_available"
 		return result, nil
 	}
 	adapter, err := NewCustomerHubHTTPAdapter(config, client)
 	if err != nil {
-		result.Reason = "blocked_hub"
+		result.Reason = "hub_not_available"
 		return result, nil
 	}
-	lead := time.Duration(0)
-	if settings.ReplenishOnETA {
-		lead = time.Duration(settings.ForecastLeadMinutes) * time.Minute
-	}
-	snapshot, err := adapter.SnapshotCapacity(ctx, now, lead)
+	// Use the GET-only monitor path. Preview must never bootstrap a monitor
+	// group, and it remains usable while live push is intentionally off.
+	snapshot, err := snapshotCustomerHubReadOnlyCapacity(ctx, adapter, now)
 	if err != nil {
 		result.Reason = "hub_capacity_unavailable"
 		return result, nil
 	}
-	result.Available = snapshot.Available
+	result.HubSchedulable = snapshot.Available
+	decisionAvailable := snapshot.Available
+	if settings.ProjectedInterruptionEnabled {
+		lead := time.Duration(settings.InterruptionLeadMinutes) * time.Minute
+		projected, projectedErr := snapshotCustomerHubReadOnlyCapacityAtLead(ctx, adapter, now, lead)
+		if projectedErr != nil {
+			result.Reason = "hub_capacity_unavailable"
+			return result, nil
+		}
+		projectedAvailable := projected.Available
+		result.ProjectedSchedulable = &projectedAvailable
+		decisionAvailable = projectedAvailable
+	}
+	var utilizationPercent *int
+	if settings.UtilizationTriggerEnabled {
+		// The optional Sub2 endpoint is intentionally best-effort. Unsupported
+		// deployments remain visible as unavailable; they never turn configured
+		// account concurrency into fake live utilization.
+		concurrency, concurrencyErr := adapter.SnapshotConcurrency(ctx, now)
+		if concurrencyErr != nil {
+			result.UtilizationStatus = "unavailable"
+		} else {
+			percent := concurrency.UtilizationPercent
+			utilizationPercent = &percent
+			result.UtilizationPercent = &percent
+			result.UtilizationStatus = "available"
+		}
+	}
 	pushBacklog, err := repository.countAutoReplenishPushBacklog(
 		ctx, principal.OrganizationID, settings.HubID,
 	)
@@ -130,7 +171,9 @@ func (repository *CustomerRepository) EvaluateAutoReplenishPreview(ctx context.C
 		result.Reason = "push_backlog_unavailable"
 		return result, nil
 	}
-	result.Available += pushBacklog
+	result.PendingPushBacklog = pushBacklog
+	result.EffectiveAvailable = decisionAvailable + pushBacklog
+	result.Available = result.EffectiveAvailable
 	if pushBacklog >= autoReplenishPushBacklogLimit() {
 		result.Reason = "push_backlog_limit"
 		return result, nil
@@ -140,13 +183,21 @@ func (repository *CustomerRepository) EvaluateAutoReplenishPreview(ctx context.C
 		result.Reason = "cooldown"
 		return result, nil
 	}
-	quantity, reason := calculateAutoReplenishQuantity(settings, result.Available, now)
+	quantity, reason := calculateAutoReplenishQuantityWithUtilization(settings, result.EffectiveAvailable, now, utilizationPercent)
 	result.WouldTrigger = quantity > 0
 	result.SuggestedQuantity = quantity
 	if quantity == 0 {
+		if settings.ProjectedInterruptionEnabled && decisionAvailable == 0 && pushBacklog > 0 {
+			result.Reason = "pending_push_backlog"
+			return result, nil
+		}
+		if settings.UtilizationTriggerEnabled && reason == "utilization_unavailable" {
+			result.Reason = "hub_concurrency_unavailable"
+			return result, nil
+		}
 		result.Reason = reason
 	} else {
-		result.Reason = "live_would_create_qty_" + fmt.Sprint(quantity)
+		result.Reason = reason
 	}
 	return result, nil
 }
@@ -225,35 +276,51 @@ type CustomerAutoReplenishRun struct {
 }
 
 type liveAutoReplenishPolicy struct {
-	Principal               CustomerPrincipal
-	SettingsVersion         int64
-	HubInternalID           string
-	HubPublicID             string
-	ProductCode             string
-	LowWatermark            int
-	TargetWatermark         int
-	ReplenishLimit          int
-	ReplenishOnETA          bool
-	ForecastLeadMinutes     int
-	ReplenishOnSchedule     bool
-	ScheduleIntervalMinutes int
-	ScheduleQuantity        int
-	ScheduleRemaining       int
-	NextScheduleAt          *time.Time
-	ScheduleCycleStartedAt  *time.Time
-	PollIntervalSeconds     int
-	CooldownMinutes         int
-	MaxBudgetFen            int64
-	AutoPush                bool
-	LastExecutionAt         *time.Time
+	Principal                    CustomerPrincipal
+	SettingsVersion              int64
+	HubInternalID                string
+	HubPublicID                  string
+	ProductCode                  string
+	LowWatermark                 int
+	TargetWatermark              int
+	ReplenishLimit               int
+	ReplenishMinimum             int
+	ReplenishOnETA               bool
+	ForecastLeadMinutes          int
+	ProjectedInterruptionEnabled bool
+	InterruptionLeadMinutes      int
+	UtilizationTriggerEnabled    bool
+	UtilizationThresholdPercent  int
+	ReplenishOnSchedule          bool
+	ScheduleIntervalMinutes      int
+	ScheduleQuantity             int
+	ScheduleRemaining            int
+	NextScheduleAt               *time.Time
+	ScheduleCycleStartedAt       *time.Time
+	PollIntervalSeconds          int
+	CooldownMinutes              int
+	MaxBudgetFen                 int64
+	AutoPush                     bool
+	LastExecutionAt              *time.Time
 }
 
 func calculateAutoReplenishQuantity(settings CustomerAutoReplenishSettings, available int, now time.Time) (int, string) {
-	watermarkTrigger := settings.ReplenishOnETA && available <= settings.LowWatermark
+	return calculateAutoReplenishQuantityWithUtilization(settings, available, now, nil)
+}
+
+// calculateAutoReplenishQuantityWithUtilization combines independent triggers.
+// A projected interruption is deliberately not a water-level refill: it fires
+// only when the monitored Hub has zero usable OAuth accounts at the selected
+// safety horizon. The old watermark branch remains only for pre-050 callers
+// until their migration has backfilled the projected trigger.
+func calculateAutoReplenishQuantityWithUtilization(settings CustomerAutoReplenishSettings, available int, now time.Time, utilizationPercent *int) (int, string) {
+	projectedInterruptionTrigger := settings.ProjectedInterruptionEnabled && available == 0
+	legacyWatermarkTrigger := !settings.ProjectedInterruptionEnabled && settings.ReplenishOnETA && available <= settings.LowWatermark
+	utilizationTrigger := settings.UtilizationTriggerEnabled && utilizationPercent != nil && *utilizationPercent >= settings.UtilizationThresholdPercent
 	scheduleTrigger := settings.ReplenishOnSchedule &&
 		(settings.ScheduleRemaining > 0 || settings.NextScheduleAt == nil || !now.Before(*settings.NextScheduleAt))
-	if !watermarkTrigger && !scheduleTrigger {
-		return 0, "above_watermark"
+	if !projectedInterruptionTrigger && !legacyWatermarkTrigger && !utilizationTrigger && !scheduleTrigger {
+		return 0, autoReplenishNoTriggerReason(settings, utilizationPercent)
 	}
 	quantity := 0
 	reason := "scheduled"
@@ -263,17 +330,50 @@ func calculateAutoReplenishQuantity(settings CustomerAutoReplenishSettings, avai
 			quantity = settings.ScheduleQuantity
 		}
 	}
-	if watermarkTrigger {
+	if legacyWatermarkTrigger {
 		reason = "low_watermark"
 		if gap := settings.TargetWatermark - available; gap > quantity {
 			quantity = gap
 		}
+	}
+	if projectedInterruptionTrigger {
+		reason = "projected_interruption"
+		quantity = max(quantity, settings.ReplenishMinimum)
+	}
+	if utilizationTrigger {
+		reason = "utilization_threshold"
+		quantity = max(quantity, settings.ReplenishMinimum)
+	}
+	if reason != "scheduled" {
+		quantity = max(quantity, settings.ReplenishMinimum)
 	}
 	quantity = min(quantity, settings.ReplenishLimit, customerOrderQuantityMax)
 	if quantity < 1 {
 		return 0, "no_replenishment_gap"
 	}
 	return quantity, reason
+}
+
+// autoReplenishNoTriggerReason uses the customer-visible vocabulary for the
+// active trigger. "above_watermark" is retained only for pre-050 policies
+// that actually use the legacy watermark control.
+func autoReplenishNoTriggerReason(settings CustomerAutoReplenishSettings, utilizationPercent *int) string {
+	if !settings.ProjectedInterruptionEnabled && settings.ReplenishOnETA {
+		return "above_watermark"
+	}
+	if settings.ProjectedInterruptionEnabled {
+		return "projected_capacity_available"
+	}
+	if settings.UtilizationTriggerEnabled {
+		if utilizationPercent == nil {
+			return "utilization_unavailable"
+		}
+		return "utilization_below_threshold"
+	}
+	if settings.ReplenishOnSchedule {
+		return "schedule_not_due"
+	}
+	return "no_trigger_enabled"
 }
 
 func nextFixedAutoReplenishSchedule(anchor time.Time, intervalMinutes int, now time.Time) time.Time {
@@ -589,6 +689,13 @@ func (repository *CustomerRepository) ProcessAutoReplenishRound(ctx context.Cont
 		}
 		progressed++
 	}
+	// Tests pass a Hub client and expect the same round to finish import.
+	// Production AR worker passes nil; the dedicated pickup-push worker drains the queue.
+	if client != nil {
+		if _, pushErr := repository.ProcessPickupPushRound(ctx, now, client); pushErr != nil {
+			processErrors = append(processErrors, pushErr)
+		}
+	}
 	return progressed, errors.Join(processErrors...)
 }
 
@@ -604,7 +711,10 @@ func (repository *CustomerRepository) claimDueAutoReplenishPolicies(ctx context.
 		       user_account.display_name, user_account.role_code,
 		       settings.version, hub.id, hub.public_id, settings.product_code,
 		       settings.low_watermark, settings.target_watermark, settings.replenish_limit,
-		       settings.replenish_on_eta, settings.forecast_lead_minutes, settings.replenish_on_schedule,
+		       settings.replenish_minimum, settings.replenish_on_eta, settings.forecast_lead_minutes,
+		       settings.projected_interruption_enabled, settings.interruption_lead_minutes,
+		       settings.utilization_trigger_enabled, settings.utilization_threshold_percent,
+		       settings.replenish_on_schedule,
 		       settings.schedule_interval_minutes, settings.schedule_quantity,
 		       settings.schedule_remaining_quantity, settings.next_schedule_at,
 		       settings.schedule_cycle_started_at,
@@ -643,7 +753,10 @@ func (repository *CustomerRepository) claimDueAutoReplenishPolicies(ctx context.
 			&principal.UserID, &principal.Account, &principal.Email, &principal.DisplayName, &principal.Role,
 			&policy.SettingsVersion, &policy.HubInternalID, &policy.HubPublicID, &policy.ProductCode,
 			&policy.LowWatermark, &policy.TargetWatermark, &policy.ReplenishLimit,
-			&policy.ReplenishOnETA, &policy.ForecastLeadMinutes, &policy.ReplenishOnSchedule,
+			&policy.ReplenishMinimum, &policy.ReplenishOnETA, &policy.ForecastLeadMinutes,
+			&policy.ProjectedInterruptionEnabled, &policy.InterruptionLeadMinutes,
+			&policy.UtilizationTriggerEnabled, &policy.UtilizationThresholdPercent,
+			&policy.ReplenishOnSchedule,
 			&policy.ScheduleIntervalMinutes, &policy.ScheduleQuantity,
 			&policy.ScheduleRemaining, &policy.NextScheduleAt,
 			&policy.ScheduleCycleStartedAt,
@@ -721,7 +834,10 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		return false, nil
 	}
 	lead := time.Duration(0)
-	if policy.ReplenishOnETA {
+	if policy.ProjectedInterruptionEnabled {
+		lead = time.Duration(policy.InterruptionLeadMinutes) * time.Minute
+	} else if policy.ReplenishOnETA {
+		// Compatibility for policies created before migration 050.
 		lead = time.Duration(policy.ForecastLeadMinutes) * time.Minute
 	}
 	snapshot, err := adapter.SnapshotCapacity(ctx, now, lead)
@@ -730,7 +846,7 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	if err != nil {
 		// Timed schedule does not need Hub watermark math. A flaky CPA list/total
 		// probe must not hard-block buying from a full local shelf.
-		if !policy.ReplenishOnSchedule || policy.ReplenishOnETA {
+		if !policy.ReplenishOnSchedule || policy.ProjectedInterruptionEnabled || policy.ReplenishOnETA {
 			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "hub_capacity_unavailable", redactedAutoReplenishError(err, "Hub 水位读取失败"), nil, now)
 			return false, nil
 		}
@@ -770,16 +886,31 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	}
 	settings := CustomerAutoReplenishSettings{
 		ReplenishOnETA: policy.ReplenishOnETA, ReplenishOnSchedule: policy.ReplenishOnSchedule,
-		LowWatermark: policy.LowWatermark, TargetWatermark: policy.TargetWatermark,
-		ReplenishLimit: policy.ReplenishLimit, ScheduleIntervalMinutes: policy.ScheduleIntervalMinutes,
-		ScheduleQuantity: policy.ScheduleQuantity, ScheduleRemaining: policy.ScheduleRemaining,
+		ProjectedInterruptionEnabled: policy.ProjectedInterruptionEnabled,
+		InterruptionLeadMinutes:      policy.InterruptionLeadMinutes,
+		UtilizationTriggerEnabled:    policy.UtilizationTriggerEnabled,
+		UtilizationThresholdPercent:  policy.UtilizationThresholdPercent,
+		LowWatermark:                 policy.LowWatermark, TargetWatermark: policy.TargetWatermark,
+		ReplenishLimit: policy.ReplenishLimit, ReplenishMinimum: policy.ReplenishMinimum,
+		ScheduleIntervalMinutes: policy.ScheduleIntervalMinutes,
+		ScheduleQuantity:        policy.ScheduleQuantity, ScheduleRemaining: policy.ScheduleRemaining,
 		NextScheduleAt: policy.NextScheduleAt, LastExecutionAt: policy.LastExecutionAt,
 	}
-	quantity, reason := calculateAutoReplenishQuantity(settings, available, now)
+	var utilizationPercent *int
+	if policy.UtilizationTriggerEnabled {
+		if concurrency, concurrencyErr := adapter.SnapshotConcurrency(ctx, now); concurrencyErr == nil {
+			percent := concurrency.UtilizationPercent
+			utilizationPercent = &percent
+		}
+	}
+	quantity, reason := calculateAutoReplenishQuantityWithUtilization(settings, available, now, utilizationPercent)
 	if capacityUnavailable && quantity >= 1 {
 		reason = reason + "_capacity_soft"
 	}
 	if quantity < 1 {
+		if policy.UtilizationTriggerEnabled && reason == "utilization_unavailable" {
+			reason = "hub_concurrency_unavailable"
+		}
 		if snapshot.Approximate {
 			reason += "_approximate"
 		}
@@ -1017,6 +1148,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 }
 
 func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, now time.Time, client *http.Client) error {
+	_ = client
 	if err := repository.ensureAutoReplenishRunLease(ctx, run); err != nil {
 		return err
 	}
@@ -1133,6 +1265,12 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
 			}
 			if pending > 0 {
+				if _, enqueueErr := repository.EnqueuePickupPushJob(ctx, run.Principal, run.PickupOrderID, run.HubID, "auto_replenish", now); enqueueErr != nil {
+					if errors.Is(enqueueErr, ErrPickupPushDisabled) || errors.Is(enqueueErr, ErrHubNotFound) || errors.Is(enqueueErr, ErrCustomerHub) || errors.Is(enqueueErr, ErrCustomerHubAuth) {
+						return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(enqueueErr, "Hub 推送被阻止"), now)
+					}
+					return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(enqueueErr, "Hub 推送入队失败"), now)
+				}
 				command, err := repository.database.pool.Exec(ctx, `
 					UPDATE customer_auto_replenish_runs
 					SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2
@@ -1191,72 +1329,36 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
 			}
 			if pending == 0 {
-				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-					message := ""
-					if order.State == "cancelled" {
-						message = "订单保留期已结束，已推送已交付部分"
-					}
-					return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
-				}
-				command, err := repository.database.pool.Exec(ctx, `
-					UPDATE customer_auto_replenish_runs
-					SET state='waiting_inventory', next_attempt_at=$2, last_error='', updated_at=$3
-					WHERE id=$1 AND run_version=$4`,
-					run.InternalID, now.Add(15*time.Second), now, run.RunVersion)
-				return requireAutoReplenishRunLease(command, err)
-			}
-		}
-		// Detach Hub import from the worker tick ctx. A short parent deadline
-		// used to cancel every in-flight auth-files POST mid-wave.
-		var result CustomerPickupPushResult
-		for wave := 0; wave < autoReplenishMaxPushWavesPerClaim; wave++ {
-			pushCtx, pushCancel := context.WithTimeout(context.Background(), autoReplenishPushTimeout())
-			var err error
-			result, err = repository.PushPickupOrderToHub(pushCtx, run.Principal, run.PickupOrderID, run.HubID, now, client)
-			pushCancel()
-			if err != nil {
-				if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
-					return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
-				}
-				// Stale push artifacts on an already-complete order (e.g. "delivery item
-				// is expired") must not retry forever and block the next schedule claim.
-				// Real hub/auth/network errors still retry even when the shelf order is done.
-				if isStaleAutoReplenishPushArtifactError(err) {
-					if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-						return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
-					}
-				}
-				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
-			}
-			keepGoing := result.State == "succeeded" || (result.State == "retryable" && result.Succeeded > 0)
-			if !keepGoing {
-				break
-			}
-			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
-			if pendingErr != nil {
-				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
-			}
-			if pending == 0 {
-				break
-			}
-		}
-		switch result.State {
-		case "succeeded":
-			return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
-		case "uncertain":
-			// Residual unverifiable seats must not latch the organization forever.
-			// Keep reclaimable so reconcile/retry can clear absences; do not finish
-			// as terminal uncertain (B2: no permanent manual_review latch).
-			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分结果待核实，将自动重试", now)
-		case "retryable":
-			if result.Succeeded > 0 {
+				// Import already finished (dedicated worker or same-round drain).
+				// Reuse the post-push refresh so procurement/hook/attempt reset stay aligned.
 				return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
 			}
-			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分项目可重试", now)
-		default:
-			// in_progress / not_started / unexpected: short retry, never latch manual_review
-			return repository.retryAutoReplenishRun(ctx, run, "Hub 推送尚未完成", now)
 		}
+		_, err := repository.EnqueuePickupPushJob(ctx, run.Principal, run.PickupOrderID, run.HubID, "auto_replenish", now)
+		if err != nil {
+			if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) || errors.Is(err, ErrCustomerHubAuth) {
+				return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
+			}
+			if isStaleAutoReplenishPushArtifactError(err) {
+				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+					return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
+				}
+			}
+			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送入队失败"), now)
+		}
+		pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
+		if pendingErr != nil {
+			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
+		}
+		if pending == 0 {
+			return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
+		}
+		command, err := repository.database.pool.Exec(ctx, `
+			UPDATE customer_auto_replenish_runs
+			SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$3
+			WHERE id=$1 AND run_version=$4`,
+			run.InternalID, now.Add(15*time.Second), now, run.RunVersion)
+		return requireAutoReplenishRunLease(command, err)
 	}
 	return nil
 }
@@ -2322,7 +2424,7 @@ func (repository *CustomerRepository) setAutoReplenishPolicyStatusForHubLiveStat
 
 func hubRunningLeaseTimeout() time.Duration {
 	return clampDuration(
-		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 2*time.Minute),
+		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 10*time.Minute),
 		30*time.Second,
 		30*time.Minute,
 	)
@@ -2368,7 +2470,15 @@ func (repository *CustomerRepository) healStaleAutoReplenishPushing(ctx context.
 		WHERE state='pushing'
 		  AND completed_at IS NULL
 		  AND updated_at < $1::timestamptz - $2::interval
-		  AND (next_attempt_at IS NULL OR next_attempt_at > $1::timestamptz)`,
+		  AND (next_attempt_at IS NULL OR next_attempt_at > $1::timestamptz)
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM customer_pickup_push_jobs job
+			JOIN customer_pickup_orders pickup ON pickup.id = job.pickup_order_id
+			WHERE pickup.public_id = customer_auto_replenish_runs.pickup_order_public_id
+			  AND job.hub_id = customer_auto_replenish_runs.hub_connection_id
+			  AND job.state IN ('queued', 'running')
+		  )`,
 		now.UTC(), lease.String())
 	if err != nil {
 		return fmt.Errorf("heal stale auto-replenish pushing: %w", err)

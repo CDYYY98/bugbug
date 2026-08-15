@@ -133,6 +133,7 @@ func TestAutoReplenishBlockedBalanceRetryRejectsChangedSettingsGeneration(t *tes
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}

@@ -17,16 +17,18 @@ func (repository *CustomerRepository) LoadCustomerHubAdapterConfig(ctx context.C
 		return CustomerHubAdapterConfig{}, ErrHubNotFound
 	}
 	var config CustomerHubAdapterConfig
-	var keyCipher, passwordCipher, groupRaw []byte
+	var keyCipher, groupRaw, modelsRaw []byte
 	err := repository.database.pool.QueryRow(ctx, `
-		SELECT id, public_id, hub_type, base_url, api_key_cipher, admin_email, admin_password_cipher, group_ids_json,
+		SELECT id, public_id, hub_type, base_url, api_key_cipher, group_ids_json,
 		       COALESCE(monitor_group_id, 0), COALESCE(monitor_group_name, ''),
-		       account_concurrency, account_priority, update_existing, live_push_enabled
+		       account_concurrency, account_priority, account_load_factor, import_models_json,
+		       openai_passthrough, monitor_interval_seconds, update_existing, live_push_enabled
 		FROM customer_hub_connections
 		WHERE public_id = $1 AND organization_id = $2`, publicID, principal.OrganizationID).Scan(
-		&config.InternalID, &config.HubID, &config.HubType, &config.BaseURL, &keyCipher, &config.AdminEmail, &passwordCipher, &groupRaw,
+		&config.InternalID, &config.HubID, &config.HubType, &config.BaseURL, &keyCipher, &groupRaw,
 		&config.MonitorGroupID, &config.MonitorGroupName,
-		&config.AccountConcurrency, &config.AccountPriority, &config.UpdateExisting, &config.LivePushEnabled,
+		&config.AccountConcurrency, &config.AccountPriority, &config.AccountLoadFactor, &modelsRaw,
+		&config.OpenAIPassthrough, &config.MonitorIntervalSeconds, &config.UpdateExisting, &config.LivePushEnabled,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CustomerHubAdapterConfig{}, ErrHubNotFound
@@ -37,17 +39,23 @@ func (repository *CustomerRepository) LoadCustomerHubAdapterConfig(ctx context.C
 	if err := json.Unmarshal(groupRaw, &config.GroupIDs); err != nil {
 		config.GroupIDs = []int{}
 	}
+	if err := json.Unmarshal(modelsRaw, &config.ImportModels); err != nil {
+		return CustomerHubAdapterConfig{}, fmt.Errorf("decode Hub import models: %w", err)
+	}
+	if config.ImportModels == nil {
+		config.ImportModels = []string{}
+	}
+	if config.ImportModels, err = normalizeCustomerHubImportModels(config.ImportModels); err != nil {
+		return CustomerHubAdapterConfig{}, fmt.Errorf("validate Hub import models: %w", err)
+	}
 	config.GroupIDs = stripHubGroupID(config.GroupIDs, config.MonitorGroupID)
+	config.AccountLoadFactor = normalizeCustomerHubAccountLoadFactor(config.AccountLoadFactor)
+	config.MonitorIntervalSeconds = normalizeCustomerHubMonitorInterval(config.MonitorIntervalSeconds)
 	apiKey, err := decryptCustomerSecret(keyCipher)
 	if err != nil {
 		return CustomerHubAdapterConfig{}, err
 	}
 	config.APIKey = apiKey
-	adminPassword, err := decryptCustomerSecret(passwordCipher)
-	if err != nil {
-		return CustomerHubAdapterConfig{}, err
-	}
-	config.AdminPassword = adminPassword
 	repository.bindHubMonitorGroupPersist(&config)
 	return config, nil
 }
@@ -132,6 +140,9 @@ func (repository *CustomerRepository) ValidateHubConnectionLive(ctx context.Cont
 	if err != nil {
 		return CustomerHubConnection{}, CustomerHubProbeResult{}, err
 	}
+	if client == nil {
+		client = hubGroupsHTTPClient()
+	}
 	adapter, err := NewCustomerHubHTTPAdapter(config, client)
 	if err != nil {
 		return CustomerHubConnection{}, CustomerHubProbeResult{}, err
@@ -146,6 +157,10 @@ func (repository *CustomerRepository) ValidateHubConnectionLive(ctx context.Cont
 	}
 	if probe.OK {
 		status = "valid_live"
+	}
+	if !probe.OK && (probe.StatusCode == http.StatusUnauthorized || probe.StatusCode == http.StatusForbidden) {
+		status = "invalid"
+		probe.Note = "Hub 密钥或账密无效"
 	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_hub_connections
@@ -170,9 +185,27 @@ func (repository *CustomerRepository) ListHubGroupsLive(ctx context.Context, pri
 	if err != nil {
 		return CustomerHubProbeResult{}, err
 	}
+	if client == nil {
+		client = hubGroupsHTTPClient()
+	}
 	adapter, err := NewCustomerHubHTTPAdapter(config, client)
 	if err != nil {
 		return CustomerHubProbeResult{}, err
 	}
-	return adapter.ListGroups(ctx)
+	probe, err := adapter.ListGroups(ctx)
+	if err != nil {
+		return probe, err
+	}
+	if !probe.OK && (probe.StatusCode == http.StatusUnauthorized || probe.StatusCode == http.StatusForbidden) {
+		if _, persistErr := repository.database.pool.Exec(ctx, `
+			UPDATE customer_hub_connections
+			SET last_validated_at = $2, last_validation_status = 'invalid',
+			    last_validation_note = $3, updated_at = $2
+			WHERE public_id = $1 AND organization_id = $4`,
+			publicID, time.Now().UTC(), "Hub 密钥或账密无效", principal.OrganizationID); persistErr != nil {
+			return probe, persistErr
+		}
+		probe.Note = "Hub 密钥或账密无效"
+	}
+	return probe, nil
 }

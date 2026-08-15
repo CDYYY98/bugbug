@@ -79,6 +79,77 @@ func TestConcurrentAutoReplenishRoundsCreateOneRunOrderAndHold(t *testing.T) {
 	}
 }
 
+func TestAutoReplenishSettingsRoundTripKeepsIndependentTriggers(t *testing.T) {
+	_, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "trigger-round-trip", 5000)
+	ctx := context.Background()
+	input := liveAutoReplenishTestSettings("auto-replenish-trigger-round-trip", hub.PublicID, 500)
+	input.ReplenishMinimum = 2
+	input.ReplenishLimit = 2
+	input.ProjectedInterruptionEnabled = true
+	input.InterruptionLeadMinutes = 12
+	input.UtilizationTriggerEnabled = true
+	input.UtilizationThresholdPercent = 85
+	input.ReplenishOnETA = true
+	input.ReplenishOnSchedule = false
+	input.TriggerMode = autoReplenishTriggerWatermark
+
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, input, now); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := repository.AutoReplenishSettings(ctx, principal, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.ReplenishOnETA || loaded.ReplenishOnSchedule || loaded.TriggerMode != autoReplenishTriggerWatermark {
+		t.Fatalf("legacy trigger round-trip eta=%v schedule=%v mode=%q, want true/false/watermark", loaded.ReplenishOnETA, loaded.ReplenishOnSchedule, loaded.TriggerMode)
+	}
+	if !loaded.ProjectedInterruptionEnabled || loaded.InterruptionLeadMinutes != 12 ||
+		!loaded.UtilizationTriggerEnabled || loaded.UtilizationThresholdPercent != 85 ||
+		loaded.ReplenishMinimum != 2 {
+		t.Fatalf("independent trigger round-trip lost values: %+v", loaded)
+	}
+}
+
+func TestAutoReplenishPreviewUsesHubCapacityWhenPolicyIsShadow(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "preview-shadow-hub", 5000)
+	ctx := context.Background()
+	// The preview path is deliberately GET-only, so seed the selected monitor
+	// group as a normal persisted Hub setting instead of asking the preview to
+	// create one.
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_hub_connections
+		SET monitor_group_id=1, monitor_group_name='monitor-1', updated_at=clock_timestamp()
+		WHERE public_id=$1 AND organization_id=$2`, hub.PublicID, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	input := liveAutoReplenishTestSettings("auto-replenish-preview-shadow-hub", hub.PublicID, 500)
+	input.ExecutionMode = "shadow"
+	input.LivePush = false
+	input.ReplenishOnETA = false
+	input.ReplenishOnSchedule = false
+	input.TriggerMode = ""
+	input.ProjectedInterruptionEnabled = true
+	input.InterruptionLeadMinutes = 10
+	input.ReplenishMinimum = 1
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, input, now); err != nil {
+		t.Fatal(err)
+	}
+
+	preview, err := repository.EvaluateAutoReplenishPreview(ctx, principal, now.Add(time.Second), hub.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.ExecutionMode != "preview" || preview.ConfiguredExecutionMode != "shadow" || preview.AvailableSource != "customer_hub" {
+		t.Fatalf("preview source/mode=%q/%q/%q, want preview/shadow/customer_hub", preview.ExecutionMode, preview.ConfiguredExecutionMode, preview.AvailableSource)
+	}
+	if preview.HubSchedulable != 0 || preview.PendingPushBacklog != 0 || preview.EffectiveAvailable != 0 {
+		t.Fatalf("preview availability hub/backlog/effective=%d/%d/%d, want 0/0/0", preview.HubSchedulable, preview.PendingPushBacklog, preview.EffectiveAvailable)
+	}
+	if !preview.WouldTrigger || preview.SuggestedQuantity != 1 || preview.Reason != "projected_interruption" {
+		t.Fatalf("shadow preview=%+v, want projected interruption quantity 1", preview)
+	}
+}
+
 func TestAutoReplenishBudgetBlockCreatesNoOrderOrWalletMutation(t *testing.T) {
 	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "budget", 5000)
 	ctx := context.Background()
@@ -405,6 +476,7 @@ func TestCancelledPartialOrderWithNoPendingPushTerminatesAndKeepsScheduleDeficit
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	forceRunDue := func() {
 		t.Helper()
 		if _, err := database.pool.Exec(ctx, `
@@ -555,6 +627,7 @@ func TestScheduleCatchupStartsNextProcurementWhilePreviousPushRetries(t *testing
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, input, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
@@ -717,6 +790,7 @@ func TestScheduleCompletionAccountsSameCycleAfterBudgetEdit(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, input, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
@@ -1008,7 +1082,9 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
 	}
 	assertPickupState(t, repository, principal, orderPublicID, "completed")
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+	// Production AR passes a nil client; enqueue only. Drain would import both
+	// seats before the kill fence is installed.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `
@@ -1091,6 +1167,16 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(8*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
+	// Same-round drain imports the live seat; the next tick closes the run.
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1 AND completed_at IS NULL`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(9*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.pool.QueryRow(ctx, `
 		SELECT state, completed_at
 		FROM customer_auto_replenish_runs
@@ -1122,7 +1208,7 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 	if deadState != "cancelled" || liveState != "succeeded" || hub.imports.Load() != 1 {
 		t.Fatalf("push states dead=%q live=%q imports=%d, want cancelled/succeeded/1", deadState, liveState, hub.imports.Load())
 	}
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(9*time.Second), 50, hub.Client()); err != nil {
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(10*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
 	if hub.imports.Load() != 1 {
@@ -1145,6 +1231,7 @@ func TestOldScheduleCycleCancellationDoesNotRestoreNewCycleDeficit(t *testing.T)
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
@@ -1251,6 +1338,7 @@ func TestBothModeScheduleDebitRestoresOnlyNetDeficit(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
@@ -1423,7 +1511,8 @@ func TestKillWorkspaceDuringMixedPushDoesNotReplayHealthyAccount(t *testing.T) {
 	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
 		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
 	}
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+	// Enqueue the push job without draining so the in-flight adapter can wrap import.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `
@@ -1712,6 +1801,21 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 		database.Close()
 	})
 	return database, repository, principal, hub, now
+}
+
+// forceAutoReplenishScheduleDue is used by historical integration scenarios
+// that begin after an already-planned timer slot. New settings intentionally
+// wait a full interval before their first scheduled run.
+func forceAutoReplenishScheduleDue(t *testing.T, database *SupplyPostgres, organizationID string, dueAt time.Time) {
+	t.Helper()
+	if _, err := database.pool.Exec(context.Background(), `
+		UPDATE customer_auto_replenish_settings
+		SET next_schedule_at=$2,
+		    schedule_cycle_started_at=NULL,
+		    schedule_remaining_quantity=0
+		WHERE organization_id=$1`, organizationID, dueAt.UTC()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func liveAutoReplenishTestSettings(productCode, hubID string, maxBudgetFen int64) CustomerAutoReplenishSettings {

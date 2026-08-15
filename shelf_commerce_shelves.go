@@ -115,9 +115,13 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 				+ make_interval(mins => (EXTRACT(MINUTE FROM unit.expires_at AT TIME ZONE 'Asia/Shanghai')::int / 10) * 10)
 			) AT TIME ZONE 'Asia/Shanghai') AS bucket_start,
 			COALESCE(
+				min(unit.expires_at) FILTER (WHERE `+pred+`),
+				min(unit.expires_at)
+			) AS min_expires_at,
+			COALESCE(
 				min(unit.effective_from) FILTER (WHERE `+pred+`),
 				min(unit.effective_from)
-			) AS departure_at,
+			) AS min_effective_from,
 			count(*) FILTER (WHERE `+pred+`)::int AS available,
 			count(*) FILTER (WHERE unit.status IN ('reserved','delivered'))::int AS sold,
 			COALESCE(FLOOR(EXTRACT(EPOCH FROM (min(unit.expires_at) FILTER (WHERE `+pred+`) - $3)))::int, 0) AS min_remain,
@@ -142,9 +146,9 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 	defer rows.Close()
 	out := CustomerShelfSnapshot{ProductCode: productCode, Buckets: make([]CustomerShelfBucket, 0), AsOf: now.UTC()}
 	for rows.Next() {
-		var bucketStart, departureAt time.Time
+		var bucketStart, minExpires, minEffective time.Time
 		var available, sold, minRemain, maxRemain int
-		if err := rows.Scan(&bucketStart, &departureAt, &available, &sold, &minRemain, &maxRemain); err != nil {
+		if err := rows.Scan(&bucketStart, &minExpires, &minEffective, &available, &sold, &minRemain, &maxRemain); err != nil {
 			return CustomerShelfSnapshot{}, err
 		}
 		if minRemain < 0 {
@@ -156,7 +160,7 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 		normalized := expiryBucketStart(bucketStart)
 		out.Buckets = append(out.Buckets, CustomerShelfBucket{
 			BucketStart:             normalized,
-			DepartureAt:             departureAt.In(shelfLocation),
+			DepartureAt:             shelfDepartureAt(productCode, minExpires, minEffective).In(shelfLocation),
 			Available:               available,
 			Sold:                    sold,
 			MinimumRemainingSeconds: minRemain,

@@ -16,16 +16,20 @@ func TestNormalizeHubBaseURL(t *testing.T) {
 	if got != "https://hub.example.com/v1" {
 		t.Fatalf("got %q", got)
 	}
-	if _, err := normalizeHubBaseURL("http://insecure.example"); err == nil {
-		t.Fatal("http accepted without insecure flag")
-	}
-	t.Setenv("CODEXFLOW_HUB_ALLOW_INSECURE", "1")
-	gotHTTP, err := normalizeHubBaseURL("http://67.21.84.82:8317/")
+	gotHTTP, err := normalizeHubBaseURL("http://hub.example.com:8317/")
 	if err != nil {
-		t.Fatalf("http should work with HUB_ALLOW_INSECURE: %v", err)
+		t.Fatalf("public http hub must be accepted: %v", err)
 	}
-	if gotHTTP != "http://67.21.84.82:8317" {
+	if gotHTTP != "http://hub.example.com:8317" {
 		t.Fatalf("got %q", gotHTTP)
+	}
+	t.Setenv("CODEXFLOW_HUB_ALLOW_INSECURE", "true")
+	gotPrivate, err := normalizeHubBaseURL("http://10.0.0.8:8317/")
+	if err != nil {
+		t.Fatalf("private http should work with HUB_ALLOW_INSECURE: %v", err)
+	}
+	if gotPrivate != "http://10.0.0.8:8317" {
+		t.Fatalf("got %q", gotPrivate)
 	}
 }
 

@@ -66,10 +66,7 @@ func (s *Server) customerUpsertHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, ErrCustomerHub) || (err != nil && (strings.Contains(err.Error(), "HTTPS") || strings.Contains(err.Error(), "base_url") || strings.Contains(err.Error(), "hub"))) {
-		msg := "Hub 配置无效：需要 https:// base_url，类型为 sub2api 或 cpa"
-		if hubAllowInsecureBaseURL() {
-			msg = "Hub 配置无效：需要 http(s):// base_url，类型为 sub2api 或 cpa"
-		}
+		msg := "Hub 配置无效：需要 http:// 或 https:// base_url，类型为 sub2api 或 cpa"
 		writeError(w, errors.New(msg), http.StatusBadRequest)
 		return
 	}
@@ -163,13 +160,13 @@ func (s *Server) customerHubStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{
-		"hubs":                         items,
-		"live_read_enabled":            customerHubLiveReadAllowed(),
-		"sample_interval_seconds":      int(customerHubStatusWorkerTick.Seconds()),
-		"stale_after_seconds":          int(customerHubStatusStaleAfter(5).Seconds()),
-		"minimum_stale_after_seconds":  int(customerHubStatusStaleAfter(5).Seconds()),
+		"hubs":                          items,
+		"live_read_enabled":             customerHubLiveReadAllowed(),
+		"sample_interval_seconds":       int(customerHubStatusWorkerTick.Seconds()),
+		"stale_after_seconds":           int(customerHubStatusStaleAfter(5).Seconds()),
+		"minimum_stale_after_seconds":   int(customerHubStatusStaleAfter(5).Seconds()),
 		"stale_after_interval_multiple": customerHubStatusStaleMultiplier,
-		"per_hub_interval":             true,
+		"per_hub_interval":              true,
 	}, http.StatusOK)
 }
 

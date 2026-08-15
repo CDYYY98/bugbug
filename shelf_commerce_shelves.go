@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const shelfSnapshotCacheFor = time.Second
+const shelfSnapshotCacheFor = 3 * time.Second
 
 var (
 	shelfSnapshotFlight singleflight.Group

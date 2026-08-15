@@ -256,8 +256,8 @@ func (repository *CustomerRepository) loadCustomerHubStatusTarget(ctx context.Co
 	}
 	var target customerHubStatusTarget
 	err := repository.database.pool.QueryRow(ctx, `
-		SELECT id::text, organization_id::text, public_id,
-		       api_key_cipher IS NOT NULL AND length(api_key_cipher) > 0,
+		SELECT connection.id::text, connection.organization_id::text, connection.public_id,
+		       connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0,
 		       status.usage_checked_at, COALESCE(settings.low_watermark, 0)
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status ON status.hub_connection_id = connection.id

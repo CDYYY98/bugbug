@@ -125,9 +125,6 @@ func (repository *CustomerRepository) finishReservedParallelDelivery(ctx context
 		}
 		return CustomerPickupTakeResult{}, err
 	}
-	if result.StorageState == "pending" {
-		_, _ = repository.ProcessCommerceOutboxOnce(ctx, now)
-	}
 	if result.internalOrderID != "" {
 		if attachErr := repository.attachPickupDownload(ctx, &result, result.internalOrderID, now); attachErr != nil && result.Message == "" {
 			result.Message = "take wave completed; download temporarily unavailable"

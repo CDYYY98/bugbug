@@ -20,7 +20,7 @@ const (
 	hubWorkspaceProbeAttempts     = 10
 	hubWorkspaceProbeLease        = 45 * time.Second
 	hubWorkspaceProbeInterval     = 15 * time.Second
-	hubWorkspaceProbeConcurrency  = 80
+	hubWorkspaceProbeConcurrency  = 8
 	hubWorkspaceProbeMissWarn     = 5
 	hubWorkspaceProbeOverdueAfter = 90 * time.Second
 )
@@ -44,6 +44,11 @@ func runClaimedHubWorkspaceProbes(targets []hubWorkspaceProbeTarget, probe func(
 	if len(targets) == 0 {
 		return 0
 	}
+	limit := hubWorkspaceProbeRoundLimit()
+	if limit < 1 {
+		limit = 1
+	}
+	slots := make(chan struct{}, limit)
 	var wg sync.WaitGroup
 	var processed atomic.Int64
 	for _, target := range targets {
@@ -51,6 +56,8 @@ func runClaimedHubWorkspaceProbes(targets []hubWorkspaceProbeTarget, probe func(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
 			probe(target)
 			processed.Add(1)
 		}()
@@ -115,6 +122,9 @@ func (repository *CustomerRepository) ProcessHubWorkspaceProbeRound(ctx context.
 }
 
 func (repository *CustomerRepository) processHubWorkspaceProbeRound(ctx context.Context, now time.Time, newAdapter func(CustomerHubAdapterConfig) (*CustomerHubHTTPAdapter, error)) (int, error) {
+	if !hubWorkspaceProbeBreaker.allow() {
+		return 0, nil
+	}
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return 0, nil
 	}

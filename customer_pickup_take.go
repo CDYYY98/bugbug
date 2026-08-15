@@ -28,9 +28,6 @@ func (repository *CustomerRepository) TakePickupOrder(ctx context.Context, princ
 		if cerr := tx.Commit(ctx); cerr != nil {
 			return CustomerPickupTakeResult{}, fmt.Errorf("commit take pickup: %w", cerr)
 		}
-		if result.StorageState == "pending" {
-			_, _ = repository.ProcessCommerceOutboxOnce(ctx, now)
-		}
 		if result.internalOrderID != "" {
 			if attachErr := repository.attachPickupDownload(ctx, &result, result.internalOrderID, now); attachErr != nil && result.Message == "" {
 				result.Message = "take wave completed; download temporarily unavailable"

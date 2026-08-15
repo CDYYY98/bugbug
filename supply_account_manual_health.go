@@ -23,7 +23,7 @@ const (
 	manualSupplyAccountBatchLimit       = 5000
 	manualSupplyAccountScanLimit        = manualSupplyAccountBatchLimit // accounts, not workspaces
 	manualSupplyAccountPropagationLimit = manualSupplyAccountBatchLimit // accounts
-	manualSupplyAccountScanWorkers      = 32
+	manualSupplyAccountScanWorkers      = 4
 	manualSupplyAccountScanTimeout      = 110 * time.Second
 )
 
@@ -995,12 +995,6 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 	if err != nil {
 		return receipt, err
 	}
-	connection, err := repository.database.pool.Acquire(ctx)
-	if err != nil {
-		return receipt, err
-	}
-	defer connection.Release()
-
 	// Compatibility: if email omitted and exactly one identity under WS, use it.
 	if email == "" {
 		loaded, loadErr := repository.loadCentralSupplyAccounts(ctx, actor, workspaceIDs, true)
@@ -1018,15 +1012,17 @@ func (repository *CustomerRepository) UpdateSupplyAccountCredentials(ctx context
 	}
 
 	lockKey := supplyAccountMutationLockKey(workspaceIDs[0], email)
-	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, lockKey); err != nil {
-		return receipt, err
-	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1,0))`, lockKey)
-	}()
-	tx, err := connection.Begin(ctx)
+	err = repository.withMutationLease(ctx, lockKey, workspaceIDs[0]+"|"+email, func(lockCtx context.Context) error {
+		var updateErr error
+		receipt, updateErr = repository.updateSupplyAccountCredentialsLocked(lockCtx, actor, workspaceIDs, email, raw, operator, all, now)
+		return updateErr
+	})
+	return receipt, err
+}
+
+func (repository *CustomerRepository) updateSupplyAccountCredentialsLocked(ctx context.Context, actor AdminActor, workspaceIDs []string, email string, raw json.RawMessage, operator string, all bool, now time.Time) (SupplyCredentialUpdateReceipt, error) {
+	receipt := SupplyCredentialUpdateReceipt{}
+	tx, err := repository.workerPool().Begin(ctx)
 	if err != nil {
 		return receipt, err
 	}

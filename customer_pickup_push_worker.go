@@ -15,7 +15,7 @@ func pickupPushRoundTimeout() time.Duration {
 }
 
 func (s *Server) runPickupPushWorker() {
-	if s == nil || s.customers == nil {
+	if s == nil || s.workers() == nil {
 		return
 	}
 	ticker := time.NewTicker(pickupPushWorkerTick())
@@ -27,7 +27,7 @@ func (s *Server) runPickupPushWorker() {
 		case <-ticker.C:
 		}
 		ctx, cancel := context.WithTimeout(s.workerContext, pickupPushRoundTimeout())
-		processed, err := s.customers.ProcessPickupPushRound(ctx, time.Now().UTC(), nil)
+		processed, err := s.workers().ProcessPickupPushRound(ctx, time.Now().UTC(), nil)
 		cancel()
 		if err != nil {
 			log.Printf("pickup push: %v", err)

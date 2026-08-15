@@ -35,6 +35,9 @@ type expiredCPAWarrantyDeleteCandidate struct {
 // round retries. Skip-delete rows (non-CPA, flag off, still-valid unit) expire
 // immediately without touching CPA.
 func (repository *CustomerRepository) expireAndDeleteCPAAuthFiles(ctx context.Context, now time.Time, client *http.Client) (expired int, deleted int, err error) {
+	if !cpaTTLDeleteBreaker.allow() {
+		return 0, 0, nil
+	}
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return 0, 0, fmt.Errorf("customer repository is not initialized")
 	}
@@ -71,7 +74,10 @@ func (repository *CustomerRepository) expireAndDeleteCPAAuthFiles(ctx context.Co
 		) operation ON TRUE
 		LEFT JOIN customer_auto_replenish_settings settings
 		  ON settings.organization_id = warranty.organization_id
-		WHERE warranty.warranty_expires_at <= $1 AND warranty.state <> 'expired'`, now)
+		WHERE warranty.warranty_expires_at <= $1 AND warranty.state <> 'expired'
+		  AND (warranty.ttl_delete_next_attempt_at IS NULL OR warranty.ttl_delete_next_attempt_at <= $1)
+		ORDER BY warranty.warranty_expires_at, warranty.id
+		LIMIT 80`, now)
 	if err != nil {
 		return 0, 0, fmt.Errorf("load due delivery warranties: %w", err)
 	}
@@ -105,6 +111,7 @@ func (repository *CustomerRepository) expireAndDeleteCPAAuthFiles(ctx context.Co
 	if err := rows.Err(); err != nil {
 		return expired, deleted, err
 	}
+	rows.Close()
 	if n, markErr := repository.markDeliveryWarrantiesExpired(ctx, expireNow, now); markErr != nil {
 		return expired, deleted, markErr
 	} else {
@@ -113,7 +120,21 @@ func (repository *CustomerRepository) expireAndDeleteCPAAuthFiles(ctx context.Co
 	if client == nil {
 		client = &http.Client{Timeout: credentialRepushHTTPClientTO}
 	}
+	const maxHubsPerRound = 10
+	const maxFilesPerRound = 50
+	hubsSeen := 0
+	filesSeen := 0
+	failed := 0
+	skippedHubs := 0
 	for _, candidates := range byHub {
+		if !cpaTTLDeleteBreaker.allow() {
+			skippedHubs++
+			continue
+		}
+		if hubsSeen >= maxHubsPerRound || filesSeen >= maxFilesPerRound {
+			break
+		}
+		hubsSeen++
 		if len(candidates) == 0 {
 			continue
 		}
@@ -183,6 +204,10 @@ func (repository *CustomerRepository) expireAndDeleteCPAAuthFiles(ctx context.Co
 			names = append(names, name)
 		}
 		names = uniqueCPAAuthFileNames(names)
+		if remain := maxFilesPerRound - filesSeen; remain < len(names) {
+			names = names[:remain]
+		}
+		filesSeen += len(names)
 		if len(names) == 0 {
 			continue
 		}
@@ -229,10 +254,41 @@ func (repository *CustomerRepository) expireAndDeleteCPAAuthFiles(ctx context.Co
 			}
 		}
 		if delErr != nil {
-			log.Printf("cpa ttl delete: batch delete n=%d deleted=%d: %v", len(names), len(deletedNames), delErr)
+			failed += len(names) - len(deletedNames)
+			cpaTTLDeleteBreaker.failure()
+			retryIDs := make([]string, 0, len(names))
+			deletedSet := map[string]struct{}{}
+			for _, name := range deletedNames {
+				deletedSet[normalizeCPAAuthFileName(name)] = struct{}{}
+			}
+			for _, name := range names {
+				if _, ok := deletedSet[normalizeCPAAuthFileName(name)]; ok {
+					continue
+				}
+				if g := groups[normalizeCPAAuthFileName(name)]; g != nil {
+					retryIDs = append(retryIDs, g.warranties...)
+				}
+			}
+			_ = repository.scheduleCPATTLDeleteRetry(ctx, retryIDs, now)
+		} else {
+			cpaTTLDeleteBreaker.success()
 		}
 	}
+	log.Printf("cpa ttl delete summary expired=%d deleted=%d failed=%d hubs=%d skipped_hubs=%d", expired, deleted, failed, hubsSeen, skippedHubs)
 	return expired, deleted, nil
+}
+
+func (repository *CustomerRepository) scheduleCPATTLDeleteRetry(ctx context.Context, ids []string, now time.Time) error {
+	if repository == nil || repository.workerPool() == nil || len(ids) == 0 {
+		return nil
+	}
+	_, err := repository.workerPool().Exec(ctx, `
+		UPDATE customer_delivery_warranties
+		SET ttl_delete_attempts=ttl_delete_attempts+1,
+		    ttl_delete_next_attempt_at=$2 + make_interval(mins => LEAST(64, POWER(2, LEAST(ttl_delete_attempts+1, 6))::int)),
+		    updated_at=$2
+		WHERE id = ANY($1::uuid[]) AND state <> 'expired'`, ids, now.UTC())
+	return err
 }
 
 func (repository *CustomerRepository) markDeliveryWarrantiesExpired(ctx context.Context, ids []string, now time.Time) (int, error) {

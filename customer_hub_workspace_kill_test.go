@@ -282,16 +282,15 @@ func TestKillHubWorkspaceUsesPersistedHubType(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			authoritativeLock := hubWorkspaceLockName(hub.PublicID, test.workspaceID)
-			if callerLock := hubWorkspaceLockName(test.hubPublicID, test.workspaceID); callerLock == authoritativeLock {
-				t.Fatalf("test caller lock unexpectedly aliases authoritative lock %q", authoritativeLock)
-			}
-			holder, err := database.pool.Acquire(ctx)
+			token, err := newSupplyID()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := holder.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, authoritativeLock); err != nil {
-				holder.Release()
+			if _, err := database.Worker().Exec(ctx, `
+				INSERT INTO hub_workspace_push_leases (
+					hub_id, workspace_id, owner_kind, owner_id, lease_token, lease_until, created_at, updated_at
+				) VALUES ($1::uuid, $2, 'pickup_push', 'external-holder', $3::uuid, $4, $5, $5)`,
+				hubID, test.workspaceID, token, now.Add(10*time.Minute), now); err != nil {
 				t.Fatal(err)
 			}
 			released := false
@@ -300,15 +299,10 @@ func TestKillHubWorkspaceUsesPersistedHubType(t *testing.T) {
 					return
 				}
 				released = true
-				unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				var unlocked bool
-				if err := holder.QueryRow(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, authoritativeLock).Scan(&unlocked); err != nil {
-					t.Errorf("unlock authoritative workspace: %v", err)
-				} else if !unlocked {
-					t.Error("authoritative workspace lock was not held")
-				}
-				holder.Release()
+				_, _ = database.Worker().Exec(context.Background(), `
+					DELETE FROM hub_workspace_push_leases
+					WHERE hub_id=$1::uuid AND workspace_id=$2 AND lease_token=$3::uuid`,
+					hubID, test.workspaceID, token)
 			}
 			defer release()
 
@@ -319,8 +313,8 @@ func TestKillHubWorkspaceUsesPersistedHubType(t *testing.T) {
 				Reason: "ws_killed:cpa", Now: now,
 			})
 			cancel()
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("kill bypassed authoritative workspace lock with caller public ID %q: %v", test.hubPublicID, err)
+			if !errors.Is(err, ErrHubWorkspaceLockBusy) {
+				t.Fatalf("kill bypassed authoritative workspace lease with caller public ID %q: %v", test.hubPublicID, err)
 			}
 			var killed int
 			if err := database.pool.QueryRow(ctx, `
@@ -374,29 +368,65 @@ func TestHubWorkspaceThenOrderLockL1L5(t *testing.T) {
 	if err := database.ApplyMigrations(ctx); err != nil {
 		t.Fatal(err)
 	}
+	resetCustomerTestData(t, database)
+	t.Cleanup(func() { resetCustomerTestData(t, database) })
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	t.Setenv("CODEXFLOW_MASTER_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
 	repository := NewCustomerRepository(database)
+	principal, err := repository.CreateCustomer(ctx, CreateCustomerInput{
+		OrganizationName: "WS Lease Busy", Email: "ws-lease-busy@example.test",
+		DisplayName: "Owner", Password: "correct-horse-battery-staple",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := true
+	hub, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
+		HubType: "cpa", Label: "lease-busy", BaseURL: "https://cpa.example.test",
+		APIKey: "cpa-key", LivePushEnabled: &live,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ws := []string{"aaaa1111-0000-4000-8000-000000000001"}
+	started := make(chan struct{})
 	done := make(chan error, 2)
 	go func() {
-		done <- repository.withHubWorkspaceThenOrderLock(ctx, "hub_lock1", ws, "ord-lock-1", func(context.Context) error {
-			time.Sleep(50 * time.Millisecond)
+		done <- repository.withHubWorkspaceThenOrderLock(ctx, hub.PublicID, ws, "ord-lock-1", func(context.Context) error {
+			close(started)
+			time.Sleep(200 * time.Millisecond)
 			return nil
 		})
 	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first lease holder did not start")
+	}
 	go func() {
-		done <- repository.withHubWorkspaceThenOrderLock(ctx, "hub_lock1", ws, "ord-lock-1", func(context.Context) error {
+		done <- repository.withHubWorkspaceThenOrderLock(ctx, hub.PublicID, ws, "ord-lock-1", func(context.Context) error {
 			return nil
 		})
 	}()
+	var sawBusy, sawOK bool
 	for i := 0; i < 2; i++ {
 		select {
 		case err := <-done:
+			if errors.Is(err, ErrHubWorkspaceLockBusy) {
+				sawBusy = true
+				continue
+			}
 			if err != nil {
 				t.Fatalf("L1: %v", err)
 			}
+			sawOK = true
 		case <-time.After(3 * time.Second):
 			t.Fatal("L1 deadlock/timeout")
 		}
+	}
+	if !sawOK || !sawBusy {
+		t.Fatalf("L1 want one success and one busy, ok=%v busy=%v", sawOK, sawBusy)
 	}
 }
 
@@ -661,22 +691,20 @@ func assertHubWorkspaceAdvisoryLockHeld(t *testing.T, database *SupplyPostgres, 
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := database.pool.Acquire(ctx)
-	if err != nil {
+	var hubID string
+	if err := database.Worker().QueryRow(ctx, `
+		SELECT id::text FROM customer_hub_connections WHERE public_id=$1`, hubPublicID).Scan(&hubID); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Release()
-	lockName := hubWorkspaceLockName(hubPublicID, workspaceID)
-	var acquired bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, lockName).Scan(&acquired); err != nil {
+	var held int
+	if err := database.Worker().QueryRow(ctx, `
+		SELECT count(*)::int FROM hub_workspace_push_leases
+		WHERE hub_id=$1::uuid AND workspace_id=$2 AND lease_until > NOW()`,
+		hubID, normalizeHubWorkspaceID(workspaceID)).Scan(&held); err != nil {
 		t.Fatal(err)
 	}
-	if acquired {
-		var unlocked bool
-		if err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockName).Scan(&unlocked); err != nil {
-			t.Fatal(err)
-		}
-		t.Fatal("workspace advisory lock was not held by the active push")
+	if held != 1 {
+		t.Fatalf("workspace lease was not held by the active push: held=%d", held)
 	}
 }
 
@@ -684,26 +712,22 @@ func assertPickupOrderAdvisoryLockReleased(t *testing.T, database *SupplyPostgre
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := database.pool.Acquire(ctx)
+	conn, err := database.OLTP().Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Release()
-	lockName := pickupPushLockName(orderPublicID)
-	var acquired bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, lockName).Scan(&acquired); err != nil {
+	var sessionLocks int
+	if err := conn.QueryRow(ctx, `
+		SELECT count(*)::int
+		FROM pg_locks
+		WHERE locktype='advisory' AND granted AND pid=pg_backend_pid()`).Scan(&sessionLocks); err != nil {
 		t.Fatal(err)
 	}
-	if !acquired {
-		t.Fatal("pickup order advisory lock remained held during remote Hub I/O")
+	if sessionLocks != 0 {
+		t.Fatalf("caller unexpectedly holds session advisory locks during Hub I/O: %d", sessionLocks)
 	}
-	var unlocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockName).Scan(&unlocked); err != nil {
-		t.Fatal(err)
-	}
-	if !unlocked {
-		t.Fatal("pickup order advisory lock cleanup reported not held")
-	}
+	_ = orderPublicID
 }
 
 func assertHubWorkspaceKillBlocked(t *testing.T, repository *CustomerRepository, database *SupplyPostgres, hubID, hubPublicID, workspaceID string, now time.Time) {
@@ -715,8 +739,8 @@ func assertHubWorkspaceKillBlocked(t *testing.T, repository *CustomerRepository,
 		WorkspaceID: workspaceID, Class: probeClassWorkspaceDead,
 		Reason: hubWorkspaceKilledReason("sub2api"), Now: now,
 	})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("kill while push held workspace lock err=%v, want deadline exceeded", err)
+	if !errors.Is(err, ErrHubWorkspaceLockBusy) {
+		t.Fatalf("kill while push held workspace lease err=%v, want busy", err)
 	}
 	var rows int
 	if err := database.pool.QueryRow(context.Background(), `

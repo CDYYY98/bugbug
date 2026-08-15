@@ -132,24 +132,19 @@ func (repository *CustomerRepository) propagateSupplyAccount(ctx context.Context
 		clock = newManualSupplyAccountClock(jobNow)
 	}
 	result := SupplyAccountPropagationResult{WorkspaceID: account.WorkspaceID, Email: account.Email, State: "unauthorized"}
-	connection, err := repository.database.pool.Acquire(ctx)
-	if err != nil {
-		return result, err
-	}
-	defer connection.Release()
 	lockKey := supplyAccountMutationLockKey(account.WorkspaceID, account.Email)
-	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, lockKey); err != nil {
-		return result, err
-	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1,0))`, lockKey)
-	}()
+	err := repository.withMutationLease(ctx, lockKey, account.IdentityID, func(lockCtx context.Context) error {
+		var propagateErr error
+		result, propagateErr = repository.propagateSupplyAccountAfterLease(lockCtx, actor, account, clock, client, result)
+		return propagateErr
+	})
+	return result, err
+}
 
+func (repository *CustomerRepository) propagateSupplyAccountAfterLease(ctx context.Context, actor AdminActor, account centralSupplyAccount, clock manualSupplyAccountClock, client *http.Client, result SupplyAccountPropagationResult) (SupplyAccountPropagationResult, error) {
 	var healthState, secretRef, fingerprint, email string
 	var credentialsUpdatedAt, lastCheckedAt, lastPropagatedAt *time.Time
-	if err := connection.QueryRow(ctx, `
+	if err := repository.workerPool().QueryRow(ctx, `
 		SELECT health.state, revision.secret_ref, revision.fingerprint,
 		       identity.canonical_email_normalized,
 		       health.credentials_updated_at, health.last_checked_at, health.last_propagated_at
@@ -299,24 +294,19 @@ func (repository *CustomerRepository) propagateSupplyAccountLegacy(ctx context.C
 		clock = newManualSupplyAccountClock(jobNow)
 	}
 	result := SupplyAccountPropagationResult{WorkspaceID: account.WorkspaceID, Email: account.Email, State: "unauthorized"}
-	connection, err := repository.database.pool.Acquire(ctx)
-	if err != nil {
-		return result, err
-	}
-	defer connection.Release()
 	lockKey := supplyAccountMutationLockKey(account.WorkspaceID, account.Email)
-	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, lockKey); err != nil {
-		return result, err
-	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1,0))`, lockKey)
-	}()
+	err := repository.withMutationLease(ctx, lockKey, account.IdentityID, func(lockCtx context.Context) error {
+		var propagateErr error
+		result, propagateErr = repository.propagateSupplyAccountLegacyAfterLease(lockCtx, actor, account, clock, client, result)
+		return propagateErr
+	})
+	return result, err
+}
 
+func (repository *CustomerRepository) propagateSupplyAccountLegacyAfterLease(ctx context.Context, actor AdminActor, account centralSupplyAccount, clock manualSupplyAccountClock, client *http.Client, result SupplyAccountPropagationResult) (SupplyAccountPropagationResult, error) {
 	var healthState, secretRef, fingerprint, email string
 	var credentialsUpdatedAt, lastCheckedAt, lastPropagatedAt *time.Time
-	if err := connection.QueryRow(ctx, `
+	if err := repository.workerPool().QueryRow(ctx, `
 		SELECT health.state, revision.secret_ref, revision.fingerprint,
 		       identity.canonical_email_normalized,
 		       health.credentials_updated_at, health.last_checked_at, health.last_propagated_at

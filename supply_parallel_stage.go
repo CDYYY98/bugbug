@@ -266,41 +266,45 @@ func (repository *CustomerRepository) BeginParallelSupplyUpload(ctx context.Cont
 		}
 	}()
 
-	stageLock, err := repository.database.pool.Acquire(ctx)
-	if err != nil {
-		return SupplyUploadBatch{}, fmt.Errorf("acquire upload staging lock connection: %w", err)
-	}
-	defer stageLock.Release()
 	stageLockKey := "supply-upload-stage:" + batch.ID
-	if _, err := stageLock.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, stageLockKey); err != nil {
-		return SupplyUploadBatch{}, fmt.Errorf("lock upload staging: %w", err)
-	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = stageLock.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, stageLockKey)
-	}()
-	current, err := repository.loadSupplyUploadBatchByID(ctx, batch.ID)
-	if err != nil {
-		return SupplyUploadBatch{}, err
-	}
-	switch current.State {
-	case supplyUploadBatchStateProcessing, supplyUploadBatchStateCompleted, supplyUploadBatchStateCompletedWithRejections, supplyUploadBatchStateFailed:
-		if supplied := strings.ToLower(strings.TrimSpace(input.ContentSHA256)); supplied != "" &&
-			current.SourceSHA256 != "" && !strings.EqualFold(current.SourceSHA256, supplied) {
-			return SupplyUploadBatch{}, ErrSupplyUploadIdempotencyConflict
+	var staged SupplyUploadBatch
+	if leaseErr := repository.withMutationLease(ctx, stageLockKey, batch.ID, func(lockCtx context.Context) error {
+		current, loadErr := repository.loadSupplyUploadBatchByID(lockCtx, batch.ID)
+		if loadErr != nil {
+			return loadErr
 		}
-		return current, nil
+		switch current.State {
+		case supplyUploadBatchStateProcessing, supplyUploadBatchStateCompleted, supplyUploadBatchStateCompletedWithRejections, supplyUploadBatchStateFailed:
+			if supplied := strings.ToLower(strings.TrimSpace(input.ContentSHA256)); supplied != "" &&
+				current.SourceSHA256 != "" && !strings.EqualFold(current.SourceSHA256, supplied) {
+				return ErrSupplyUploadIdempotencyConflict
+			}
+			staged = current
+			return nil
+		}
+		if stageErr := repository.stageParallelSupplyStream(lockCtx, store, runtime, batch, input, now); stageErr != nil {
+			failCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = repository.failSupplyUploadBatch(failCtx, batch.ID, "stage_failed", stageErr.Error(), input.ContentSHA256, now)
+			return stageErr
+		}
+		loaded, loadErr := repository.loadSupplyUploadBatchByID(lockCtx, batch.ID)
+		if loadErr != nil {
+			return loadErr
+		}
+		staged = loaded
+		return nil
+	}); leaseErr != nil {
+		return SupplyUploadBatch{}, leaseErr
 	}
-
-	if err := repository.stageParallelSupplyStream(ctx, store, runtime, batch, input, now); err != nil {
-		failCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = repository.failSupplyUploadBatch(failCtx, batch.ID, "stage_failed", err.Error(), input.ContentSHA256, now)
-		return SupplyUploadBatch{}, err
+	if staged.ID != "" && (staged.State == supplyUploadBatchStateProcessing || staged.State == supplyUploadBatchStateCompleted || staged.State == supplyUploadBatchStateCompletedWithRejections || staged.State == supplyUploadBatchStateFailed) {
+		return staged, nil
 	}
 	releaseBatchOnReturn = false
 	runtime.signal()
+	if staged.ID != "" {
+		return staged, nil
+	}
 	return repository.loadSupplyUploadBatchByID(ctx, batch.ID)
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -66,8 +67,39 @@ type customerSettingsRequest struct {
 	TriggerMode                  *string `json:"trigger_mode"`
 }
 
+func isOLTPBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "pool exhausted") ||
+		(strings.Contains(message, "acquire") && strings.Contains(message, "timeout")) ||
+		strings.Contains(message, "conn busy")
+}
+
+func (s *Server) guardCustomerOLTP(w http.ResponseWriter, r *http.Request) bool {
+	if s == nil || s.customers == nil || s.customers.database == nil || s.customers.database.OLTP() == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), oltpAcquireTimeout())
+	conn, err := s.customers.database.OLTP().Acquire(ctx)
+	cancel()
+	if err != nil {
+		writeError(w, errors.New("服务繁忙"), http.StatusServiceUnavailable)
+		return false
+	}
+	conn.Release()
+	return true
+}
+
 func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.requireCustomerRepository(w) {
+		return
+	}
+	if !s.guardCustomerOLTP(w, r) {
 		return
 	}
 	request, ok := decodeCustomerJSON[customerLoginRequest](w, r)
@@ -83,6 +115,10 @@ func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, err := s.customers.Authenticate(r.Context(), account, request.Password)
 	if err != nil {
+		if isOLTPBusy(err) {
+			writeError(w, errors.New("服务繁忙"), http.StatusServiceUnavailable)
+			return
+		}
 		failure := classifyCustomerLoginError(err)
 		writeFieldError(w, errors.New(failure.Message), failure.Status, failure.Code, failure.Field)
 		return
@@ -123,6 +159,9 @@ func (s *Server) customerDashboard(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.guardCustomerOLTP(w, r) {
+		return
+	}
 	dashboard, err := s.customers.Dashboard(r.Context(), principal)
 	if err != nil {
 		writeError(w, errors.New("客户数据暂不可用"), http.StatusServiceUnavailable)
@@ -147,6 +186,9 @@ func (s *Server) customerProducts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) customerInventory(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireCustomerSession(w, r)
 	if !ok {
+		return
+	}
+	if !s.guardCustomerOLTP(w, r) {
 		return
 	}
 	quantity, err := strconv.Atoi(r.URL.Query().Get("quantity"))
@@ -174,16 +216,41 @@ func (s *Server) customerInventory(w http.ResponseWriter, r *http.Request) {
 	if rate <= 0 {
 		rate = 1.0
 	}
-	inventory, err := s.customers.PickupInventoryEx(r.Context(), r.URL.Query().Get("product"), quantity, bucket, rate, time.Now())
+	product := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("product")))
+	now := time.Now()
+	cacheKey := inventoryCacheKey(product, quantity, bucket, rate)
+	if cached, ok := loadCachedInventory(cacheKey, now); ok {
+		writeJSON(w, cached, http.StatusOK)
+		return
+	}
+	result, err, _ := inventorySnapshotFlight.Do(cacheKey, func() (any, error) {
+		if cached, ok := loadCachedInventory(cacheKey, time.Now()); ok {
+			return cached, nil
+		}
+		inventory, invErr := s.customers.PickupInventoryEx(r.Context(), product, quantity, bucket, rate, time.Now())
+		if invErr != nil {
+			return nil, invErr
+		}
+		rememberInventory(cacheKey, inventory, time.Now())
+		return inventory, nil
+	})
 	if err != nil {
+		if isOLTPBusy(err) {
+			writeError(w, errors.New("服务繁忙"), http.StatusServiceUnavailable)
+			return
+		}
 		writeError(w, errors.New("商品不可用"), http.StatusNotFound)
 		return
 	}
+	inventory, _ := result.(CustomerPickupInventory)
 	writeJSON(w, inventory, http.StatusOK)
 }
 
 func (s *Server) customerInventoryShelves(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireCustomerSession(w, r); !ok {
+		return
+	}
+	if !s.guardCustomerOLTP(w, r) {
 		return
 	}
 	product := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("product")))

@@ -7,7 +7,7 @@ import (
 )
 
 func (s *Server) runCredentialRepushWorker() {
-	if s == nil || s.customers == nil || credentialRepushEnvDisabled() {
+	if s == nil || s.workers() == nil || credentialRepushEnvDisabled() {
 		return
 	}
 	ticker := time.NewTicker(2 * time.Second)
@@ -19,7 +19,7 @@ func (s *Server) runCredentialRepushWorker() {
 		case <-ticker.C:
 		}
 		ctx, cancel := context.WithTimeout(s.workerContext, credentialRepushRoundTimeout())
-		processed, err := s.customers.ProcessCredentialRepushRound(ctx, time.Now().UTC(), nil)
+		processed, err := s.workers().ProcessCredentialRepushRound(ctx, time.Now().UTC(), nil)
 		cancel()
 		if err != nil {
 			log.Printf("credential repush: %v", err)

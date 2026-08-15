@@ -7,12 +7,12 @@ import (
 )
 
 func (s *Server) runCustomerHubStatusWorker() {
-	if s == nil || s.customers == nil {
+	if s == nil || s.workers() == nil {
 		return
 	}
 	run := func() {
 		ctx, cancel := context.WithTimeout(s.workerContext, customerHubStatusRoundTimeout)
-		processed, err := s.customers.ProcessCustomerHubStatusRound(ctx, time.Now().UTC(), customerHubStatusRoundLimit, nil)
+		processed, err := s.workers().ProcessCustomerHubStatusRound(ctx, time.Now().UTC(), customerHubStatusRoundLimit, nil)
 		cancel()
 		if err != nil {
 			// The repository deliberately returns a non-sensitive aggregate error.

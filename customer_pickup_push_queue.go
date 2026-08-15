@@ -14,10 +14,22 @@ import (
 )
 
 const (
-	pickupPushJobLease       = 10 * time.Minute
-	pickupPushJobClaimLimit  = 8
-	pickupPushJobMaxAttempts = 16
+	pickupPushJobLease            = 10 * time.Minute
+	pickupPushJobClaimLimit       = 16
+	pickupPushJobClaimLimitMax    = 64
+	pickupPushJobMaxAttempts      = 16
 )
+
+func pickupPushJobClaimLimitValue() int {
+	n := supplyEnvIntDefault("CODEXFLOW_PICKUP_PUSH_CLAIM_LIMIT", pickupPushJobClaimLimit)
+	if n < 1 {
+		return 1
+	}
+	if n > pickupPushJobClaimLimitMax {
+		return pickupPushJobClaimLimitMax
+	}
+	return n
+}
 
 var ErrCustomerHubAuth = errors.New("hub credentials are invalid")
 
@@ -232,7 +244,7 @@ func (repository *CustomerRepository) ProcessPickupPushRound(ctx context.Context
 	if err := repository.reclaimExpiredPickupPushJobs(ctx, now); err != nil {
 		return 0, err
 	}
-	jobs, err := repository.claimPickupPushJobs(ctx, now, pickupPushJobClaimLimit)
+	jobs, err := repository.claimPickupPushJobs(ctx, now, pickupPushJobClaimLimitValue())
 	if err != nil || len(jobs) == 0 {
 		return 0, err
 	}
@@ -305,6 +317,13 @@ func (repository *CustomerRepository) claimPickupPushJobs(ctx context.Context, n
 		WHERE job.state IN ('queued', 'retryable')
 		  AND job.next_attempt_at <= GREATEST($1::timestamptz, clock_timestamp())
 		  AND (job.last_auth_status IS NULL OR job.last_auth_status <> 401)
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM customer_pickup_push_jobs running
+			WHERE running.pickup_order_id = job.pickup_order_id
+			  AND running.hub_id = job.hub_id
+			  AND running.state = 'running'
+		  )
 		ORDER BY job.next_attempt_at, job.created_at
 		LIMIT $2
 		FOR UPDATE OF job SKIP LOCKED`, now.UTC(), limit)
@@ -312,6 +331,7 @@ func (repository *CustomerRepository) claimPickupPushJobs(ctx context.Context, n
 		return nil, fmt.Errorf("claim pickup push jobs: %w", err)
 	}
 	jobs := make([]pickupPushJob, 0, limit)
+	seenOrderHub := map[string]struct{}{}
 	for rows.Next() {
 		var job pickupPushJob
 		if err := rows.Scan(
@@ -325,6 +345,11 @@ func (repository *CustomerRepository) claimPickupPushJobs(ctx context.Context, n
 			rows.Close()
 			return nil, err
 		}
+		pair := job.PickupOrderID + "\x00" + job.HubID
+		if _, exists := seenOrderHub[pair]; exists {
+			continue
+		}
+		seenOrderHub[pair] = struct{}{}
 		job.Principal.OrganizationID = job.OrganizationID
 		jobs = append(jobs, job)
 	}

@@ -104,10 +104,29 @@ type CreateCustomerInput struct {
 }
 
 func NewCustomerRepository(database *SupplyPostgres) *CustomerRepository {
-	if database == nil || database.pool == nil {
+	if database == nil || database.OLTP() == nil {
 		return nil
 	}
 	return &CustomerRepository{database: database}
+}
+
+func (repository *CustomerRepository) ForWorker() *CustomerRepository {
+	if repository == nil || repository.database == nil {
+		return nil
+	}
+	delivery := repository.parallelDeliveryRuntime()
+	ingest := repository.ensureSupplyIngestRuntime()
+	clone := &CustomerRepository{
+		database:    repository.database.ForWorker(),
+		store:       repository.store,
+		artifacts:   repository.artifacts,
+		artifactKey: repository.artifactKey,
+		delivery:    delivery,
+		ingest:      ingest,
+	}
+	clone.deliveryOnce.Do(func() {})
+	clone.ingestOnce.Do(func() {})
+	return clone
 }
 
 func (repository *CustomerRepository) WithStore(store *Store) *CustomerRepository {
@@ -348,22 +367,41 @@ func (repository *CustomerRepository) Dashboard(ctx context.Context, principal C
 	principal.Rate = orgRate
 	principal.IsTopAgent = isTop
 	repository.attachAgentIdentity(ctx, &principal)
-	rows, err := repository.database.pool.Query(ctx, `SELECT code, name, fulfillment_kind, price_fen, billing_base_seconds FROM customer_products WHERE enabled ORDER BY code`)
-	if err != nil {
-		return CustomerDashboard{}, fmt.Errorf("list customer products: %w", err)
-	}
-	defer rows.Close()
-	products := make([]CustomerProduct, 0)
-	for rows.Next() {
-		var product CustomerProduct
-		if err := rows.Scan(&product.Code, &product.Name, &product.FulfillmentKind, &product.PriceFen, &product.BillingBaseSeconds); err != nil {
-			return CustomerDashboard{}, fmt.Errorf("scan customer product: %w", err)
+	now := time.Now().UTC()
+	catalog, catalogOK := loadCachedDashboardProducts(now)
+	if !catalogOK {
+		loaded, loadErr, _ := dashboardProductFlight.Do("enabled", func() (any, error) {
+			if cached, ok := loadCachedDashboardProducts(time.Now().UTC()); ok {
+				return cached, nil
+			}
+			rows, queryErr := repository.database.pool.Query(ctx, `SELECT code, name, fulfillment_kind, price_fen, billing_base_seconds FROM customer_products WHERE enabled ORDER BY code`)
+			if queryErr != nil {
+				return nil, fmt.Errorf("list customer products: %w", queryErr)
+			}
+			defer rows.Close()
+			items := make([]CustomerProduct, 0)
+			for rows.Next() {
+				var product CustomerProduct
+				if scanErr := rows.Scan(&product.Code, &product.Name, &product.FulfillmentKind, &product.PriceFen, &product.BillingBaseSeconds); scanErr != nil {
+					return nil, fmt.Errorf("scan customer product: %w", scanErr)
+				}
+				items = append(items, product)
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				return nil, fmt.Errorf("read customer products: %w", rowsErr)
+			}
+			rememberDashboardProducts(items, time.Now().UTC())
+			return items, nil
+		})
+		if loadErr != nil {
+			return CustomerDashboard{}, loadErr
 		}
+		catalog, _ = loaded.([]CustomerProduct)
+	}
+	products := make([]CustomerProduct, 0, len(catalog))
+	for _, product := range catalog {
 		product.PriceFen = agentDealUnitPriceFen(product.PriceFen, orgRate)
 		products = append(products, product)
-	}
-	if err := rows.Err(); err != nil {
-		return CustomerDashboard{}, fmt.Errorf("read customer products: %w", err)
 	}
 	settings, err := repository.AutoReplenishSettings(ctx, principal, time.Now().UTC())
 	if err != nil {

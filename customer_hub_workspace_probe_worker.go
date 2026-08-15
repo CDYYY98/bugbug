@@ -7,14 +7,14 @@ import (
 )
 
 func (s *Server) runHubWorkspaceProbeWorker() {
-	if s == nil || s.customers == nil || !hubWorkspaceProbeEnabled() {
+	if s == nil || s.workers() == nil || !hubWorkspaceProbeEnabled() {
 		return
 	}
 	ticker := time.NewTicker(hubWorkspaceProbeInterval)
 	defer ticker.Stop()
 	run := func() {
 		ctx, cancel := context.WithTimeout(s.workerContext, 55*time.Second)
-		processed, err := s.customers.ProcessHubWorkspaceProbeRound(ctx, time.Now().UTC())
+		processed, err := s.workers().ProcessHubWorkspaceProbeRound(ctx, time.Now().UTC())
 		cancel()
 		if err != nil {
 			log.Printf("hub workspace probe: %v", err)

@@ -13,9 +13,67 @@ import (
 const shelfSnapshotCacheFor = 3 * time.Second
 
 var (
-	shelfSnapshotFlight singleflight.Group
-	shelfSnapshotMemo   sync.Map
+	shelfSnapshotFlight     singleflight.Group
+	shelfSnapshotMemo       sync.Map
+	inventorySnapshotFlight singleflight.Group
+	inventorySnapshotMemo   sync.Map
+	dashboardProductFlight  singleflight.Group
+	dashboardProductMemo    sync.Map
 )
+
+type inventorySnapshotCached struct {
+	inventory CustomerPickupInventory
+	until     time.Time
+}
+
+type dashboardProductCached struct {
+	products []CustomerProduct
+	until    time.Time
+}
+
+func inventoryCacheKey(product string, quantity int, bucket *time.Time, rate float64) string {
+	bucketKey := ""
+	if bucket != nil {
+		bucketKey = bucket.UTC().Format(time.RFC3339Nano)
+	}
+	return fmt.Sprintf("%s|%d|%s|%.4f", product, quantity, bucketKey, rate)
+}
+
+func loadCachedInventory(key string, now time.Time) (CustomerPickupInventory, bool) {
+	value, ok := inventorySnapshotMemo.Load(key)
+	if !ok {
+		return CustomerPickupInventory{}, false
+	}
+	cached, ok := value.(inventorySnapshotCached)
+	if !ok || !now.Before(cached.until) {
+		return CustomerPickupInventory{}, false
+	}
+	return cached.inventory, true
+}
+
+func rememberInventory(key string, inventory CustomerPickupInventory, now time.Time) {
+	inventorySnapshotMemo.Store(key, inventorySnapshotCached{inventory: inventory, until: now.Add(shelfSnapshotCacheFor)})
+}
+
+func loadCachedDashboardProducts(now time.Time) ([]CustomerProduct, bool) {
+	value, ok := dashboardProductMemo.Load("enabled")
+	if !ok {
+		return nil, false
+	}
+	cached, ok := value.(dashboardProductCached)
+	if !ok || !now.Before(cached.until) {
+		return nil, false
+	}
+	out := make([]CustomerProduct, len(cached.products))
+	copy(out, cached.products)
+	return out, true
+}
+
+func rememberDashboardProducts(products []CustomerProduct, now time.Time) {
+	copied := make([]CustomerProduct, len(products))
+	copy(copied, products)
+	dashboardProductMemo.Store("enabled", dashboardProductCached{products: copied, until: now.Add(shelfSnapshotCacheFor)})
+}
 
 type shelfSnapshotCached struct {
 	snapshot CustomerShelfSnapshot

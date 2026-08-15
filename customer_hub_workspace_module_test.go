@@ -205,7 +205,7 @@ func TestHubWorkspaceInventoryTimestampCast(t *testing.T) {
 
 func TestHubWorkspaceProbeRoundLimit(t *testing.T) {
 	t.Setenv("CODEXFLOW_HUB_WORKSPACE_PROBE_CONCURRENCY", "")
-	if hubWorkspaceProbeRoundLimit() != 80 {
+	if hubWorkspaceProbeRoundLimit() != 8 {
 		t.Fatalf("default limit=%d", hubWorkspaceProbeRoundLimit())
 	}
 	t.Setenv("CODEXFLOW_HUB_WORKSPACE_PROBE_CONCURRENCY", "12")

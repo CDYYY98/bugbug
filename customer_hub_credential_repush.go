@@ -285,6 +285,9 @@ func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentitie
 }
 
 func (repository *CustomerRepository) ProcessCredentialRepushRound(ctx context.Context, now time.Time, client *http.Client) (int, error) {
+	if !credentialRepushBreaker.allow() {
+		return 0, nil
+	}
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return 0, errors.New("customer repository is not initialized")
 	}

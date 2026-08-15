@@ -29,6 +29,7 @@ type Server struct {
 	mux                 *http.ServeMux
 	auth                *serverBasicAuth
 	customers           *CustomerRepository
+	workerCustomers     *CustomerRepository
 	registrationLimiter *customerRegistrationLimiter
 	apiLimiter          *customerAPILimiter
 	hubStatusLimiter    *customerAPILimiter
@@ -82,8 +83,13 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 		}
 	}
 	workerContext, cancelWorkers := context.WithCancel(context.Background())
+	workerCustomers := (*CustomerRepository)(nil)
+	if customers != nil {
+		workerCustomers = customers.ForWorker()
+	}
 	server := &Server{
 		store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers,
+		workerCustomers: workerCustomers,
 		registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), hubStatusLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv(),
 		workerContext: workerContext, cancelWorkers: cancelWorkers,
 	}
@@ -226,11 +232,25 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 		server.startWorker(server.runHubWorkspaceProbeWorker)
 		server.startWorker(server.runCustomerHubStatusWorker)
 		server.startWorker(func() {
-			customers.RunSupplyIngestWorkers(workerContext)
+			ingest := workerCustomers
+			if ingest == nil {
+				ingest = customers
+			}
+			ingest.RunSupplyIngestWorkers(workerContext)
 			<-workerContext.Done()
 		})
 	}
 	return server, nil
+}
+
+func (s *Server) workers() *CustomerRepository {
+	if s == nil {
+		return nil
+	}
+	if s.workerCustomers != nil {
+		return s.workerCustomers
+	}
+	return s.customers
 }
 
 func (s *Server) startWorker(worker func()) {
@@ -353,11 +373,26 @@ func (s *Server) writeTemplate(w http.ResponseWriter, filename string) {
 }
 
 func (s *Server) publicStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, map[string]any{
+	payload := map[string]any{
 		"status":                      "online",
 		"message":                     "公开交付入口在线；加密存储链路已完成验证。",
 		"register_email_otp_required": customerRegisterEmailOTPRequired(),
-	}, http.StatusOK)
+	}
+	if s != nil && s.customers != nil && s.customers.database != nil {
+		for key, value := range s.customers.database.PoolMetrics() {
+			payload[key] = value
+		}
+		if held, err := countHeldWorkspaceLeases(context.Background(), s.customers.database.Worker()); err == nil {
+			payload["workspace_leases_held"] = held
+		}
+		var running int
+		if err := s.customers.database.Worker().QueryRow(context.Background(), `
+			SELECT count(*)::int FROM customer_pickup_push_jobs WHERE state='running'`).Scan(&running); err == nil {
+			payload["push_jobs_running"] = running
+		}
+		payload["worker_breaker_open"] = workerBreakerOpenNames()
+	}
+	writeJSON(w, payload, http.StatusOK)
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {

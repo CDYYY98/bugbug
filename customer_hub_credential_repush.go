@@ -185,8 +185,11 @@ func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentitie
 			        )
 			  )
 			  AND hub.hub_type IN ('sub2api', 'cpa')
+			  AND hub.live_push_enabled = TRUE
+			  AND settings.auto_push_enabled = TRUE
+			  AND ($4::boolean OR settings.auto_repush_on_credential_update = TRUE)
+			  AND settings.execution_mode = 'live'
 			  AND (NOT $4::boolean OR hub.hub_type = 'sub2api')
-			  AND settings.hub_connection_id = warranty.hub_id
 			  AND EXISTS (
 			        SELECT 1 FROM supply_delivery_items item
 			        JOIN supply_units unit ON unit.id = item.supply_unit_id
@@ -425,8 +428,7 @@ func (repository *CustomerRepository) deferIneligibleCredentialRepushJobs(ctx co
 			              AND settings.auto_push_enabled = TRUE
 			              AND (job.manual_requested OR settings.auto_repush_on_credential_update = TRUE)
 		              AND settings.execution_mode = 'live'
-		              AND settings.hub_connection_id = job.hub_id
-		        )
+			        )
 		  )`, now.UTC())
 	if err != nil {
 		return fmt.Errorf("defer ineligible credential repush jobs: %w", err)
@@ -554,7 +556,6 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 		  AND settings.auto_push_enabled = TRUE
 		  AND (job.manual_requested OR settings.auto_repush_on_credential_update = TRUE)
 		  AND settings.execution_mode = 'live'
-		  AND settings.hub_connection_id = job.hub_id
 		  AND (cardinality($3::uuid[]) = 0 OR job.identity_id = ANY($3::uuid[]))
 		  AND (NOT $4::boolean OR job.manual_requested = TRUE)
 		  AND identity.current_fingerprint = job.fingerprint

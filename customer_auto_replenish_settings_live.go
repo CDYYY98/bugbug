@@ -10,6 +10,60 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+type autoReplenishHubTarget struct {
+	InternalID string
+	PublicID   string
+}
+
+type autoReplenishHubTargetQuerier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+func (repository *CustomerRepository) autoReplenishHubTargets(ctx context.Context, principal CustomerPrincipal) ([]autoReplenishHubTarget, error) {
+	return loadAutoReplenishHubTargets(ctx, repository.database.pool, principal.OrganizationID)
+}
+
+func loadAutoReplenishHubTargets(ctx context.Context, store autoReplenishHubTargetQuerier, organizationID string) ([]autoReplenishHubTarget, error) {
+	rows, err := store.Query(ctx, `
+		SELECT id::text, public_id
+		FROM customer_hub_connections
+		WHERE organization_id=$1 AND live_push_enabled=TRUE
+		ORDER BY created_at, id`, organizationID)
+	if err != nil {
+		return nil, fmt.Errorf("list auto-replenish Hub targets: %w", err)
+	}
+	defer rows.Close()
+	targets := make([]autoReplenishHubTarget, 0, 2)
+	for rows.Next() {
+		var target autoReplenishHubTarget
+		if err := rows.Scan(&target.InternalID, &target.PublicID); err != nil {
+			return nil, err
+		}
+		targets = append(targets, target)
+	}
+	return targets, rows.Err()
+}
+
+func applyAutoReplenishHubTargets(settings *CustomerAutoReplenishSettings, targets []autoReplenishHubTarget) *autoReplenishHubTarget {
+	settings.TargetHubIDs = make([]string, 0, len(targets))
+	var primary *autoReplenishHubTarget
+	for index := range targets {
+		target := &targets[index]
+		settings.TargetHubIDs = append(settings.TargetHubIDs, target.PublicID)
+		if target.PublicID == settings.HubID {
+			primary = target
+		}
+	}
+	if primary == nil && len(targets) > 0 {
+		primary = &targets[0]
+	}
+	settings.HubID = ""
+	if primary != nil {
+		settings.HubID = primary.PublicID
+	}
+	return primary
+}
+
 func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context, principal CustomerPrincipal, now time.Time) (CustomerAutoReplenishSettings, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
 		return CustomerAutoReplenishSettings{}, errors.New("customer repository is not initialized")
@@ -51,6 +105,11 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		&settings.ScheduleRemaining,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
+		targets, targetErr := repository.autoReplenishHubTargets(ctx, principal)
+		if targetErr != nil {
+			return CustomerAutoReplenishSettings{}, targetErr
+		}
+		applyAutoReplenishHubTargets(&settings, targets)
 		settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
 		settings.ExecutionNote = autoReplenishExecutionNote(settings)
 		return settings, nil
@@ -58,6 +117,11 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 	if err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("load auto replenish settings: %w", err)
 	}
+	targets, err := repository.autoReplenishHubTargets(ctx, principal)
+	if err != nil {
+		return CustomerAutoReplenishSettings{}, err
+	}
+	applyAutoReplenishHubTargets(&settings, targets)
 	settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
 	settings.ExecutionNote = autoReplenishExecutionNote(settings)
 	return settings, nil
@@ -77,15 +141,25 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 		}
 	}
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return CustomerAutoReplenishSettings{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "customer-hub-selection:"+principal.OrganizationID); err != nil {
+		return CustomerAutoReplenishSettings{}, fmt.Errorf("lock Hub selection: %w", err)
+	}
+	targets, err := loadAutoReplenishHubTargets(ctx, tx, principal.OrganizationID)
+	if err != nil {
+		return CustomerAutoReplenishSettings{}, err
+	}
+	primary := applyAutoReplenishHubTargets(&settings, targets)
+	if settings.Enabled && settings.ExecutionMode == "live" && primary == nil {
+		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
+	}
 	var hubConnectionID *string
-	if settings.HubID != "" {
-		var internalID string
-		if err := repository.database.pool.QueryRow(ctx, `
-			SELECT id FROM customer_hub_connections
-			WHERE public_id = $1 AND organization_id = $2`, settings.HubID, principal.OrganizationID).Scan(&internalID); err != nil {
-			return CustomerAutoReplenishSettings{}, ErrCustomerSettings
-		}
-		hubConnectionID = &internalID
+	if primary != nil {
+		hubConnectionID = &primary.InternalID
 	}
 
 	if settings.Enabled {
@@ -103,7 +177,7 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 	if settings.ReplenishOnSchedule {
 		nextScheduleAt = &evaluatedAt
 	}
-	if _, err := repository.database.pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO customer_auto_replenish_settings(
 			organization_id, enabled, product_code, low_watermark, replenish_limit,
 			replenish_on_eta, forecast_lead_minutes, replenish_on_schedule,
@@ -193,6 +267,9 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 	); err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("save auto replenish settings: %w", err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return CustomerAutoReplenishSettings{}, err
+	}
 	return repository.AutoReplenishSettings(ctx, principal, now)
 }
 
@@ -261,7 +338,7 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
 	if settings.Enabled && settings.ExecutionMode == "live" {
-		if settings.HubID == "" || !settings.LivePush || settings.MaxBudgetFen <= 0 {
+		if !settings.LivePush || settings.MaxBudgetFen <= 0 {
 			return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 		}
 	}
@@ -281,7 +358,7 @@ func autoReplenishExecutionNote(settings CustomerAutoReplenishSettings) string {
 		if settings.AutoRepushOnCredentialUpdate {
 			return modeHint + " 实时模式已启用：补池推送后，供货重授权会自动 Apply 最新令牌到已推 Hub 账号（高并发；Test 抽检异步）。"
 		}
-		return modeHint + " 实时模式已启用：系统会监测绑定 Hub，按单次预算锁款下单，库存履约后自动推送；凭据自动重推已关闭。"
+		return modeHint + " 实时模式已启用：系统会监测已选 Hub，按单次预算锁款下单，库存履约后自动推送到全部已选连接；凭据自动重推已关闭。"
 	}
 	return modeHint + " 影子模式只评估并记录触发条件，不创建订单、不锁款、不访问外部 Hub。"
 }

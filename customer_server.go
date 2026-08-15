@@ -983,7 +983,7 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
 	if errors.Is(err, ErrCustomerSettings) {
-		writeError(w, errors.New("策略参数无效：启用时需选择商品，并选择定时触发或水位补齐模式"), http.StatusBadRequest)
+		writeError(w, errors.New("策略参数无效：启用时需选择商品、至少一种触发方式、至少一个 Hub 推送目标并配置预算"), http.StatusBadRequest)
 		return
 	}
 	if err != nil {

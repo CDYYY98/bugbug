@@ -99,16 +99,11 @@ func (repository *CustomerRepository) EvaluateAutoReplenishPreview(ctx context.C
 		result.Reason = "disabled"
 		return result, nil
 	}
-	if !customerHubLiveAllowed() || !settings.LivePush || settings.HubID == "" {
+	if !customerHubLiveAllowed() || !settings.LivePush || len(settings.TargetHubIDs) == 0 {
 		result.Reason = "blocked_hub"
 		return result, nil
 	}
-	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, settings.HubID)
-	if err != nil || !config.LivePushEnabled {
-		result.Reason = "blocked_hub"
-		return result, nil
-	}
-	adapter, err := NewCustomerHubHTTPAdapter(config, client)
+	configs, err := repository.loadAutoReplenishHubAdapterConfigs(ctx, principal)
 	if err != nil {
 		result.Reason = "blocked_hub"
 		return result, nil
@@ -117,23 +112,32 @@ func (repository *CustomerRepository) EvaluateAutoReplenishPreview(ctx context.C
 	if settings.ReplenishOnETA {
 		lead = time.Duration(settings.ForecastLeadMinutes) * time.Minute
 	}
-	snapshot, err := adapter.SnapshotCapacity(ctx, now, lead)
-	if err != nil {
-		result.Reason = "hub_capacity_unavailable"
-		return result, nil
-	}
-	result.Available = snapshot.Available
-	pushBacklog, err := repository.countAutoReplenishPushBacklog(
-		ctx, principal.OrganizationID, settings.HubID,
-	)
-	if err != nil {
-		result.Reason = "push_backlog_unavailable"
-		return result, nil
-	}
-	result.Available += pushBacklog
-	if pushBacklog >= autoReplenishPushBacklogLimit() {
-		result.Reason = "push_backlog_limit"
-		return result, nil
+	availableSet := false
+	for _, config := range configs {
+		adapter, err := NewCustomerHubHTTPAdapter(config, client)
+		if err != nil {
+			result.Reason = "blocked_hub"
+			return result, nil
+		}
+		snapshot, err := adapter.SnapshotCapacity(ctx, now, lead)
+		if err != nil {
+			result.Reason = "hub_capacity_unavailable"
+			return result, nil
+		}
+		pushBacklog, err := repository.countAutoReplenishPushBacklog(ctx, principal.OrganizationID, config.HubID)
+		if err != nil {
+			result.Reason = "push_backlog_unavailable"
+			return result, nil
+		}
+		if pushBacklog >= autoReplenishPushBacklogLimit() {
+			result.Reason = "push_backlog_limit"
+			return result, nil
+		}
+		targetAvailable := snapshot.Available + pushBacklog
+		if !availableSet || targetAvailable < result.Available {
+			result.Available = targetAvailable
+			availableSet = true
+		}
 	}
 	scheduleCatchup := settings.ReplenishOnSchedule && settings.ScheduleRemaining > 0
 	if !scheduleCatchup && settings.LastExecutionAt != nil && now.Before(settings.LastExecutionAt.Add(time.Duration(settings.CooldownMinutes)*time.Minute)) {
@@ -453,63 +457,52 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		repository.setAutoReplenishPolicyStatusForHubLiveState(ctx, policy, "blocked_hub", "live_push_gate_disabled", "全局或策略自动推送开关未启用", nil, now, nil)
 		return false, nil
 	}
-	config, err := repository.LoadCustomerHubAdapterConfig(ctx, policy.Principal, policy.HubPublicID)
+	configs, err := repository.loadAutoReplenishHubAdapterConfigs(ctx, policy.Principal)
 	if err != nil {
 		repository.setAutoReplenishPolicyStatusForHubLiveState(ctx, policy, "blocked_hub", "hub_not_live_enabled", redactedAutoReplenishError(err, "Hub 未启用实时推送"), nil, now, nil)
-		return false, nil
-	}
-	if !config.LivePushEnabled {
-		hubLivePushEnabled := false
-		repository.setAutoReplenishPolicyStatusForHubLiveState(ctx, policy, "blocked_hub", "hub_not_live_enabled", "Hub 未启用实时推送", nil, now, &hubLivePushEnabled)
-		return false, nil
-	}
-	adapter, err := NewCustomerHubHTTPAdapter(config, client)
-	if err != nil {
-		repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "hub_adapter_invalid", redactedAutoReplenishError(err, "Hub 配置不可用"), nil, now)
 		return false, nil
 	}
 	lead := time.Duration(0)
 	if policy.ReplenishOnETA {
 		lead = time.Duration(policy.ForecastLeadMinutes) * time.Minute
 	}
-	snapshot, err := adapter.SnapshotCapacity(ctx, now, lead)
 	available := 0
-	capacityUnavailable := err != nil
-	if err != nil {
-		// Timed schedule does not need Hub watermark math. A flaky CPA list/total
-		// probe must not hard-block buying from a full local shelf.
-		if !policy.ReplenishOnSchedule || policy.ReplenishOnETA {
-			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "hub_capacity_unavailable", redactedAutoReplenishError(err, "Hub 水位读取失败"), nil, now)
+	availableSet := false
+	capacityUnavailable := false
+	approximate := false
+	for _, config := range configs {
+		adapter, err := NewCustomerHubHTTPAdapter(config, client)
+		if err != nil {
+			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "hub_adapter_invalid", redactedAutoReplenishError(err, "Hub 配置不可用"), nil, now)
 			return false, nil
 		}
-		snapshot = CustomerHubCapacitySnapshot{
-			Available: 0, ObservedAt: now.UTC(), Status: "unavailable",
-			Note: redactedAutoReplenishError(err, "Hub 水位读取失败"), Approximate: true,
+		snapshot, snapshotErr := adapter.SnapshotCapacity(ctx, now, lead)
+		if snapshotErr != nil {
+			capacityUnavailable = true
+			approximate = true
+			// Timed schedule does not need Hub watermark math. A flaky CPA list/total
+			// probe must not hard-block buying from a full local shelf.
+			if !policy.ReplenishOnSchedule || policy.ReplenishOnETA {
+				repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "hub_capacity_unavailable", redactedAutoReplenishError(snapshotErr, "Hub 水位读取失败"), nil, now)
+				return false, nil
+			}
+			snapshot.Available = 0
 		}
-	} else {
-		available = snapshot.Available
-	}
-	pushBacklog, backlogErr := repository.countAutoReplenishPushBacklog(
-		ctx, policy.Principal.OrganizationID, policy.HubPublicID,
-	)
-	if backlogErr != nil {
-		repository.setAutoReplenishPolicyStatus(
-			ctx, policy, "blocked_hub",
-			"push_backlog_unavailable",
-			redactedAutoReplenishError(backlogErr, "待推送库存统计失败"),
-			&available, now,
-		)
-		return false, nil
-	}
-	available += pushBacklog
-	if pushBacklog >= autoReplenishPushBacklogLimit() {
-		repository.setAutoReplenishPolicyStatus(
-			ctx, policy, "blocked_hub",
-			"push_backlog_limit",
-			fmt.Sprintf("待推送账号 %d 个达到安全上限", pushBacklog),
-			&available, now,
-		)
-		return false, nil
+		pushBacklog, backlogErr := repository.countAutoReplenishPushBacklog(ctx, policy.Principal.OrganizationID, config.HubID)
+		if backlogErr != nil {
+			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "push_backlog_unavailable", redactedAutoReplenishError(backlogErr, "待推送库存统计失败"), &available, now)
+			return false, nil
+		}
+		if pushBacklog >= autoReplenishPushBacklogLimit() {
+			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "push_backlog_limit", fmt.Sprintf("Hub %s 待推送账号 %d 个达到安全上限", config.HubID, pushBacklog), &available, now)
+			return false, nil
+		}
+		targetAvailable := snapshot.Available + pushBacklog
+		if !availableSet || targetAvailable < available {
+			available = targetAvailable
+			availableSet = true
+		}
+		approximate = approximate || snapshot.Approximate
 	}
 	scheduleCatchup := policy.ReplenishOnSchedule && policy.ScheduleRemaining > 0
 	if !scheduleCatchup && policy.LastExecutionAt != nil && now.Before(policy.LastExecutionAt.Add(time.Duration(policy.CooldownMinutes)*time.Minute)) {
@@ -528,13 +521,13 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		reason = reason + "_capacity_soft"
 	}
 	if quantity < 1 {
-		if snapshot.Approximate {
+		if approximate {
 			reason += "_approximate"
 		}
 		repository.setAutoReplenishPolicyStatus(ctx, policy, "monitoring", reason, "", &available, now)
 		return false, nil
 	}
-	if snapshot.Approximate {
+	if approximate {
 		reason += "_approximate"
 	}
 	orgRate := 1.0
@@ -876,7 +869,7 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		}
 		waitFor := pickupFulfillmentScanInterval
 		if autoReplenishShouldEnterPush(order, run.AutoPush) {
-			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
+			pending, pendingErr := repository.countUnpushedDeliveredForAutoReplenishTargets(ctx, run.Principal, run.PickupOrderID)
 			if pendingErr != nil {
 				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
 			}
@@ -934,7 +927,7 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			}
 		}
 		if run.AutoPush {
-			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
+			pending, pendingErr := repository.countUnpushedDeliveredForAutoReplenishTargets(ctx, run.Principal, run.PickupOrderID)
 			if pendingErr != nil {
 				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
 			}
@@ -956,37 +949,20 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		}
 		// Detach Hub import from the worker tick ctx. A short parent deadline
 		// used to cancel every in-flight auth-files POST mid-wave.
-		var result CustomerPickupPushResult
-		for wave := 0; wave < autoReplenishMaxPushWavesPerClaim; wave++ {
-			pushCtx, pushCancel := context.WithTimeout(context.Background(), autoReplenishPushTimeout())
-			var err error
-			result, err = repository.PushPickupOrderToHub(pushCtx, run.Principal, run.PickupOrderID, run.HubID, now, client)
-			pushCancel()
-			if err != nil {
-				if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
-					return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
+		result, err := repository.pushAutoReplenishOrderToTargets(ctx, run, now, client)
+		if err != nil {
+			if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
+				return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
+			}
+			// Stale push artifacts on an already-complete order (e.g. "delivery item
+			// is expired") must not retry forever and block the next schedule claim.
+			// Real hub/auth/network errors still retry even when the shelf order is done.
+			if isStaleAutoReplenishPushArtifactError(err) {
+				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+					return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
 				}
-				// Stale push artifacts on an already-complete order (e.g. "delivery item
-				// is expired") must not retry forever and block the next schedule claim.
-				// Real hub/auth/network errors still retry even when the shelf order is done.
-				if isStaleAutoReplenishPushArtifactError(err) {
-					if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-						return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
-					}
-				}
-				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
 			}
-			keepGoing := result.State == "succeeded" || (result.State == "retryable" && result.Succeeded > 0)
-			if !keepGoing {
-				break
-			}
-			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
-			if pendingErr != nil {
-				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
-			}
-			if pending == 0 {
-				break
-			}
+			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
 		}
 		switch result.State {
 		case "succeeded":
@@ -997,9 +973,6 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			// as terminal uncertain (B2: no permanent manual_review latch).
 			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分结果待核实，将自动重试", now)
 		case "retryable":
-			if result.Succeeded > 0 {
-				return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
-			}
 			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分项目可重试", now)
 		default:
 			// in_progress / not_started / unexpected: short retry, never latch manual_review
@@ -1092,6 +1065,125 @@ func autoReplenishShouldEnterPush(order CustomerPickupOrder, autoPush bool) bool
 	}
 }
 
+func (repository *CustomerRepository) countUnpushedDeliveredForAutoReplenishTargets(ctx context.Context, principal CustomerPrincipal, orderPublicID string) (int, error) {
+	targets, err := repository.autoReplenishHubTargets(ctx, principal)
+	if err != nil {
+		return 0, err
+	}
+	if len(targets) == 0 {
+		return 0, ErrHubNotFound
+	}
+	pending := 0
+	for _, target := range targets {
+		count, err := repository.countUnpushedDeliveredForHub(ctx, principal, orderPublicID, target.PublicID)
+		if err != nil {
+			return 0, err
+		}
+		pending += count
+	}
+	return pending, nil
+}
+
+func (repository *CustomerRepository) pushAutoReplenishOrderToTargets(ctx context.Context, run CustomerAutoReplenishRun, now time.Time, client *http.Client) (CustomerPickupPushResult, error) {
+	targets, err := repository.autoReplenishHubTargets(ctx, run.Principal)
+	if err != nil {
+		return CustomerPickupPushResult{}, err
+	}
+	if len(targets) == 0 {
+		return CustomerPickupPushResult{}, ErrHubNotFound
+	}
+	return pushAutoReplenishTargets(
+		run.PickupOrderID,
+		targets,
+		func(target autoReplenishHubTarget) (int, error) {
+			return repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, target.PublicID)
+		},
+		func(target autoReplenishHubTarget) (CustomerPickupPushResult, error) {
+			pushCtx, pushCancel := context.WithTimeout(context.Background(), autoReplenishPushTimeout())
+			defer pushCancel()
+			return repository.PushPickupOrderToHub(pushCtx, run.Principal, run.PickupOrderID, target.PublicID, now, client)
+		},
+	)
+}
+
+func pushAutoReplenishTargets(
+	orderID string,
+	targets []autoReplenishHubTarget,
+	countPending func(autoReplenishHubTarget) (int, error),
+	pushWave func(autoReplenishHubTarget) (CustomerPickupPushResult, error),
+) (CustomerPickupPushResult, error) {
+	aggregate := CustomerPickupPushResult{
+		OrderID: orderID,
+		State:   "succeeded",
+		Message: "账号已推送到全部已选 Hub",
+	}
+	var targetErrors []error
+	for _, target := range targets {
+		pending, err := countPending(target)
+		if err != nil {
+			targetErrors = append(targetErrors, fmt.Errorf("count pending for Hub %s: %w", target.PublicID, err))
+			continue
+		}
+		if pending == 0 {
+			continue
+		}
+		var result CustomerPickupPushResult
+		var targetErr error
+		for wave := 0; wave < autoReplenishMaxPushWavesPerClaim; wave++ {
+			result, targetErr = pushWave(target)
+			if targetErr != nil {
+				targetErr = fmt.Errorf("push to Hub %s: %w", target.PublicID, targetErr)
+				break
+			}
+			keepGoing := result.State == "succeeded" || (result.State == "retryable" && result.Succeeded > 0)
+			if !keepGoing {
+				break
+			}
+			pending, err = countPending(target)
+			if err != nil {
+				targetErr = fmt.Errorf("count pending for Hub %s after push: %w", target.PublicID, err)
+				break
+			}
+			if pending == 0 {
+				result.State = "succeeded"
+				break
+			}
+		}
+		if targetErr != nil {
+			targetErrors = append(targetErrors, targetErr)
+			continue
+		}
+		result = autoReplenishPushResultAfterWaveLimit(result, pending)
+		if aggregate.State == "succeeded" && result.State != "succeeded" {
+			aggregate.State = result.State
+			aggregate.Message = result.Message
+		}
+		aggregate.Total += result.Total
+		aggregate.Succeeded += result.Succeeded
+		aggregate.Retryable += result.Retryable
+		aggregate.Uncertain += result.Uncertain
+		aggregate.Running += result.Running
+		aggregate.Cancelled += result.Cancelled
+		aggregate.Skipped += result.Skipped
+	}
+	if len(targetErrors) > 0 {
+		if aggregate.State == "succeeded" {
+			aggregate.State = "retryable"
+			aggregate.Message = "部分 Hub 推送失败，将自动重试"
+		}
+		return aggregate, errors.Join(targetErrors...)
+	}
+	return aggregate, nil
+}
+
+func autoReplenishPushResultAfterWaveLimit(result CustomerPickupPushResult, pending int) CustomerPickupPushResult {
+	if pending > 0 && result.State == "succeeded" {
+		result.State = "retryable"
+		result.Message = "单次推送波次已达上限，将自动继续"
+	}
+	return result
+}
+
 // countUnpushedDeliveredForHub counts delivered seats on the pickup order that
 // do not yet have a succeeded or cancelled hub import for the configured hub.
 // Cancelled covers collapsed-WS skips so AR does not latch one_active_org_uq.
@@ -1140,11 +1232,11 @@ func (repository *CustomerRepository) countAutoReplenishPushBacklog(
 		JOIN customer_auto_replenish_runs run
 		  ON run.pickup_order_public_id=pickup.public_id
 		JOIN customer_hub_connections hub
-		  ON hub.id=run.hub_connection_id
-		 AND hub.organization_id=pickup.organization_id
+		  ON hub.organization_id=pickup.organization_id
 		 AND hub.public_id=$2
 		WHERE pickup.organization_id=$1
 		  AND pickup.source=$3
+		  AND run.completed_at IS NULL
 		  AND COALESCE(item.expires_at_snapshot, unit.expires_at) > clock_timestamp()
 		  AND NOT EXISTS (
 		    SELECT 1

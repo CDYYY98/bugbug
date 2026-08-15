@@ -351,13 +351,17 @@ Content-Disposition: attachment; filename="sub2-recovery-<id>-v2.json"
 | `GET` | `/api/customer/api-credentials` | `200` `{"credentials":[...]}` |
 | `POST` | `/api/customer/api-credentials` | `201`（含一次性 `token`） |
 | `DELETE` | `/api/customer/api-credentials/{id}` | `204` |
+| `GET` | `/api/customer/hubs` | `200`，返回连接池及服务器出站开关 |
+| `PUT` | `/api/customer/hubs` | `200`，按 `hub_type + label` 新增或更新连接 |
+| `DELETE` | `/api/customer/hubs/{id}` | `204`；存在业务记录、运行或重推引用时返回 `409 hub_in_use` |
+| `PATCH` | `/api/customer/hubs/{id}/selection` | `200`，请求体 `{"selected":true|false}` |
 | `GET` | `/api/customer/settings` | `200` |
 | `PUT` | `/api/customer/settings` | `200` |
 
 策略字段范围：
 
 ```text
-trigger_mode: schedule | watermark   # 门户单选；也会同步 replenish_on_schedule / replenish_on_eta
+trigger_mode: schedule | watermark | both  # 同步 replenish_on_schedule / replenish_on_eta
 low_watermark: 0–999                 # 仅水位补齐模式必用
 target_watermark: 1–3000             # 水位模式必须 > low_watermark
 replenish_limit / schedule_quantity: 1–3000
@@ -369,18 +373,19 @@ poll_interval_seconds: 5–3600
 启用时必须：
 
 - 选择已启用 `product_code`
-- 选择触发模式：`trigger_mode=schedule`（定时触发）或 `trigger_mode=watermark`（水位补齐）
+- 选择至少一种触发方式：定时触发、水位补齐，或两者同时启用
+- Hub 连接池至少勾选一个推送目标；勾选状态由连接的 `live_push_enabled` 保存
 - 兼容旧客户端：仍可直接传 `replenish_on_eta` / `replenish_on_schedule`；两者都开时回读为 `trigger_mode=both`
 
 `execution_mode` 支持 `shadow` 与 `live`：
 
 - `shadow`：只评估并记录条件，不建单、不锁款、不访问 Hub。
-- `live`：必须绑定已启用实时推送的 Hub，配置 `cooldown_minutes`、`max_budget_fen`，并开启 `live_push`。
+- `live`：必须至少选择一个允许实时推送的 Hub，配置 `cooldown_minutes`、`max_budget_fen`，并开启 `live_push`。旧请求中的 `hub_id` 继续接受，但目标由连接池选择状态决定。
 - 定时模式按 `schedule_interval_minutes` + `schedule_quantity` 补货，不强制水位差；水位模式按 `low_watermark` / `target_watermark` 补齐。
-- Hub 水位优先按 Sub2 `schedulable=true` 且有效期晚于 `forecast_lead_minutes` 的账号统计；字段缺失时退化为显式 `total` 并标记 approximate。
-- 触发后以组织级唯一 active run 防重，使用固定订单幂等键创建锁款订单；库存到位后自动履约并推送 Hub。
+- Hub 水位优先按 Sub2 `schedulable=true` 且有效期晚于 `forecast_lead_minutes` 的账号统计；多个目标按最低可用量决定是否补池，字段缺失时退化为显式 `total` 并标记 approximate。
+- 触发后以组织级唯一 active run 防重，使用固定订单幂等键创建锁款订单；库存到位后自动履约并依次推送到全部已选 Hub，已成功的 `(订单, Hub)` 不会重复导入。
 - `uncertain` 为 item 级真模糊终态（不自动重试该 item），run 会写 `completed_at` 并可进入 `manual_review`；组织级 active run 仅看 `completed_at IS NULL`，已完成的 uncertain 不再永久挡下一轮。`running` 是推送进行中，不是终态 uncertain。`retryable` 只重试失败 item；成功或终态后从完成时间开始计算冷却。`manual_review` 期间 claim due 不会开新买单（冷却约 15 分钟），超时且无 active run 时自愈回 `monitoring`。
-- 全局 `CODEXFLOW_HUB_LIVE_PUSH=1`、Hub 客户开关和策略开关三者必须同时开启，外部写入才会执行。
+- 全局 `CODEXFLOW_HUB_LIVE_PUSH=1`、连接池选择状态和策略开关三者必须同时开启，外部写入才会执行。
 
 运行记录：`GET /api/customer/auto-replenish/runs?limit=20`。
 

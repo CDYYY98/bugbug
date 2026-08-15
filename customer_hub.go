@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var (
@@ -26,6 +27,7 @@ var (
 	ErrCustomerHubLivePushDisabled = errors.New("customer hub live push is globally disabled")
 	ErrCustomerHubLiveReadDisabled = errors.New("customer hub live read is globally disabled")
 	ErrHubNotFound                 = errors.New("customer hub was not found")
+	ErrCustomerHubInUse            = errors.New("customer hub is still referenced by business records")
 )
 
 type CustomerHubConnection struct {
@@ -160,14 +162,24 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 	groupJSON, _ := json.Marshal(groupIDs)
 	adminEmail := strings.TrimSpace(strings.ToLower(input.AdminEmail))
 
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "customer-hub-selection:"+principal.OrganizationID); err != nil {
+		return CustomerHubConnection{}, fmt.Errorf("lock Hub selection: %w", err)
+	}
+
 	var existingID string
 	var existingKey, existingPass []byte
 	var existingLivePush bool
 	var existingMonitorGroupID int
-	err = repository.database.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT id, api_key_cipher, admin_password_cipher, live_push_enabled, COALESCE(monitor_group_id, 0)
 		FROM customer_hub_connections
-		WHERE organization_id = $1 AND hub_type = $2 AND label = $3`,
+		WHERE organization_id = $1 AND hub_type = $2 AND label = $3
+		FOR UPDATE`,
 		principal.OrganizationID, hubType, label).Scan(&existingID, &existingKey, &existingPass, &existingLivePush, &existingMonitorGroupID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return CustomerHubConnection{}, fmt.Errorf("load hub connection: %w", err)
@@ -203,6 +215,7 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		}
 		passCipher = sealed
 	}
+	selectionChanged := (existingID == "" && livePush) || (existingID != "" && existingLivePush != livePush)
 
 	if existingID == "" {
 		id, idErr := newSupplyID()
@@ -214,7 +227,7 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 			return CustomerHubConnection{}, idErr
 		}
 		publicID = "hub_" + strings.TrimPrefix(publicID, "cus_")
-		if _, err := repository.database.pool.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO customer_hub_connections(
 				id, organization_id, public_id, hub_type, label, base_url,
 				api_key_cipher, api_key_fingerprint, admin_email, admin_password_cipher,
@@ -227,7 +240,7 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 			return CustomerHubConnection{}, fmt.Errorf("insert hub connection: %w", err)
 		}
 	} else {
-		if _, err := repository.database.pool.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			UPDATE customer_hub_connections SET
 				base_url = $2,
 				api_key_cipher = $3,
@@ -249,9 +262,17 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 	// A configuration change invalidates a prior aggregate capacity sample. The
 	// sampler will write a new one for the new endpoint/key/group configuration.
 	if existingID != "" {
-		if _, err := repository.database.pool.Exec(ctx, `DELETE FROM customer_hub_status_latest WHERE hub_connection_id=$1::uuid`, existingID); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM customer_hub_status_latest WHERE hub_connection_id=$1::uuid`, existingID); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("clear stale Hub status: %w", err)
 		}
+	}
+	if selectionChanged {
+		if err := syncAutoReplenishHubSelection(ctx, tx, principal.OrganizationID, now); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("sync auto-replenish Hub targets: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CustomerHubConnection{}, err
 	}
 
 	items, err := repository.ListHubConnections(ctx, principal)
@@ -264,6 +285,196 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		}
 	}
 	return CustomerHubConnection{}, errors.New("hub connection saved but not readable")
+}
+
+func (repository *CustomerRepository) SetHubLivePushEnabled(ctx context.Context, principal CustomerPrincipal, publicID string, enabled bool, now time.Time) (CustomerHubConnection, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
+		return CustomerHubConnection{}, errors.New("customer repository is not initialized")
+	}
+	publicID = strings.TrimSpace(publicID)
+	if publicID == "" {
+		return CustomerHubConnection{}, ErrHubNotFound
+	}
+	if enabled && !customerHubLiveAllowed() {
+		return CustomerHubConnection{}, ErrCustomerHubLivePushDisabled
+	}
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "customer-hub-selection:"+principal.OrganizationID); err != nil {
+		return CustomerHubConnection{}, fmt.Errorf("lock Hub selection: %w", err)
+	}
+	var internalID string
+	var current bool
+	if err := tx.QueryRow(ctx, `
+		SELECT id::text, live_push_enabled
+		FROM customer_hub_connections
+		WHERE organization_id=$1 AND public_id=$2
+		FOR UPDATE`, principal.OrganizationID, publicID).Scan(&internalID, &current); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CustomerHubConnection{}, ErrHubNotFound
+		}
+		return CustomerHubConnection{}, fmt.Errorf("load Hub selection: %w", err)
+	}
+	if current != enabled {
+		if _, err := tx.Exec(ctx, `
+			UPDATE customer_hub_connections
+			SET live_push_enabled=$3, updated_at=$4
+			WHERE id=$1::uuid AND organization_id=$2`, internalID, principal.OrganizationID, enabled, now.UTC()); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("update Hub selection: %w", err)
+		}
+		if err := syncAutoReplenishHubSelection(ctx, tx, principal.OrganizationID, now); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("sync auto-replenish Hub targets: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CustomerHubConnection{}, err
+	}
+	items, err := repository.ListHubConnections(ctx, principal)
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	for _, item := range items {
+		if item.PublicID == publicID {
+			return item, nil
+		}
+	}
+	return CustomerHubConnection{}, ErrHubNotFound
+}
+
+// DeleteHubConnection removes only an unused connection. Historical delivery,
+// replenishment, and propagation records retain the Hub identity needed for
+// audit and retry decisions, so those references intentionally block deletion.
+func (repository *CustomerRepository) DeleteHubConnection(ctx context.Context, principal CustomerPrincipal, publicID string, now time.Time) error {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
+		return errors.New("customer repository is not initialized")
+	}
+	publicID = strings.TrimSpace(publicID)
+	if publicID == "" {
+		return ErrHubNotFound
+	}
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "customer-hub-selection:"+principal.OrganizationID); err != nil {
+		return fmt.Errorf("lock Hub selection: %w", err)
+	}
+
+	var internalID string
+	if err := tx.QueryRow(ctx, `
+		SELECT id::text
+		FROM customer_hub_connections
+		WHERE organization_id=$1 AND public_id=$2
+		FOR UPDATE`, principal.OrganizationID, publicID).Scan(&internalID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrHubNotFound
+		}
+		return fmt.Errorf("load Hub for deletion: %w", err)
+	}
+
+	var hasRuns, hasRepush, hasWarranties, hasPropagations, hasAdapterOperations bool
+	if err := tx.QueryRow(ctx, `
+		SELECT
+			EXISTS (SELECT 1 FROM customer_auto_replenish_runs run
+				WHERE run.hub_connection_id=hub.id AND run.organization_id=hub.organization_id),
+			EXISTS (SELECT 1 FROM customer_hub_credential_repush repush
+				WHERE repush.hub_id=hub.id AND repush.organization_id=hub.organization_id),
+			EXISTS (SELECT 1 FROM customer_delivery_warranties warranty
+				WHERE warranty.hub_id=hub.id AND warranty.organization_id=hub.organization_id),
+			EXISTS (SELECT 1 FROM supply_account_propagations propagation
+				WHERE propagation.hub_id=hub.id AND propagation.organization_id=hub.organization_id),
+			EXISTS (SELECT 1 FROM supply_adapter_operations operation
+				WHERE operation.hub_id=hub.id)
+		FROM customer_hub_connections hub
+		WHERE hub.id=$1::uuid AND hub.organization_id=$2`, internalID, principal.OrganizationID).
+		Scan(&hasRuns, &hasRepush, &hasWarranties, &hasPropagations, &hasAdapterOperations); err != nil {
+		return fmt.Errorf("check Hub references: %w", err)
+	}
+	if hasRuns || hasRepush || hasWarranties || hasPropagations || hasAdapterOperations {
+		return ErrCustomerHubInUse
+	}
+
+	// Detach settings before deleting the row. The sync chooses another
+	// selected Hub when available, otherwise it leaves an enabled policy blocked.
+	if _, err := tx.Exec(ctx, `
+		UPDATE customer_hub_connections
+		SET live_push_enabled=FALSE, updated_at=$3
+		WHERE id=$1::uuid AND organization_id=$2`, internalID, principal.OrganizationID, now.UTC()); err != nil {
+		return fmt.Errorf("disable Hub selection before deletion: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE customer_auto_replenish_settings
+		SET hub_connection_id=NULL
+		WHERE organization_id=$1 AND hub_connection_id=$2::uuid`, principal.OrganizationID, internalID); err != nil {
+		return fmt.Errorf("detach auto-replenish Hub: %w", err)
+	}
+	if err := syncAutoReplenishHubSelection(ctx, tx, principal.OrganizationID, now); err != nil {
+		return fmt.Errorf("sync auto-replenish Hub targets: %w", err)
+	}
+	result, err := tx.Exec(ctx, `
+		DELETE FROM customer_hub_connections
+		WHERE id=$1::uuid AND organization_id=$2`, internalID, principal.OrganizationID)
+	if err != nil {
+		if isCustomerHubForeignKeyViolation(err) {
+			return ErrCustomerHubInUse
+		}
+		return fmt.Errorf("delete Hub connection: %w", err)
+	}
+	if result.RowsAffected() != 1 {
+		return ErrHubNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func isCustomerHubForeignKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+}
+
+func syncAutoReplenishHubSelection(ctx context.Context, tx pgx.Tx, organizationID string, now time.Time) error {
+	_, err := tx.Exec(ctx, `
+		WITH target AS (
+			SELECT COALESCE(
+				(
+					SELECT current_hub.id
+					FROM customer_auto_replenish_settings current_settings
+					JOIN customer_hub_connections current_hub
+					  ON current_hub.id=current_settings.hub_connection_id
+					WHERE current_settings.organization_id=$1
+					  AND current_hub.live_push_enabled=TRUE
+				),
+				(
+					SELECT selected.id
+					FROM customer_hub_connections selected
+					WHERE selected.organization_id=$1
+					  AND selected.live_push_enabled=TRUE
+					ORDER BY selected.created_at, selected.id
+					LIMIT 1
+				)
+			) AS id
+		)
+		UPDATE customer_auto_replenish_settings settings
+		SET hub_connection_id=target.id,
+		    policy_state=CASE
+		      WHEN NOT settings.enabled THEN 'disabled'
+		      WHEN target.id IS NULL THEN 'blocked_hub'
+		      ELSE 'monitoring'
+		    END,
+		    last_trigger_reason=CASE WHEN target.id IS NULL THEN 'hub_targets_empty' ELSE 'hub_targets_changed' END,
+		    last_error=CASE WHEN target.id IS NULL AND settings.enabled THEN '未选择 Hub 推送目标' ELSE '' END,
+		    next_evaluation_at=$2,
+		    updated_at=$2,
+		    version=settings.version+1
+		FROM target
+		WHERE settings.organization_id=$1`, organizationID, now.UTC())
+	return err
 }
 
 func resolveCustomerHubLivePush(existing bool, requested *bool, globallyAllowed bool) (bool, error) {

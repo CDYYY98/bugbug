@@ -627,6 +627,64 @@ func TestCancelledPushRestoresScheduleDeficit(t *testing.T) {
 	}
 }
 
+func TestManualPickupPathsDoNotWriteScheduleInterval(t *testing.T) {
+	forbidden := []string{
+		"customer_shelf_order.go",
+		"customer_server.go",
+		"customer_pickup_take.go",
+		"customer_pickup_fulfillment.go",
+		"customer_pickup_repository.go",
+		"customer_pickup_worker.go",
+		"customer_pickup_push_queue.go",
+		"customer_pickup_push_worker.go",
+		"customer_pickup_artifact.go",
+	}
+	for _, file := range forbidden {
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(source)
+		if strings.Contains(text, "UPDATE customer_auto_replenish_settings") {
+			t.Fatalf("%s writes auto-replenish settings; manual pickup/reserve must not record the schedule interval", file)
+		}
+		for _, column := range []string{
+			"next_schedule_at",
+			"schedule_cycle_started_at",
+			"schedule_remaining_quantity",
+			"last_execution_at",
+			"last_order_public_id",
+		} {
+			if strings.Contains(text, "SET "+column) || strings.Contains(text, column+"=") && strings.Contains(text, "customer_auto_replenish_settings") {
+				t.Fatalf("%s mutates schedule column %s; auto interval only records its own clock", file, column)
+			}
+		}
+		if file == "customer_shelf_order.go" &&
+			!strings.Contains(text, "Manual/ops pickup is outside the hard-clock schedule") {
+			t.Fatal("manual pickup must document that it does not record the schedule interval")
+		}
+	}
+
+	for _, file := range []string{
+		"customer_pickup_delivery.go",
+		"customer_hub_workspace_kill.go",
+	} {
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(source)
+		if !strings.Contains(text, "JOIN customer_auto_replenish_runs") &&
+			!strings.Contains(text, "FROM customer_auto_replenish_runs") {
+			t.Fatalf("%s may restore schedule remaining only through an auto-replenish run", file)
+		}
+		if strings.Contains(text, "next_schedule_at=") || strings.Contains(text, "last_execution_at=") ||
+			strings.Contains(text, "last_order_public_id=") {
+			t.Fatalf("%s must not move the auto interval clock or last auto order", file)
+		}
+	}
+}
+
 func TestScheduleDeadlineReleaseUsesShortTransactionsAndProcurementCAS(t *testing.T) {
 	source, err := os.ReadFile("customer_auto_replenish_executor.go")
 	if err != nil {

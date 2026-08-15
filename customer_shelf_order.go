@@ -50,6 +50,9 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 	if source == pickupSourceAutoReplenish {
 		priority = pickupPriorityAuto
 	}
+	// Manual/ops pickup is outside the hard-clock schedule. It must not write
+	// next_schedule_at, remaining, last_execution_at, or last_order_public_id.
+	// Those fields are recorded only when an auto-replenish task starts or rolls.
 	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || principal.UserID == "" || productCode == "" || input.Quantity < 1 || input.Quantity > customerOrderQuantityMax || len(input.IdempotencyKey) < 8 || len(input.IdempotencyKey) > 256 {
 		return CustomerPickupOrder{}, ErrPickupProduct
 	}

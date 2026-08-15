@@ -14,7 +14,7 @@ import (
 
 func envTruthy(value string) bool {
 	value = strings.TrimSpace(value)
-	return value == "1" || strings.EqualFold(value, "true") || strings.EqualFold(value, "yes")
+	return value == "1" || strings.EqualFold(value, "true") || strings.EqualFold(value, "yes") || strings.EqualFold(value, "on")
 }
 
 func main() {

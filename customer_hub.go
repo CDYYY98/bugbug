@@ -415,9 +415,9 @@ func (repository *CustomerRepository) ValidateHubConnection(ctx context.Context,
 }
 
 func hubAllowInsecureBaseURL() bool {
-	// Lab/canary: allow http:// and private Hub hosts (CPA often has no TLS yet).
-	return strings.TrimSpace(os.Getenv("CODEXFLOW_HUB_ALLOW_INSECURE")) == "1" ||
-		strings.TrimSpace(os.Getenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST")) == "1"
+	// Lab/canary: allow private/loopback Hub hosts (CPA often has no TLS yet).
+	return envTruthy(os.Getenv("CODEXFLOW_HUB_ALLOW_INSECURE")) ||
+		envTruthy(os.Getenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST"))
 }
 
 func normalizeHubBaseURL(raw string) (string, error) {
@@ -430,14 +430,7 @@ func normalizeHubBaseURL(raw string) (string, error) {
 		return "", ErrCustomerHub
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	switch scheme {
-	case "https":
-		// ok
-	case "http":
-		if !hubAllowInsecureBaseURL() {
-			return "", ErrCustomerHub
-		}
-	default:
+	if scheme != "https" && scheme != "http" {
 		return "", ErrCustomerHub
 	}
 	if isUnsafeHubHost(parsed.Host) && !hubAllowInsecureBaseURL() {
@@ -450,7 +443,7 @@ func normalizeHubBaseURL(raw string) (string, error) {
 }
 
 func isUnsafeHubHost(hostport string) bool {
-	if strings.TrimSpace(os.Getenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST")) == "1" {
+	if hubAllowInsecureBaseURL() {
 		return false
 	}
 	host := strings.TrimSpace(hostport)

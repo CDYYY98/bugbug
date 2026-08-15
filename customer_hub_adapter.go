@@ -105,6 +105,7 @@ type CustomerHubGroup struct {
 	ID          int    `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	IsExclusive *bool  `json:"is_exclusive,omitempty"`
 }
 
 type CustomerHubProbeResult struct {
@@ -595,6 +596,9 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	}
 	monitorGroup, err := adapter.EnsureMonitorGroup(ctx)
 	if err != nil {
+		if errors.Is(err, ErrSub2MonitorGroupPrivacyUnconfirmed) {
+			return SupplyImportReceipt{}, retryableSub2MonitorGroupError(err)
+		}
 		if adapter.config.MonitorGroupID > 0 {
 			monitorGroup = CustomerHubGroup{ID: adapter.config.MonitorGroupID, Name: adapter.config.MonitorGroupName}
 		} else {
@@ -1589,12 +1593,23 @@ func extractHubGroups(body []byte) []CustomerHubGroup {
 			}
 			description := stringFromAny(object["description"])
 			if id != 0 || name != "" {
-				groups = append(groups, CustomerHubGroup{ID: id, Name: name, Description: description})
+				groups = append(groups, CustomerHubGroup{
+					ID: id, Name: name, Description: description,
+					IsExclusive: optionalBoolFromAny(object["is_exclusive"]),
+				})
 			}
 		}
 		return groups
 	}
 	return nil
+}
+
+func optionalBoolFromAny(value any) *bool {
+	typed, ok := value.(bool)
+	if !ok {
+		return nil
+	}
+	return &typed
 }
 
 func sub2ImportName(raw json.RawMessage, item SupplyDeliveryItem) string {

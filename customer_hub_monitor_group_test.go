@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,9 +15,10 @@ func sub2MonitorGroupResponseBody(path string) ([]byte, bool) {
 		return nil, false
 	}
 	item := map[string]any{
-		"id":          12,
-		"name":        sub2MonitorGroupName,
-		"description": sub2MonitorGroupDescription,
+		"id":           12,
+		"name":         sub2MonitorGroupName,
+		"description":  sub2MonitorGroupDescription,
+		"is_exclusive": true,
 	}
 	payload := any(item)
 	if path == sub2GroupsAllPath {
@@ -34,12 +36,28 @@ func serveSub2MonitorGroupAPI(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		item := map[string]any{
-			"id":          12,
-			"name":        payload["name"],
-			"description": payload["description"],
+			"id":           12,
+			"name":         payload["name"],
+			"description":  payload["description"],
+			"is_exclusive": payload["is_exclusive"],
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": item})
+		return true
+	}
+	if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, sub2GroupsPath+"/") {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return true
+		}
+		if payload["is_exclusive"] != true {
+			http.Error(w, "is_exclusive must be true", http.StatusBadRequest)
+			return true
+		}
+		body, _ := sub2MonitorGroupResponseBody(sub2GroupsPath + "/12")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
 		return true
 	}
 	body, ok := sub2MonitorGroupResponseBody(r.URL.Path)
@@ -73,7 +91,7 @@ func TestEnsureMonitorGroupCreatesStableName(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-				"id": 12, "name": created["name"], "description": created["description"],
+				"id": 12, "name": created["name"], "description": created["description"], "is_exclusive": true,
 			}})
 		default:
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
@@ -95,7 +113,7 @@ func TestEnsureMonitorGroupCreatesStableName(t *testing.T) {
 	if group.ID != 12 || group.Name != wantName {
 		t.Fatalf("group = %#v", group)
 	}
-	if created["name"] != wantName || created["platform"] != "openai" || created["is_exclusive"] != false {
+	if created["name"] != wantName || created["platform"] != "openai" || created["is_exclusive"] != true {
 		t.Fatalf("create payload = %#v", created)
 	}
 	if created["description"] != wantDescription {
@@ -103,6 +121,91 @@ func TestEnsureMonitorGroupCreatesStableName(t *testing.T) {
 	}
 	if _, copied := created["copy_accounts_from_group_ids"]; copied {
 		t.Fatal("must not copy existing accounts into the monitor group")
+	}
+}
+
+func TestEnsureMonitorGroupUpgradesExistingPublicGroup(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	name := sub2MonitorGroupNameForHub("hub_public")
+	description := sub2MonitorGroupDescriptionForHub("hub_public")
+	updated := false
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsAllPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{
+				"id": 12, "name": name, "description": description, "is_exclusive": false,
+			}}})
+		case r.Method == http.MethodPut && r.URL.Path == sub2GroupsPath+"/12":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload["is_exclusive"] != true {
+				t.Fatalf("privacy payload = %#v", payload)
+			}
+			updated = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"id": 12, "name": name, "description": description, "is_exclusive": true,
+			}})
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_public", BaseURL: server.URL, APIKey: "sub2-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := adapter.EnsureMonitorGroup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated || group.ID != 12 || group.IsExclusive == nil || !*group.IsExclusive {
+		t.Fatalf("group=%#v updated=%v", group, updated)
+	}
+}
+
+func TestEnsureMonitorGroupRejectsUpdateWithoutPrivacyConfirmation(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	name := sub2MonitorGroupNameForHub("hub_unconfirmed")
+	description := sub2MonitorGroupDescriptionForHub("hub_unconfirmed")
+	putCalls := 0
+	verifyCalls := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsAllPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{
+				"id": 12, "name": name, "description": description, "is_exclusive": false,
+			}}})
+		case r.Method == http.MethodPut && r.URL.Path == sub2GroupsPath+"/12":
+			putCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"id": 12, "name": name, "description": description,
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsPath+"/12":
+			verifyCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"id": 12, "name": name, "description": description,
+			}})
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_unconfirmed", BaseURL: server.URL, APIKey: "sub2-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.EnsureMonitorGroup(t.Context())
+	if !errors.Is(err, ErrSub2MonitorGroupPrivacyUnconfirmed) {
+		t.Fatalf("error=%v, want privacy-unconfirmed", err)
+	}
+	if putCalls != 1 || verifyCalls != 1 {
+		t.Fatalf("put_calls=%d verify_calls=%d, want 1/1", putCalls, verifyCalls)
 	}
 }
 
@@ -115,7 +218,7 @@ func TestEnsureMonitorGroupReusesOwnedName(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsAllPath:
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{
-				"id": 12, "name": name, "description": description,
+				"id": 12, "name": name, "description": description, "is_exclusive": true,
 			}}})
 		case r.Method == http.MethodPost && r.URL.Path == sub2GroupsPath:
 			posts++
@@ -154,7 +257,7 @@ func TestEnsureMonitorGroupAvoidsUnmarkedNameCollision(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-				"id": 44, "name": created["name"], "description": created["description"],
+				"id": 44, "name": created["name"], "description": created["description"], "is_exclusive": true,
 			}})
 		default:
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
@@ -197,6 +300,7 @@ func TestEnsureMonitorGroupScopesGroupsByHubConnection(t *testing.T) {
 				ID:          nextID,
 				Name:        payload["name"].(string),
 				Description: payload["description"].(string),
+				IsExclusive: func() *bool { value := true; return &value }(),
 			}
 			groups = append(groups, group)
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": group})
@@ -239,7 +343,8 @@ func TestEnsureMonitorGroupScopesGroupsByHubConnection(t *testing.T) {
 
 func TestEnsureMonitorGroupReusesPersistedLegacyGroup(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
-	legacy := CustomerHubGroup{ID: 12, Name: sub2MonitorGroupName, Description: sub2MonitorGroupDescription}
+	private := true
+	legacy := CustomerHubGroup{ID: 12, Name: sub2MonitorGroupName, Description: sub2MonitorGroupDescription, IsExclusive: &private}
 	posts := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

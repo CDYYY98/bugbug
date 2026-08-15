@@ -147,6 +147,47 @@ func TestSub2HTTPAdapterImportsWhenMonitorGroupIsUnavailable(t *testing.T) {
 	}
 }
 
+func TestSub2HTTPAdapterRejectsImportWhenMonitorGroupPrivacyCannotBeEnforced(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 15, 1, 30, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-sub2-monitor-public", "item-monitor-public", "identity-monitor-public", "monitor-public@example.com", "workspace-monitor-public", 1, now)
+	name := sub2MonitorGroupNameForHub("hub_monitor_public")
+	description := sub2MonitorGroupDescriptionForHub("hub_monitor_public")
+	var importCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == sub2GroupsPath+"/12":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"id": 12, "name": name, "description": description, "is_exclusive": false,
+			}})
+		case r.Method == http.MethodPut && r.URL.Path == sub2GroupsPath+"/12":
+			http.Error(w, "privacy update unavailable", http.StatusBadGateway)
+		case r.Method == http.MethodPost && r.URL.Path == sub2ImportPath:
+			importCalls.Add(1)
+			_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0,"account_id":322}`))
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_monitor_public", BaseURL: server.URL, APIKey: "sub2-secret",
+		MonitorGroupID: 12, MonitorGroupName: name,
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.Import(t.Context(), SupplyImportOperation{
+		OrderID: item.OrderID, DeliveryItemID: item.ID, IdempotencyKey: "idem-monitor-public", Item: item,
+	})
+	if !errors.Is(err, ErrSub2MonitorGroupUnavailable) {
+		t.Fatalf("error=%v, want retryable monitor-group error", err)
+	}
+	if got := importCalls.Load(); got != 0 {
+		t.Fatalf("import calls=%d, want 0 before privacy is confirmed", got)
+	}
+}
+
 func TestSub2HTTPAdapterRejectsHTTP200WithFailedImport(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)

@@ -60,6 +60,28 @@ func (repository *CustomerRepository) LoadCustomerHubAdapterConfig(ctx context.C
 	return config, nil
 }
 
+func (repository *CustomerRepository) loadAutoReplenishHubAdapterConfigs(ctx context.Context, principal CustomerPrincipal) ([]CustomerHubAdapterConfig, error) {
+	targets, err := repository.autoReplenishHubTargets(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		return nil, ErrHubNotFound
+	}
+	configs := make([]CustomerHubAdapterConfig, 0, len(targets))
+	for _, target := range targets {
+		config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, target.PublicID)
+		if err != nil {
+			return nil, err
+		}
+		if !config.LivePushEnabled {
+			return nil, ErrPickupPushDisabled
+		}
+		configs = append(configs, config)
+	}
+	return configs, nil
+}
+
 func (repository *CustomerRepository) persistHubMonitorGroup(ctx context.Context, internalID string, groupID int, name string) error {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || strings.TrimSpace(internalID) == "" || groupID <= 0 {
 		return nil

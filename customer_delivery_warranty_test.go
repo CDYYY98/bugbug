@@ -92,6 +92,32 @@ func TestDeliveryWarrantySignalsOnlyRepairAuthenticationFailures(t *testing.T) {
 	}
 }
 
+func TestDeliveryWarrantyCredentialResolutionReusesNewerActiveRevision(t *testing.T) {
+	oldFingerprint := strings.Repeat("a", 64)
+	activeFingerprint := strings.Repeat("b", 64)
+	if deliveryWarrantyCredentialNeedsRefresh(oldFingerprint, activeFingerprint) {
+		t.Fatal("stale Hub credential should reuse the newer active revision")
+	}
+	if !deliveryWarrantyCredentialNeedsRefresh(activeFingerprint, activeFingerprint) {
+		t.Fatal("a 401 on the active revision should perform one new refresh")
+	}
+	if deliveryWarrantyCredentialNeedsRefresh("", activeFingerprint) {
+		t.Fatal("an unknown Hub fingerprint should reapply the active revision before refreshing")
+	}
+}
+
+func TestDeliveryWarrantyRepairIdempotencyIsScopedPerHubWarranty(t *testing.T) {
+	fingerprint := strings.Repeat("c", 64)
+	first := deliveryWarrantyRepairIdempotencyKey("warranty-a", fingerprint)
+	second := deliveryWarrantyRepairIdempotencyKey("warranty-b", fingerprint)
+	if first == second {
+		t.Fatalf("repair keys collided across Hub warranties: %q", first)
+	}
+	if first != deliveryWarrantyRepairIdempotencyKey("warranty-a", strings.ToUpper(fingerprint)) {
+		t.Fatal("repair key did not normalize the fingerprint")
+	}
+}
+
 func TestDeliveryWarrantyHubAccountReferenceSeparatesSub2AndCPA(t *testing.T) {
 	tests := []struct {
 		name              string

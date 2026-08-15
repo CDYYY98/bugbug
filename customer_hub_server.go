@@ -14,6 +14,10 @@ const (
 	customerHubStatusRefreshWindow = time.Minute
 )
 
+type customerHubSelectionRequest struct {
+	Selected *bool `json:"selected"`
+}
+
 func customerHubManager(principal CustomerPrincipal) bool {
 	return principal.Role == "customer_owner" || principal.Role == "customer_operator"
 }
@@ -84,15 +88,72 @@ func (s *Server) customerUpsertHub(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, item, http.StatusOK)
 }
 
+func (s *Server) customerDeleteHub(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerHubManager(w, r)
+	if !ok {
+		return
+	}
+	if err := s.customers.DeleteHubConnection(r.Context(), principal, r.PathValue("id"), time.Now()); err != nil {
+		switch {
+		case errors.Is(err, ErrHubNotFound):
+			writeError(w, errors.New("Hub 配置不存在"), http.StatusNotFound)
+		case errors.Is(err, ErrCustomerHubInUse):
+			writeErrorContract(w, errors.New("该 Hub 已有业务记录或重试任务，暂不能删除；请先完成或迁移相关业务"), http.StatusConflict, "hub_in_use", "", nil)
+		default:
+			log.Printf("customer Hub delete failed org=%s hub=%s: %v", principal.OrganizationID, r.PathValue("id"), err)
+			writeError(w, errors.New("无法删除 Hub 配置"), http.StatusServiceUnavailable)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) customerSetHubSelection(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerHubManager(w, r)
+	if !ok {
+		return
+	}
+	request, ok := decodeCustomerJSON[customerHubSelectionRequest](w, r)
+	if !ok {
+		return
+	}
+	if request.Selected == nil {
+		writeError(w, errors.New("selected 为必填布尔值"), http.StatusBadRequest)
+		return
+	}
+	item, err := s.customers.SetHubLivePushEnabled(r.Context(), principal, r.PathValue("id"), *request.Selected, time.Now())
+	if errors.Is(err, ErrHubNotFound) {
+		writeError(w, errors.New("Hub 配置不存在"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrCustomerHubLivePushDisabled) {
+		writeError(w, errors.New("服务器尚未开启 Hub 出站推送，不能选择该 Hub"), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法更新 Hub 选择状态"), http.StatusServiceUnavailable)
+		return
+	}
+	if item.HubType == "sub2api" && item.LivePushEnabled && customerHubLiveAllowed() {
+		if ensured, ensureErr := s.customers.EnsureHubMonitorGroup(r.Context(), principal, item.PublicID, nil); ensureErr == nil {
+			item = ensured
+		} else {
+			item.LastValidationNote = "monitor group ensure failed: " + ensureErr.Error()
+		}
+	}
+	writeJSON(w, item, http.StatusOK)
+}
+
 func (s *Server) customerValidateHub(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireCustomerHubManager(w, r)
 	if !ok {
 		return
 	}
 	var item CustomerHubConnection
+	var probe CustomerHubProbeResult
 	var err error
 	if customerHubLiveAllowed() {
-		item, _, err = s.customers.ValidateHubConnectionLive(r.Context(), principal, r.PathValue("id"), time.Now(), nil)
+		item, probe, err = s.customers.ValidateHubConnectionLive(r.Context(), principal, r.PathValue("id"), time.Now(), nil)
 	} else {
 		item, err = s.customers.ValidateHubConnection(r.Context(), principal, r.PathValue("id"), time.Now())
 	}
@@ -105,7 +166,9 @@ func (s *Server) customerValidateHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := http.StatusOK
-	if item.LastValidationStatus == "invalid" {
+	if customerHubLiveAllowed() {
+		status = customerHubProbeHTTPStatus(probe)
+	} else if item.LastValidationStatus == "invalid" {
 		status = http.StatusBadRequest
 	} else if item.LastValidationStatus == "uncertain" {
 		status = http.StatusServiceUnavailable

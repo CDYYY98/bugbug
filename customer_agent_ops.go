@@ -213,11 +213,13 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 			COALESCE(org.allow_cross_topup, FALSE),
 			CASE WHEN org.invite_code_active THEN COALESCE(org.invite_code, '') ELSE '' END,
 			CASE WHEN org.invite_code_active THEN org.invite_default_rate::float8 ELSE NULL END,
-			parent.display_name
+			parent.display_name,
+			COALESCE(org.contact_info, ''),
+			COALESCE(parent.contact_info, '')
 		FROM customer_organizations org
 		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
 		WHERE org.id=$1`, organizationID).Scan(
-		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate, &parentAgentName)
+		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate, &parentAgentName, &meta.ContactInfo, &meta.ParentContactInfo)
 	if err != nil {
 		return AgentOrganizationPortalMeta{}, err
 	}
@@ -610,6 +612,30 @@ func (repository *CustomerRepository) SetOwnInviteCode(ctx context.Context, prin
 		return "", 0, err
 	}
 	return code, defaultRate, nil
+}
+
+func (repository *CustomerRepository) SetOwnContactInfo(ctx context.Context, principal CustomerPrincipal, raw string, now time.Time) (string, error) {
+	if !agentSystemEnabled() {
+		return "", ErrAgentDisabled
+	}
+	if repository == nil || repository.database == nil || repository.database.pool == nil || strings.TrimSpace(principal.OrganizationID) == "" {
+		return "", errors.New("customer repository is not initialized")
+	}
+	contact, err := normalizeAgentContactInfo(raw)
+	if err != nil {
+		return "", err
+	}
+	tag, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_organizations
+		SET contact_info=$2, updated_at=$3
+		WHERE id=$1`, principal.OrganizationID, contact, now.UTC())
+	if err != nil {
+		return "", err
+	}
+	if tag.RowsAffected() != 1 {
+		return "", ErrAgentForbidden
+	}
+	return contact, nil
 }
 
 func (repository *CustomerRepository) MintAgentRedeemCodes(ctx context.Context, principal CustomerPrincipal, input AdminRedeemCodeInput, now time.Time) (AdminRedeemCodeGeneration, error) {

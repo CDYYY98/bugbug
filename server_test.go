@@ -1109,7 +1109,7 @@ func TestApplyCustomerPreviewRuntimePreservesFutureSchedule(t *testing.T) {
 		ReplenishOnSchedule: true, ScheduleIntervalMinutes: 45, ScheduleQuantity: 2,
 		PollIntervalSeconds: 60, ExecutionMode: "live", HubID: "hub_test", LivePush: true,
 		TargetWatermark: 5, CooldownMinutes: 15, MaxBudgetFen: 500, FreshWindowMinutes: 20,
-		NextScheduleAt: &next, LastExecutionAt: &last,
+		TargetHubIDs: []string{"hub_test", "hub_backup"}, NextScheduleAt: &next, LastExecutionAt: &last,
 	}
 	draft, err := normalizeAutoReplenishSettings(current, now)
 	if err != nil {
@@ -1124,6 +1124,9 @@ func TestApplyCustomerPreviewRuntimePreservesFutureSchedule(t *testing.T) {
 	}
 	if draft.LastExecutionAt == nil || !draft.LastExecutionAt.Equal(last) {
 		t.Fatalf("last execution lost in draft preview: got %v, want %v", draft.LastExecutionAt, last)
+	}
+	if len(draft.TargetHubIDs) != 2 || draft.TargetHubIDs[0] != "hub_test" || draft.TargetHubIDs[1] != "hub_backup" {
+		t.Fatalf("selected Hub targets lost in draft preview: got %#v", draft.TargetHubIDs)
 	}
 }
 

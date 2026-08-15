@@ -313,8 +313,8 @@ func TestCustomerPortalHubPriorityWithoutSchedulableControl(t *testing.T) {
 		`优先级`,
 		`数值越小越优先，与每账号并发无关。`,
 		`function syncHubTypeFields`,
-		`account_priority:f.hub_type.value==='cpa'?0`,
-		`form.account_priority.value=first.account_priority??0`,
+		`account_priority:type==='cpa'?0`,
+		`form.account_priority.value=hub?.account_priority??0`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("customer Hub priority UI missing %q", fragment)

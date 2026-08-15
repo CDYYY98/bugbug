@@ -83,8 +83,12 @@ func TestNormalizeAutoReplenishLiveRequiresBoundedBudgetAndPush(t *testing.T) {
 	if _, err := normalizeAutoReplenishSettings(base, now); err != nil {
 		t.Fatalf("valid live settings rejected: %v", err)
 	}
+	withoutLegacyHub := base
+	withoutLegacyHub.HubID = ""
+	if _, err := normalizeAutoReplenishSettings(withoutLegacyHub, now); err != nil {
+		t.Fatalf("live settings without legacy hub rejected: %v", err)
+	}
 	for name, mutate := range map[string]func(*CustomerAutoReplenishSettings){
-		"missing hub":                  func(v *CustomerAutoReplenishSettings) { v.HubID = "" },
 		"missing push":                 func(v *CustomerAutoReplenishSettings) { v.LivePush = false },
 		"missing budget":               func(v *CustomerAutoReplenishSettings) { v.MaxBudgetFen = 0 },
 		"target not above low":         func(v *CustomerAutoReplenishSettings) { v.TargetWatermark = v.LowWatermark },
@@ -97,6 +101,32 @@ func TestNormalizeAutoReplenishLiveRequiresBoundedBudgetAndPush(t *testing.T) {
 				t.Fatal("invalid live settings were accepted")
 			}
 		})
+	}
+}
+
+func TestApplyAutoReplenishHubTargetsPreservesPrimaryAndFallsBack(t *testing.T) {
+	targets := []autoReplenishHubTarget{
+		{InternalID: "internal-a", PublicID: "hub_a"},
+		{InternalID: "internal-b", PublicID: "hub_b"},
+	}
+	settings := CustomerAutoReplenishSettings{HubID: "hub_b"}
+	primary := applyAutoReplenishHubTargets(&settings, targets)
+	if primary == nil || primary.PublicID != "hub_b" || settings.HubID != "hub_b" {
+		t.Fatalf("existing primary was not preserved: primary=%#v settings=%#v", primary, settings)
+	}
+	if len(settings.TargetHubIDs) != 2 || settings.TargetHubIDs[0] != "hub_a" || settings.TargetHubIDs[1] != "hub_b" {
+		t.Fatalf("target ids = %#v", settings.TargetHubIDs)
+	}
+
+	settings.HubID = "hub_missing"
+	primary = applyAutoReplenishHubTargets(&settings, targets)
+	if primary == nil || primary.PublicID != "hub_a" || settings.HubID != "hub_a" {
+		t.Fatalf("stable fallback was not selected: primary=%#v settings=%#v", primary, settings)
+	}
+
+	primary = applyAutoReplenishHubTargets(&settings, nil)
+	if primary != nil || settings.HubID != "" || len(settings.TargetHubIDs) != 0 {
+		t.Fatalf("empty targets were not cleared: primary=%#v settings=%#v", primary, settings)
 	}
 }
 
@@ -365,8 +395,9 @@ func TestAutoReplenishPushingEnqueuesInsteadOfCallingHub(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(payload)
-	if !strings.Contains(text, `EnqueuePickupPushJob(ctx, run.Principal, run.PickupOrderID, run.HubID, "auto_replenish", now)`) {
-		t.Fatal("AR pushing must enqueue a pickup push job")
+	if !strings.Contains(text, `repository.enqueueAutoReplenishPushJobs`) ||
+		!strings.Contains(text, `EnqueuePickupPushJob(ctx, principal, orderPublicID, target.PublicID, "auto_replenish", now)`) {
+		t.Fatal("AR pushing must enqueue one job for every selected Hub")
 	}
 	if strings.Contains(text, "PushPickupOrderToHub(") {
 		t.Fatal("AR tick must not call Hub import inline")
@@ -500,20 +531,70 @@ func TestAutoReplenishPipelineMigrationSeparatesProcurementAndPush(t *testing.T)
 	}
 }
 
-func TestPushBacklogUsesRunHubAndEffectiveExpiry(t *testing.T) {
+func TestEnqueueAutoReplenishTargetsDoesNotBlockLaterHubs(t *testing.T) {
+	targets := []autoReplenishHubTarget{
+		{InternalID: "internal-a", PublicID: "hub_a"},
+		{InternalID: "internal-b", PublicID: "hub_b"},
+		{InternalID: "internal-c", PublicID: "hub_c"},
+	}
+	calls := make([]string, 0, len(targets))
+	err := enqueueAutoReplenishTargets(
+		targets,
+		func(target autoReplenishHubTarget) (int, error) {
+			if target.PublicID == "hub_a" {
+				return 0, errors.New("first Hub count unavailable")
+			}
+			return 1, nil
+		},
+		func(target autoReplenishHubTarget) error {
+			calls = append(calls, target.PublicID)
+			if target.PublicID == "hub_b" {
+				return errors.New("second Hub enqueue unavailable")
+			}
+			return nil
+		},
+	)
+	if err == nil {
+		t.Fatal("per-Hub failures must be reported after all targets are visited")
+	}
+	if len(calls) != 2 || calls[0] != "hub_b" || calls[1] != "hub_c" {
+		t.Fatalf("enqueue calls = %#v, want later Hubs visited after earlier failures", calls)
+	}
+}
+
+func TestPushBacklogUsesSelectedHubActiveRunAndEffectiveExpiry(t *testing.T) {
 	source, err := os.ReadFile("customer_auto_replenish_executor.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sql := string(source)
 	for _, required := range []string{
-		"run.hub_connection_id",
+		"hub.public_id=$2",
+		"run.completed_at IS NULL",
 		"COALESCE(item.expires_at_snapshot, unit.expires_at) > clock_timestamp()",
 		"pickup.source=$3",
 		"operation.state IN ('succeeded', 'cancelled')",
 	} {
 		if !strings.Contains(sql, required) {
 			t.Fatalf("push backlog query missing %q", required)
+		}
+	}
+}
+
+func TestAutoReplenishSettingsSaveSerializesHubSelection(t *testing.T) {
+	source, err := os.ReadFile("customer_auto_replenish_settings_live.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	for _, required := range []string{
+		`pg_advisory_xact_lock(hashtextextended($1,0))`,
+		`loadAutoReplenishHubTargets(ctx, tx, principal.OrganizationID)`,
+		`tx.Exec(ctx, `,
+		`tx.Commit(ctx)`,
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("settings save/Hub selection serialization missing %q", required)
 		}
 	}
 }

@@ -198,6 +198,47 @@ func TestCustomerHubCapacityInsightsMigrationContract(t *testing.T) {
 	}
 }
 
+func TestCustomerOrderHistoryPaginationMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/056_customer_order_history_pagination.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"last_order_sequence",
+		"order_sequence",
+		"ROW_NUMBER() OVER",
+		"PARTITION BY organization_id",
+		"customer_pickup_orders_org_sequence_uq",
+		"customer_pickup_orders_sequence_positive",
+		"customer_pickup_orders_assign_sequence",
+		"BEFORE INSERT ON customer_pickup_orders",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 056 missing %q", required)
+		}
+	}
+	if strings.Contains(strings.ToUpper(source), "CREATE INDEX CONCURRENTLY") {
+		t.Fatal("migration 056 runs in a transaction and must not use CREATE INDEX CONCURRENTLY")
+	}
+
+	validatorPayload, err := os.ReadFile("supply_postgres.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := string(validatorPayload)
+	for _, required := range []string{
+		"AND convalidated",
+		"AND index_row.indisvalid",
+		"AND index_row.indisready",
+		"AND tgenabled IN ('O','A')",
+	} {
+		if !strings.Contains(validator, required) {
+			t.Fatalf("required schema gate missing %q", required)
+		}
+	}
+}
+
 func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	want := []string{
 		"028_strict_agent_rate_ladder.sql",
@@ -228,6 +269,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"053_retail_401_recovery_probe.sql",
 		"054_customer_hub_capacity_insights.sql",
 		"055_runtime_leases.sql",
+		"056_customer_order_history_pagination.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

@@ -186,10 +186,9 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 	for _, fragment := range []string{
 		`function renderAftercareSummary`,
 		`function renderHubPushSummaries`,
-		`function ensurePushStatusPolling`,
-		`function cancelPushPollTimer`,
-		`function pushPollCanRetry`,
-		`pushPollGeneration`,
+		`function loadAttentionOrders`,
+		`function refreshVisibleOrderStatuses`,
+		`function runOrderRefresh`,
 		`body:JSON.stringify({hub_id:hubID})`,
 		`识别 401`,
 		`重授权成功`,
@@ -201,7 +200,7 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 		`推送成功`,
 		`已跳过`,
 		`暂无已配置密钥的 Sub2/CPA Hub`,
-		`/api/customer/pickup/orders/${encodeURIComponent(id)}`,
+		`/api/customer/orders/statuses?ids=`,
 		`/api/customer/pickup/orders/${encodeURIComponent(orderID)}/aftercare/refresh`,
 		`检查 401`,
 		`可重新下载`,
@@ -220,9 +219,54 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 		`compatibleHub()`,
 		`pushPickupOrder(orderID,button)`,
 		`/api/customer/orders?limit=100`,
+		`function ensurePushStatusPolling`,
+		`pushPollGeneration`,
 	} {
 		if strings.Contains(page, stale) {
 			t.Fatalf("customer order status UI still contains legacy push gate %q", stale)
+		}
+	}
+}
+
+func TestCustomerPortalStableOrderPaginationAndRefreshCoordinator(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`const attentionOrders={items:[],page:1,pageSize:5`,
+		`const orderHistory={items:[],page:1,pageSize:20`,
+		`/api/customer/orders/history?`,
+		`/api/customer/orders/attention?`,
+		`/api/customer/orders/statuses?ids=`,
+		`function orderPageWindow`,
+		`function renderOrderPager`,
+		`id="attention-jump-form"`,
+		`id="order-jump-form"`,
+		`id="order-page-size"`,
+		`if(orderHistory.snapshot&&!resetSnapshot)query.set('snapshot',orderHistory.snapshot)`,
+		`if(generation!==attentionOrders.generation)return null`,
+		`if(generation!==orderHistory.generation)return null`,
+		`attentionOrders.loaded&&!(background&&orderActionIDs.size)`,
+		`if(!ids.length)return loadOrderHistory({page:orderHistory.page})`,
+		`const delays=[3000,6000,12000,24000,30000]`,
+		`document.hidden`,
+		`orderRefreshRequest`,
+		`order_page_out_of_range`,
+		`refreshAfterOrderMutation({resetHistory:true})`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer stable order pagination missing %q", fragment)
+		}
+	}
+	for _, stale := range []string{
+		`id="orders-more"`,
+		`ordersAcc`,
+		`ordersCursor`,
+		`pushPollGeneration`,
+		`function ensurePushStatusPolling`,
+		`setInterval(refreshDashboardSummary`,
+		`/api/customer/pickup/orders/${encodeURIComponent(id)}`,
+	} {
+		if strings.Contains(page, stale) {
+			t.Fatalf("customer stable order pagination contains stale behavior %q", stale)
 		}
 	}
 }

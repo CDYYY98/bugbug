@@ -57,6 +57,7 @@ var requiredSupplyMigrations = []string{
 	"053_retail_401_recovery_probe.sql",
 	"054_customer_hub_capacity_insights.sql",
 	"055_runtime_leases.sql",
+	"056_customer_order_history_pagination.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -175,12 +176,12 @@ func (database *SupplyPostgres) ForWorker() *SupplyPostgres {
 
 func (database *SupplyPostgres) PoolMetrics() map[string]any {
 	metrics := map[string]any{
-		"oltp_acquired":  0,
-		"oltp_idle":      0,
-		"oltp_max":       0,
+		"oltp_acquired":   0,
+		"oltp_idle":       0,
+		"oltp_max":        0,
 		"worker_acquired": 0,
-		"worker_idle":    0,
-		"worker_max":     0,
+		"worker_idle":     0,
+		"worker_max":      0,
 	}
 	if database == nil {
 		return metrics
@@ -381,6 +382,62 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				WHERE conrelid='customer_pickup_orders'::regclass
 				  AND conname='customer_pickup_orders_quantity_check'
 				  AND pg_get_constraintdef(oid) LIKE '%3000%'
+			)`,
+		},
+		{
+			label: "customer_wallets.last_order_sequence",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_wallets' AND column_name='last_order_sequence'
+				  AND data_type='bigint' AND is_nullable='NO'
+				  AND column_default LIKE '0%'
+			)`,
+		},
+		{
+			label: "customer_pickup_orders.order_sequence",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_pickup_orders' AND column_name='order_sequence'
+				  AND data_type='bigint' AND is_nullable='NO'
+			)`,
+		},
+		{
+			label: "customer_pickup_orders sequence constraint",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM pg_constraint
+				WHERE conrelid='customer_pickup_orders'::regclass
+				  AND conname='customer_pickup_orders_sequence_positive'
+				  AND convalidated
+				  AND pg_get_constraintdef(oid) LIKE '%order_sequence > 0%'
+			)`,
+		},
+		{
+			label: "customer_pickup_orders organization sequence index",
+			query: `SELECT EXISTS(
+				SELECT 1
+				FROM pg_index index_row
+				JOIN pg_class index_class ON index_class.oid=index_row.indexrelid
+				WHERE index_row.indrelid='customer_pickup_orders'::regclass
+				  AND index_class.relname='customer_pickup_orders_org_sequence_uq'
+				  AND index_row.indisunique
+				  AND index_row.indisvalid
+				  AND index_row.indisready
+				  AND pg_get_indexdef(index_row.indexrelid)
+				      LIKE '%(organization_id, order_sequence)%'
+			)`,
+		},
+		{
+			label: "customer_pickup_orders sequence trigger",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM pg_trigger
+				WHERE tgrelid='customer_pickup_orders'::regclass
+				  AND tgname='customer_pickup_orders_assign_sequence_trg'
+				  AND NOT tgisinternal
+				  AND tgenabled IN ('O','A')
+				  AND (tgtype::integer & 7)=7
+				  AND pg_get_triggerdef(oid) LIKE '%customer_pickup_orders_assign_sequence()%'
 			)`,
 		},
 		{

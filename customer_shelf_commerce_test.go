@@ -49,7 +49,7 @@ func TestListInventoryShelvesQueryCountsSold(t *testing.T) {
 	text := string(shelves)
 	for _, required := range []string{
 		`unit.status IN ('reserved','delivered')`,
-		`interval '1 hour'`,
+		`unit.updated_at >= $3::timestamptz - interval '1 hour'`,
 		`count(*) FILTER (WHERE`,
 	} {
 		if !strings.Contains(text, required) {
@@ -58,6 +58,30 @@ func TestListInventoryShelvesQueryCountsSold(t *testing.T) {
 	}
 	if !strings.Contains(string(model), `json:"sold"`) {
 		t.Fatal("CustomerShelfBucket must expose sold")
+	}
+	if !strings.Contains(text, "3 * time.Second") {
+		t.Fatal("shelves HTTP cache must last at least 3s")
+	}
+}
+
+func TestShelfPollDoesNotOverlapRequests(t *testing.T) {
+	page, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(page)
+	for _, required := range []string{
+		"shelfPollBusy",
+		"setInterval(pollShelves,5000)",
+		"tickShelfClocks",
+		"document.hidden",
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("customer.html shelf poll missing %q", required)
+		}
+	}
+	if strings.Contains(text, "setInterval(pollShelves,1000)") || strings.Contains(text, "setInterval(pollShelves,2000)") {
+		t.Fatal("customer.html must not poll shelves every 1s/2s")
 	}
 }
 

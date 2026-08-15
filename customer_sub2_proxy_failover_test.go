@@ -14,6 +14,7 @@ func TestMigrateSub2ProxyFailoverBatchClearsOnlyMatchedDeadProxy(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	var mu sync.Mutex
 	cleared := false
+	detailChecked := false
 	putCount := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("x-api-key") != "admin-key" {
@@ -50,6 +51,12 @@ func TestMigrateSub2ProxyFailoverBatchClearsOnlyMatchedDeadProxy(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":0,"message":"success"}`))
 		case r.Method == http.MethodGet && r.URL.Path == sub2HealthPath+"/101":
 			mu.Lock()
+			if !detailChecked {
+				detailChecked = true
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"code":0,"data":{"id":101,"email":"one@example.test","workspace_id":"ws-one","proxy_id":77}}`))
+				return
+			}
 			isCleared := cleared
 			mu.Unlock()
 			if !isCleared {

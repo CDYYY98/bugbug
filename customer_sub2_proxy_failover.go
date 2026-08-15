@@ -399,6 +399,37 @@ func (repository *CustomerRepository) migrateSub2ProxyFailoverBatch(
 			defer wg.Done()
 			for item := range jobs {
 				account := item.account
+				// Re-read immediately before the mutation. The initial list is only
+				// a candidate snapshot; a customer or another worker may have
+				// changed the route since then. Never overwrite a newer route or an
+				// account whose identity can no longer be proven.
+				fresh, refreshErr := adapter.GetSub2Account(ctx, account.ID)
+				if refreshErr != nil {
+					results <- sub2ProxyFailoverBatchResult{
+						Failed:     1,
+						Unresolved: sub2ProxyFailoverManagementPause(refreshErr),
+						Err:        refreshErr,
+					}
+					continue
+				}
+				if normalizedEmail(fresh.Email) == "" || strings.TrimSpace(fresh.WorkspaceID) == "" {
+					results <- sub2ProxyFailoverBatchResult{
+						Failed:     1,
+						Unresolved: true,
+						Err:        errors.New("sub2 account identity was incomplete during proxy failover"),
+					}
+					continue
+				}
+				if normalizedEmail(fresh.Email) != normalizedEmail(account.Email) ||
+					strings.TrimSpace(fresh.WorkspaceID) != strings.TrimSpace(account.WorkspaceID) {
+					results <- sub2ProxyFailoverBatchResult{Skipped: 1}
+					continue
+				}
+				if !sub2ProxyFailoverProxyMatches(fresh, &job.PrimaryProxyID) {
+					results <- sub2ProxyFailoverBatchResult{Skipped: 1}
+					continue
+				}
+				account = fresh
 				idempotency := fmt.Sprintf("sub2-proxy-failover:%s:%d:%s", job.ID, account.ID, job.FallbackMode)
 				var target *int64
 				if job.FallbackMode == "proxy" {

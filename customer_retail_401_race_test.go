@@ -25,7 +25,7 @@ func TestRetail401RaceMatrix(t *testing.T) {
 	})
 	fp := supplyCredentialFingerprint(access, "rt", "id")
 	store := repository.store
-	seedRetail401DeliveredOrder(t, ctx, database, store, repository, productCode, workspaceID, email, access, "rt", "id", fp, now)
+	principal, _ := seedRetail401DeliveredOrder(t, ctx, database, store, repository, productCode, workspaceID, email, access, "rt", "id", fp, now)
 	if _, err := repository.syncRetail401Probes(ctx, now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -160,17 +160,7 @@ func TestRetail401RaceMatrix(t *testing.T) {
 			LIMIT 1`, identityID).Scan(&publicID); err != nil {
 			t.Fatal(err)
 		}
-		var orgID, userID, userEmail string
-		if err := database.pool.QueryRow(ctx, `
-			SELECT pickup.organization_id::text, usr.id::text, usr.email
-			FROM customer_pickup_orders pickup
-			JOIN customer_users usr ON usr.organization_id=pickup.organization_id
-			WHERE pickup.public_id=$1`, publicID).Scan(&orgID, &userID, &userEmail); err != nil {
-			t.Fatal(err)
-		}
-		_, err := repository.RefreshPickupOrderAftercare(ctx, CustomerPrincipal{
-			OrganizationID: orgID, UserID: userID, Email: userEmail,
-		}, publicID, now.Add(8*time.Second), &http.Client{Timeout: 2 * time.Second}, nil)
+		_, err := repository.RefreshPickupOrderAftercare(ctx, principal, publicID, now.Add(8*time.Second), &http.Client{Timeout: 2 * time.Second}, nil)
 		if err != ErrRetail401RepairInProgress {
 			t.Fatalf("C10 err=%v", err)
 		}
@@ -389,7 +379,9 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	up := newRetail401Upstream(http.StatusOK, newA, "nr", "ni")
 	server := httptest.NewServer(http.HandlerFunc(up.serveHTTP))
 	t.Cleanup(server.Close)
-	refresher := NewCodexRefreshClient(server.Client(), server.URL+"/oauth/token")
+	refreshClient := server.Client()
+	refreshClient.Timeout = 5 * time.Second
+	refresher := NewCodexRefreshClient(refreshClient, server.URL+"/oauth/token")
 
 	t.Run("C04_parallel_refresh_different_locks", func(t *testing.T) {
 		refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -409,7 +401,9 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 			upB := newRetail401Upstream(http.StatusOK, newB, "nr", "ni")
 			serverB := httptest.NewServer(http.HandlerFunc(upB.serveHTTP))
 			defer serverB.Close()
-			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idB, "race-b@example.test", "workspace-retail-c04b", NewCodexRefreshClient(serverB.Client(), serverB.URL+"/oauth/token"), now.Add(time.Second)); err != nil {
+			clientB := serverB.Client()
+			clientB.Timeout = 5 * time.Second
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idB, "race-b@example.test", "workspace-retail-c04b", NewCodexRefreshClient(clientB, serverB.URL+"/oauth/token"), now.Add(time.Second)); err != nil {
 				t.Error(err)
 				failed.Add(1)
 			}
@@ -446,12 +440,14 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	})
 
 	t.Run("C20_serial_advisory_lock", func(t *testing.T) {
+		refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
 		var wait sync.WaitGroup
 		var wins atomic.Int32
 		wait.Add(2)
 		run := func() {
 			defer wait.Done()
-			if _, err := repository.refreshIdentitySessionCredential(ctx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(3*time.Second)); err == nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(3*time.Second)); err == nil {
 				wins.Add(1)
 			}
 		}

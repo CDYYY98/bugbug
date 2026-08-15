@@ -411,16 +411,14 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 	if err != nil {
 		return result, err
 	}
+	// Rotation is already durable. Attach/verify must not fail the refresh
+	// (that would retry OAuth and burn the new refresh_token), but they still
+	// have to run so the customer can claim before Hub apply succeeds.
 	tx, err := repository.database.pool.Begin(ctx)
 	if err != nil {
 		return result, nil
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if err := upsertCredentialRecoveryForDeliveryItemTx(
-		ctx, tx, warranty.DeliveryItemID, result.SourceFingerprint, now,
-	); err != nil {
-		return result, nil
-	}
 	if result.TargetRevisionID != "" && !strings.EqualFold(result.SourceFingerprint, result.TargetFingerprint) {
 		if err := attachCredentialRecoveryTargetForDeliveryItemTx(
 			ctx, tx, warranty.DeliveryItemID, result.SourceFingerprint,
@@ -434,9 +432,7 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 	); err != nil {
 		return result, nil
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return result, nil
-	}
+	_ = tx.Commit(ctx)
 	return result, nil
 }
 
@@ -457,15 +453,29 @@ func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx conte
 	if err != nil {
 		return result, fmt.Errorf("acquire workspace repair connection: %w", err)
 	}
-	defer connection.Release()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			_ = connection.Conn().Close(context.Background())
+		}
+		connection.Release()
+	}()
 	mutationKey := supplyAccountMutationLockKey(expectedWorkspace, expectedEmail)
+	if _, err := connection.Exec(ctx, `SELECT set_config('lock_timeout', '8s', false)`); err != nil {
+		return result, fmt.Errorf("set warranty lock timeout: %w", err)
+	}
 	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, mutationKey); err != nil {
 		return result, fmt.Errorf("lock warranty workspace: %w", err)
+	}
+	if _, err := connection.Exec(ctx, `SELECT set_config('lock_timeout', '0', false)`); err != nil {
+		return result, fmt.Errorf("clear warranty lock timeout: %w", err)
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, mutationKey)
+		if _, unlockErr := connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, mutationKey); unlockErr == nil {
+			unlocked = true
+		}
 	}()
 
 	var email, workspaceID, secretRef, activeFingerprint string
@@ -508,14 +518,14 @@ func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx conte
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	// Once OAuth starts, parent worker timeouts must not cancel the commit:
-	// a consumed refresh_token plus a rolled-back store becomes invalid_grant.
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultCodexRefreshTimeout)
-	defer cancel()
-	tokens, err := refresher.Refresh(commitCtx, refreshToken)
+	tokens, err := refresher.Refresh(ctx, refreshToken)
 	if err != nil {
 		return result, err
 	}
+	// Refresh_token is consumed. Parent timeouts must not cancel the commit
+	// or the store becomes invalid_grant on the next attempt.
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultCodexRefreshTimeout)
+	defer cancel()
 	if strings.TrimSpace(tokens.IDToken) == "" {
 		if previousIDToken, readErr := sub2AccountCredentialString(oldAccount, "id_token"); readErr == nil {
 			tokens.IDToken = previousIDToken

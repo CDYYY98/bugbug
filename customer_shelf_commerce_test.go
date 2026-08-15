@@ -62,6 +62,12 @@ func TestListInventoryShelvesQueryCountsSold(t *testing.T) {
 	if !strings.Contains(text, "3 * time.Second") {
 		t.Fatal("shelves HTTP cache must last at least 3s")
 	}
+	if !strings.Contains(text, "shelfDepartureAt(productCode, minExpires, minEffective)") {
+		t.Fatal("shelves must derive departure_at in Go, not raw min(effective_from)")
+	}
+	if !strings.Contains(text, "unit.expires_at AT TIME ZONE 'Asia/Shanghai'") {
+		t.Fatal("shelves must keep grouping by Shanghai expiry buckets")
+	}
 }
 
 func TestShelfPollDoesNotOverlapRequests(t *testing.T) {
@@ -75,6 +81,9 @@ func TestShelfPollDoesNotOverlapRequests(t *testing.T) {
 		"setInterval(pollShelves,5000)",
 		"tickShelfClocks",
 		"document.hidden",
+		"function proratedChargeFen",
+		"当前单价",
+		"shelf-chip-price",
 	} {
 		if !strings.Contains(text, required) {
 			t.Fatalf("customer.html shelf poll missing %q", required)

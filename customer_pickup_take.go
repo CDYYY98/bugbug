@@ -182,18 +182,16 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 		if preferFresh {
 			deadlineSellable := minSellableDeadline(now)
 			pred := withDeadlinePlaceholder(sellableUnitPredicate, 2)
-			var maxExpires *time.Time
+			var maxAll, maxCommercial *time.Time
 			if err := tx.QueryRow(ctx, `
-				SELECT max(unit.expires_at)
+				SELECT max(unit.expires_at),
+				       max(unit.expires_at) FILTER (WHERE unit.expires_at <= $3)
 				FROM supply_units AS unit
 				JOIN supply_identities AS identity ON identity.id = unit.identity_id
-				WHERE unit.capability_code = $1 AND `+pred, productCode, deadlineSellable).Scan(&maxExpires); err != nil {
+				WHERE unit.capability_code = $1 AND `+pred, productCode, deadlineSellable, autoReplenishCommercialCeilingLimit(productCode, now)).Scan(&maxAll, &maxCommercial); err != nil {
 				return CustomerPickupTakeResult{}, false, fmt.Errorf("load fresh window ceiling: %w", err)
 			}
-			if maxExpires != nil {
-				floor := maxExpires.Add(-time.Duration(windowMinutes) * time.Minute)
-				freshAfter = &floor
-			}
+			freshAfter = autoReplenishFreshAfter(autoReplenishFreshCeiling(maxAll, maxCommercial), windowMinutes)
 		}
 	}
 

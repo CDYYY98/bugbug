@@ -168,6 +168,46 @@ func TestCustomerPortalInlineJavaScriptSyntax(t *testing.T) {
 	}
 }
 
+func TestCustomerPortalProratedChargeFenMatchesGo(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	page := customerPortalPage(t)
+	start := strings.Index(page, "function proratedChargeFen(")
+	if start < 0 {
+		t.Fatal("customer portal missing proratedChargeFen")
+	}
+	end := strings.Index(page[start:], "\n")
+	if end < 0 {
+		t.Fatal("proratedChargeFen is not a single line")
+	}
+	script := page[start:start+end] + `
+const cases = [
+  [500, 3000, 3600, 417],
+  [500, 1800, 3600, 250],
+  [500, 3600, 3600, 500],
+  [500, 7200, 3600, 500],
+  [1, 1800, 3600, 1],
+  [500, 0, 3600, 0],
+];
+for (const [base, remain, span, want] of cases) {
+  const got = proratedChargeFen(base, remain, span);
+  if (got !== want) {
+    console.error(JSON.stringify({base, remain, span, got, want}));
+    process.exit(1);
+  }
+}
+`
+	path := filepath.Join(t.TempDir(), "shelf-prorate.js")
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(node, path).CombinedOutput(); err != nil {
+		t.Fatalf("chip unit price formula drifted from Go billing: %v\n%s", err, output)
+	}
+}
+
 func TestCustomerPortalQuoteUsesSelectedShelfBucket(t *testing.T) {
 	page := customerPortalPage(t)
 	for _, fragment := range []string{
@@ -249,6 +289,9 @@ func TestCustomerPortalModuleHelpFirstVisit(t *testing.T) {
 		`查看说明`,
 		`发车时间`,
 		`function remainClock`,
+		`function proratedChargeFen`,
+		`function shelfPriceLabel`,
+		`当前单价`,
 		`timeZone:'Asia/Shanghai'`,
 		`发车时间为北京时间`,
 		`id="reset-form"`,

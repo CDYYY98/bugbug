@@ -353,7 +353,7 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 		WHERE rows.decision = 'inserted'
 		  AND rows.workspace_id IS NOT NULL
 		ON CONFLICT (workspace_external_id) DO NOTHING`,
-		batchID, serviceExpiresAt.UTC(), productCode, now); err != nil {
+		batchID, pinWorkspaceServiceExpiry(productCode, serviceExpiresAt, now), productCode, now); err != nil {
 		return fmt.Errorf("ensure ttl anchors: %w", err)
 	}
 
@@ -366,7 +366,7 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 	if err := repository.applyCredentialRevisions(ctx, tx, now); err != nil {
 		return fmt.Errorf("apply credential revisions: %w", err)
 	}
-	if err := repository.insertSupplyUnitsForShard(ctx, tx, publicID, productCode, now); err != nil {
+	if err := repository.insertSupplyUnitsForShard(ctx, tx, batchID, publicID, productCode, now); err != nil {
 		return fmt.Errorf("insert supply units: %w", err)
 	}
 	if err := repository.insertUploadItemsForShard(ctx, tx, batchID, now); err != nil {
@@ -692,19 +692,17 @@ func (repository *CustomerRepository) applyCredentialRevisions(ctx context.Conte
 	return nil
 }
 
-func (repository *CustomerRepository) insertSupplyUnitsForShard(ctx context.Context, tx pgx.Tx, publicID, productCode string, now time.Time) error {
+func (repository *CustomerRepository) insertSupplyUnitsForShard(ctx context.Context, tx pgx.Tx, batchID, publicID, productCode string, now time.Time) error {
 	rows, err := tx.Query(ctx, `
 		SELECT DISTINCT ON (rows.identity_id)
 			rows.identity_id::text, rows.workspace_id, rows.email_normalized, anchors.expires_at,
-			anchors.expires_at <> (
-				SELECT service_expires_at FROM supply_upload_batches WHERE public_id = $1
-			) AS inherited
+			anchors.source_batch_id IS DISTINCT FROM $1::uuid AS inherited
 		FROM tmp_supply_shard_rows rows
 		JOIN supply_workspace_ttl_anchors anchors
 		  ON anchors.workspace_external_id = rows.workspace_id
 		WHERE rows.decision = 'inserted'
 		  AND rows.identity_id IS NOT NULL
-		ORDER BY rows.identity_id, rows.item_index`, publicID)
+		ORDER BY rows.identity_id, rows.item_index`, batchID)
 	if err != nil {
 		return err
 	}

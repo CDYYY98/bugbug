@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -391,12 +392,14 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	refresher := NewCodexRefreshClient(server.Client(), server.URL+"/oauth/token")
 
 	t.Run("C04_parallel_refresh_different_locks", func(t *testing.T) {
+		refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
 		var wait sync.WaitGroup
 		var failed atomic.Int32
 		wait.Add(2)
 		go func() {
 			defer wait.Done()
-			if _, err := repository.refreshIdentitySessionCredential(ctx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(time.Second)); err != nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(time.Second)); err != nil {
 				t.Error(err)
 				failed.Add(1)
 			}
@@ -406,7 +409,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 			upB := newRetail401Upstream(http.StatusOK, newB, "nr", "ni")
 			serverB := httptest.NewServer(http.HandlerFunc(upB.serveHTTP))
 			defer serverB.Close()
-			if _, err := repository.refreshIdentitySessionCredential(ctx, idB, "race-b@example.test", "workspace-retail-c04b", NewCodexRefreshClient(serverB.Client(), serverB.URL+"/oauth/token"), now.Add(time.Second)); err != nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idB, "race-b@example.test", "workspace-retail-c04b", NewCodexRefreshClient(serverB.Client(), serverB.URL+"/oauth/token"), now.Add(time.Second)); err != nil {
 				t.Error(err)
 				failed.Add(1)
 			}

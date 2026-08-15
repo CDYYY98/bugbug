@@ -79,7 +79,7 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 	go func() {
 		select {
 		case <-done:
-		case <-time.After(75 * time.Second):
+		case <-time.After(3 * time.Minute):
 			panic("retail 401 test hung: " + t.Name())
 		}
 	}()

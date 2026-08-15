@@ -256,14 +256,14 @@ func (repository *CustomerRepository) syncRetail401Probes(ctx context.Context, n
 		INSERT INTO customer_retail_401_probes(
 			identity_id, state, consecutive_unauthorized, repair_count,
 			next_probe_at, last_error, created_at, updated_at, version)
-		SELECT DISTINCT identity.id, 'idle', 0, 0, $1, '', $1, $1, 1
+		SELECT DISTINCT identity.id, 'idle', 0, 0, $1::timestamptz, '', $1::timestamptz, $1::timestamptz, 1
 		FROM supply_delivery_items item
 		JOIN supply_delivery_batches batch ON batch.id = item.batch_id
 		JOIN customer_pickup_orders pickup ON pickup.id = batch.commerce_order_id
 		JOIN supply_units unit ON unit.id = item.supply_unit_id
 		JOIN supply_identities identity ON identity.id = COALESCE(item.identity_id_snapshot, unit.identity_id)
 		WHERE item.state = 'delivered'
-		  AND COALESCE(item.expires_at_snapshot, unit.expires_at) > $1
+		  AND COALESCE(item.expires_at_snapshot, unit.expires_at) > $1::timestamptz
 		  AND identity.canonical_email_normalized IS NOT NULL
 		  AND BTRIM(identity.canonical_email_normalized) <> ''
 		  AND identity.workspace_external_id IS NOT NULL
@@ -298,16 +298,16 @@ func (repository *CustomerRepository) claimDueRetail401Probes(ctx context.Contex
 		SELECT probe.identity_id::text
 		FROM customer_retail_401_probes probe
 		JOIN supply_identities identity ON identity.id = probe.identity_id
-		WHERE probe.next_probe_at <= $1
+		WHERE probe.next_probe_at <= $1::timestamptz
 		  AND probe.state <> 'manual_review'
-		  AND (probe.lease_until IS NULL OR probe.lease_until <= $1)
+		  AND (probe.lease_until IS NULL OR probe.lease_until <= $1::timestamptz)
 		  AND EXISTS (
 		      SELECT 1
 		      FROM supply_delivery_items item
 		      JOIN supply_units unit ON unit.id = item.supply_unit_id
 		      WHERE COALESCE(item.identity_id_snapshot, unit.identity_id) = probe.identity_id
 		        AND item.state = 'delivered'
-		        AND COALESCE(item.expires_at_snapshot, unit.expires_at) > $1
+		        AND COALESCE(item.expires_at_snapshot, unit.expires_at) > $1::timestamptz
 		  )
 		  AND NOT EXISTS (`+retail401IdentityImportExistsSQL()+`)
 		  AND NOT EXISTS (
@@ -365,8 +365,8 @@ func (repository *CustomerRepository) claimRetail401ProbeTx(ctx context.Context,
 	err = tx.QueryRow(ctx, `
 		UPDATE customer_retail_401_probes probe
 		SET lease_token=$3::uuid,
-		    lease_until=$2 + $5::interval,
-		    updated_at=$2,
+		    lease_until=$2::timestamptz + $5::interval,
+		    updated_at=$2::timestamptz,
 		    version=probe.version+1
 		FROM supply_identities identity
 		JOIN LATERAL (
@@ -381,7 +381,7 @@ func (repository *CustomerRepository) claimRetail401ProbeTx(ctx context.Context,
 		WHERE probe.identity_id=$1::uuid
 		  AND identity.id = probe.identity_id
 		  AND probe.state <> 'manual_review'
-		  AND (probe.lease_until IS NULL OR probe.lease_until <= $2)
+		  AND (probe.lease_until IS NULL OR probe.lease_until <= $2::timestamptz)
 		  AND NOT EXISTS (`+retail401IdentityImportExistsSQL()+`)
 		  `+dueSQL+`
 		RETURNING probe.identity_id::text, identity.canonical_email_normalized,
@@ -600,7 +600,7 @@ func (repository *CustomerRepository) healRetail401Recoveries(ctx context.Contex
 		) active ON TRUE
 		WHERE recovery.identity_id=$1::uuid
 		  AND recovery.state='repairing'
-		  AND recovery.recovery_expires_at>$2
+		  AND recovery.recovery_expires_at>$2::timestamptz
 		  AND lower(active.fingerprint) <> lower(recovery.source_credential_fingerprint)
 		ORDER BY recovery.detected_at DESC
 		LIMIT 1`, probe.IdentityID, now.UTC()).Scan(&sourceFingerprint, &targetRevisionID, &targetFingerprint)
@@ -700,7 +700,7 @@ func listRetail401DeliveryItemsTx(ctx context.Context, tx pgx.Tx, identityID, pi
 		JOIN supply_units unit ON unit.id = item.supply_unit_id
 		WHERE COALESCE(item.identity_id_snapshot, unit.identity_id)=$1::uuid
 		  AND item.state='delivered'
-		  AND COALESCE(item.expires_at_snapshot, unit.expires_at)>$2
+		  AND COALESCE(item.expires_at_snapshot, unit.expires_at)>$2::timestamptz
 		  AND (NULLIF($3,'') IS NULL OR pickup.id=$3::uuid)
 		  AND NOT EXISTS (
 		      SELECT 1 FROM supply_adapter_operations operation
@@ -799,7 +799,7 @@ func (repository *CustomerRepository) claimRetail401IdentityForRefresh(ctx conte
 func (repository *CustomerRepository) listRetail401IdentitiesForOrder(ctx context.Context, organizationID, publicID string, now time.Time) ([]string, bool, error) {
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT identity.id::text,
-		       COALESCE(item.expires_at_snapshot, unit.expires_at) > $3 AS live,
+		       COALESCE(item.expires_at_snapshot, unit.expires_at) > $3::timestamptz AS live,
 		       EXISTS (`+retail401IdentityImportExistsSQL()+`) AS imported
 		FROM customer_pickup_orders pickup
 		JOIN supply_delivery_batches batch ON batch.commerce_order_id = pickup.id

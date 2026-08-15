@@ -153,6 +153,38 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 	}
 }
 
+func TestCustomerAutoReplenishRuntimeStatusUsesCustomerFacingData(t *testing.T) {
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`id="runtime-summary"`,
+		`id="runtime-order-link"`,
+		`function autoReplenishRuntimeMeta`,
+		`function autoReplenishReasonText`,
+		`function renderStoredAutoReplenishRun`,
+		`function shortOrderID`,
+		`function runtimeFutureTime`,
+		`function openRuntimeOrder`,
+		`/api/customer/auto-replenish/runs?limit=1`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer runtime status UI missing %q", fragment)
+		}
+	}
+	for _, stale := range []string{
+		`state.toUpperCase()`,
+		`$('#runtime-reason').textContent=s.last_trigger_reason`,
+		`$('#runtime-order').textContent=s.last_order_public_id||s.last_order_id||'—'`,
+	} {
+		if strings.Contains(page, stale) {
+			t.Fatalf("customer runtime status still exposes raw runtime value %q", stale)
+		}
+	}
+}
+
 func TestCustomerSettingsDraftPreviewDoesNotSave(t *testing.T) {
 	payload, err := os.ReadFile("templates/customer.html")
 	if err != nil {

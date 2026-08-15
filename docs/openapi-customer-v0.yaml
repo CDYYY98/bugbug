@@ -256,6 +256,13 @@ paths:
             type: integer
             minimum: 1
             maximum: 100
+        - name: expiry_bucket_start
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+          description: When set, quote only sellable inventory in the selected 10-minute expiry bucket.
       responses:
         "200":
           content:

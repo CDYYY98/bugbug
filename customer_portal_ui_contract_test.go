@@ -162,6 +162,19 @@ func TestCustomerPortalInlineJavaScriptSyntax(t *testing.T) {
 	}
 }
 
+func TestCustomerPortalQuoteUsesSelectedShelfBucket(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`const params=new URLSearchParams({product,quantity:String(q)})`,
+		`const bucket=new Date(selectedShelfBucket);if(!Number.isNaN(bucket.getTime()))params.set('expiry_bucket_start',bucket.toISOString())`,
+		`/api/customer/inventory?${params.toString()}`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer quote request missing selected shelf bucket binding %q", fragment)
+		}
+	}
+}
+
 func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 	page := customerPortalPage(t)
 	for _, fragment := range []string{

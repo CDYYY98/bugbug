@@ -116,6 +116,7 @@ func TestAdminAPITokenExtraction(t *testing.T) {
 }
 
 func TestCustomerPortalAndPublicStatus(t *testing.T) {
+	t.Setenv("CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP", "")
 	store := openTestStore(t)
 	defer store.Close()
 	server, err := NewServer(store)
@@ -129,13 +130,28 @@ func TestCustomerPortalAndPublicStatus(t *testing.T) {
 	}
 	status := httptest.NewRecorder()
 	server.Handler().ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/api/public/status", nil))
-	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), `"status":"online"`) {
+	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), `"status":"online"`) || !strings.Contains(status.Body.String(), `"register_email_otp_required":true`) {
 		t.Fatalf("public status response = %d %s", status.Code, status.Body.String())
 	}
 	legacy := httptest.NewRecorder()
 	server.Handler().ServeHTTP(legacy, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
 	if legacy.Code != http.StatusNotFound {
 		t.Fatalf("legacy operator API status = %d, want 404", legacy.Code)
+	}
+}
+
+func TestPublicStatusDisablesRegisterEmailOTP(t *testing.T) {
+	t.Setenv("CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP", "0")
+	store := openTestStore(t)
+	defer store.Close()
+	server, err := NewServer(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := httptest.NewRecorder()
+	server.Handler().ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/api/public/status", nil))
+	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), `"register_email_otp_required":false`) {
+		t.Fatalf("public status response = %d %s", status.Code, status.Body.String())
 	}
 }
 

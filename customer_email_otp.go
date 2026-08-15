@@ -36,6 +36,17 @@ type emailOTPConfig struct {
 	DevCodeCapture bool
 }
 
+// customerRegisterEmailOTPRequired is on by default. Set
+// CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP=0 to skip register OTP (SMTP outage
+// kill switch). Password reset still requires a code.
+func customerRegisterEmailOTPRequired() bool {
+	value := strings.TrimSpace(os.Getenv("CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP"))
+	if value == "0" || strings.EqualFold(value, "false") {
+		return false
+	}
+	return true
+}
+
 func loadEmailOTPConfig() emailOTPConfig {
 	expire, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("CODEXFLOW_EMAIL_OTP_EXPIRE_MIN")))
 	interval, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("CODEXFLOW_EMAIL_OTP_INTERVAL_SEC")))
@@ -127,6 +138,9 @@ func (repository *CustomerRepository) SendEmailOTP(ctx context.Context, email, s
 	scene = strings.ToLower(strings.TrimSpace(scene))
 	if scene != "register" && scene != "reset" {
 		return 0, ErrEmailOTPInvalid
+	}
+	if scene == "register" && !customerRegisterEmailOTPRequired() {
+		return 0, nil
 	}
 	cfg := loadEmailOTPConfig()
 	if mailer != nil && mailer.Enabled() {
@@ -331,9 +345,11 @@ func (repository *CustomerRepository) RegisterWithEmailOTP(ctx context.Context, 
 	if emailTaken {
 		return CustomerPrincipal{}, errCustomerEmailTaken
 	}
-	if err := repository.consumeEmailOTPTx(ctx, tx, normalizedEmail, "register", verifyCode, now); err != nil {
-		_ = tx.Commit(ctx)
-		return CustomerPrincipal{}, err
+	if customerRegisterEmailOTPRequired() {
+		if err := repository.consumeEmailOTPTx(ctx, tx, normalizedEmail, "register", verifyCode, now); err != nil {
+			_ = tx.Commit(ctx)
+			return CustomerPrincipal{}, err
+		}
 	}
 
 	var invite inviteResolution

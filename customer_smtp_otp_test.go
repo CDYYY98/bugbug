@@ -33,3 +33,22 @@ func TestHashEmailOTPStable(t *testing.T) {
 		t.Fatal("otp hash collision")
 	}
 }
+
+func TestCustomerRegisterEmailOTPRequiredPolicy(t *testing.T) {
+	t.Setenv("CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP", "")
+	if !customerRegisterEmailOTPRequired() {
+		t.Fatal("register email OTP must stay required by default")
+	}
+	t.Setenv("CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP", "1")
+	if !customerRegisterEmailOTPRequired() {
+		t.Fatal("explicit 1 must keep register email OTP required")
+	}
+	t.Setenv("CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP", "0")
+	if customerRegisterEmailOTPRequired() {
+		t.Fatal("0 must disable register email OTP")
+	}
+	t.Setenv("CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP", "false")
+	if customerRegisterEmailOTPRequired() {
+		t.Fatal("false must disable register email OTP")
+	}
+}

@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	// Soft ceiling only — registration is gated by email OTP, not IP throttling.
+	// Soft ceiling only — registration is gated by invite (+ optional email OTP), not IP throttling.
 	customerRegistrationWindow = time.Minute
 	customerRegistrationLimit  = 120
 )

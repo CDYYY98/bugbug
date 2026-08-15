@@ -115,6 +115,12 @@ func TestCustomerPasswordFormsUseUnifiedCustomerBoundary(t *testing.T) {
 		`忘记密码`,
 		`/api/customer/auth/reset-password`,
 		`sendAuthOTP($('#reset-form'),'reset'`,
+		`id="register-otp-row"`,
+		`id="register-otp-foot"`,
+		`register_email_otp_required`,
+		`loadRegisterAuthPolicy`,
+		`applyRegisterOTPUI`,
+		`if(registerEmailOTPRequired)requireAuthField(f.get('verify_code')`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("customer password UI missing %q", fragment)

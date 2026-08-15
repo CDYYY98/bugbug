@@ -4,7 +4,7 @@
 
 - PR：`#102 feat(customer): add Hub usage and supply forecast curves`
 - PR 原始提交：`9782f3f073be584cbc846a5caef3de55cff37bec`
-- 最新远端 `main`：`3cfeded`
+- 最新远端 `main`：`415de09`
 - 合并前提：保留 PR #100 的稳定订单分页与轮询协调；保留 PR #101 的 Sub2 代理故障转移。
 - 发布边界：本次只修正并更新 PR，不合并到 `main`，不直接部署生产。
 
@@ -82,16 +82,23 @@ PR 中后声明的 `renderHubStatus` 覆盖已有实现，并把所有 Hub 容�
 
 在缺少生产行数、WAL、表/TOAST 大小、autovacuum 和复制延迟指标时，不能宣称容量安全。代码侧必须先消除每 5 秒重写曲线，再以 50 Hub、最短状态间隔和最大曲线做 PostgreSQL soak 验证。
 
-## 5. 验收清单
+## 5. 当前验证
 
-- [ ] 与最新 `main` 无内容冲突，PR #100、#101 行为测试继续通过。
-- [ ] 旧 Sub2 Hub 的 live worker 可补建监控组；只读入口不会写 Hub。
-- [ ] 不完整有效期数据不会触发 ETA/预计中断购买。
-- [ ] 同一批账号推送到多个已选 Hub 时只购买一批，容量取最弱目标。
-- [ ] 线上状态包含已应用策略的供给曲线，次级已选 Hub 使用同一组织策略。
+- 本地 `go test ./...` 与 CI 同款 `go test -count=1 -timeout 20m -short ./...` 已通过。
+- Linux `CGO_ENABLED=0` 构建已通过；OpenAPI YAML 已用结构化解析器验证。
+- PostgreSQL 集成用例已补齐分钟内曲线复用、策略预览/live worker 不读取趋势等断言，等待 PR CI 的隔离 PostgreSQL 执行。
+- 本机 `go vet` 仍命中既有 `customer_retail_401_race_test.go` atomic noCopy 告警；该文件不在 PR #102 改动范围，普通测试和 CI 构建不受影响。
+
+## 6. 验收清单
+
+- [x] 与最新 `main` 无内容冲突，PR #100、#101 行为测试继续通过。
+- [x] 旧 Sub2 Hub 的 live worker 可补建监控组；只读入口不会写 Hub。
+- [x] 不完整有效期数据不会触发 ETA/预计中断购买。
+- [x] 同一批账号推送到多个已选 Hub 时只购买一批，容量与曲线取最弱目标。
+- [x] 线上状态包含已应用策略的供给曲线，次级已选 Hub 使用同一组织策略。
 - [ ] 曲线 JSON 每分钟最多持久化一次，状态高频采样不重写大 JSON。
-- [ ] 页面只保留一个 Hub 状态渲染入口，不恢复旧订单轮询或分页竞态。
-- [ ] 本地预览具备 Host 和随机令牌校验。
-- [ ] Usage 时间窗口文案与数据一致。
-- [ ] OpenAPI 与公开 JSON 字段一致。
+- [x] 页面只保留一个 Hub 状态渲染入口，不恢复旧订单轮询或分页竞态。
+- [x] 本地预览具备 Host 和随机令牌校验。
+- [x] Usage 时间窗口文案与数据一致，并固定按北京时间判断当前小时。
+- [x] OpenAPI 与公开 JSON 字段一致。
 - [ ] 聚焦单测、普通测试和 PostgreSQL 集成测试全部通过。

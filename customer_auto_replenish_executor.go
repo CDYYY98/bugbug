@@ -144,10 +144,10 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 		forecastLead := customerHubForecastLead(settings)
 		var snapshot CustomerHubCapacitySnapshot
 		if config.HubType == "sub2api" {
-			// Trend is an optional visualization input; capacity and expiry data
-			// still make a valid read-only policy preview when that endpoint is
-			// unavailable.
-			snapshot, err = adapter.snapshotSub2CapacityForStatus(ctx, now, forecastLead, true)
+			// Token trends are sampled by the status worker. A policy preview only
+			// needs capacity and expiry data, so it must not add another metrics
+			// request to the customer-facing test action.
+			snapshot, err = adapter.snapshotSub2CapacityForStatus(ctx, now, forecastLead, false)
 		} else {
 			snapshot, err = snapshotCustomerHubReadOnlyCapacityAtLead(ctx, adapter, now, forecastLead)
 		}
@@ -910,9 +910,10 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		var snapshot CustomerHubCapacitySnapshot
 		var snapshotErr error
 		if config.HubType == "sub2api" {
-			// The live worker may bootstrap legacy monitor groups. Usage trend is
-			// observational and must not block a capacity/expiry decision.
-			snapshot, snapshotErr = adapter.snapshotSub2CapacityForWorker(ctx, now, lead, true)
+			// The live worker may bootstrap legacy monitor groups. Token trends are
+			// observational and belong to the minute-limited status sampler, not
+			// the replenishment decision loop.
+			snapshot, snapshotErr = adapter.snapshotSub2CapacityForWorker(ctx, now, lead, false)
 		} else {
 			snapshot, snapshotErr = adapter.SnapshotCapacity(ctx, now, lead)
 		}

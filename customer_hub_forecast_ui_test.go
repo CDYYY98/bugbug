@@ -34,6 +34,8 @@ func TestCustomerHubForecastUIContract(t *testing.T) {
 		`function hubRenderSupplyChart(supply,state,policyEnabled=true,etaStrategyEnabled=hubEtaStrategyEnabled())`,
 		`function hubEtaStrategyEnabled()`,
 		`function hubMarkerTiming(label,date,now=Date.now())`,
+		`function hubStatusTime(value){return formatBeijingTime(value)||'未知时间'}`,
+		`beijingDayKey(start)===beijingDayKey(now)`,
 		`function hubSupplyDepletionAt(supply)`,
 		`function hubSetSupplyPolicyUI(enabled,effective=false)`,
 		`function hubCoverage(supply,state)`,

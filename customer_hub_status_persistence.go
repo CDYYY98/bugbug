@@ -145,6 +145,7 @@ func sanitizeCustomerHubReason(value string) string {
 		"live_read_disabled", "monitor_group_required", "hub_not_configured", "timeout",
 		"unauthorized", "forbidden", "not_found", "rate_limited", "protocol_error",
 		"configuration_error", "hub_unavailable", "hub_capacity_unavailable",
+		"hub_capacity_approximate",
 		"push_backlog_unavailable", "push_backlog_limit", "pending_push_backlog",
 		"hub_concurrency_unavailable", "utilization_unavailable", "utilization_below_threshold",
 		"schedule_not_due", "no_trigger_enabled")

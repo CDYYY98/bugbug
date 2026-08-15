@@ -220,6 +220,9 @@ func buildCustomerHubSupplyForecast(now time.Time, lead time.Duration, available
 		// Drop at the start of the five-minute bucket to keep the prediction
 		// conservative around an expiry boundary.
 		bucket := expiry.Truncate(customerHubExpiryBucket)
+		if bucket.Before(now) {
+			bucket = now
+		}
 		events[bucket]++
 	}
 	times := make([]time.Time, 0, len(events))

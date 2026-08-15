@@ -85,6 +85,24 @@ func TestBuildCustomerHubSupplyForecastDropsExpiredAccountsConservatively(t *tes
 	}
 }
 
+func TestBuildCustomerHubSupplyForecastClampsCurrentExpiryBucket(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 2, 0, 0, time.UTC)
+	forecast := buildCustomerHubSupplyForecast(now, 30*time.Minute, 1, []time.Time{
+		now.Add(2 * time.Minute),
+	}, true)
+	if forecast.DepletionAt == nil || !forecast.DepletionAt.Equal(now) {
+		t.Fatalf("depletion_at=%v want %s", forecast.DepletionAt, now)
+	}
+	for index, point := range forecast.Points {
+		if point.At.Before(now) {
+			t.Fatalf("point[%d]=%s precedes observed_at %s", index, point.At, now)
+		}
+		if index > 0 && point.At.Before(forecast.Points[index-1].At) {
+			t.Fatalf("point[%d]=%s is before point[%d]=%s", index, point.At, index-1, forecast.Points[index-1].At)
+		}
+	}
+}
+
 func TestCustomerHubSupplyForecastSeparatesCoverageWatermarkAndReplenish(t *testing.T) {
 	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
 	forecast := buildCustomerHubSupplyForecast(now, 30*time.Minute, 2, []time.Time{
@@ -161,6 +179,25 @@ func TestCustomerHubCapacityPolicyRejectsUnsupportedOrApproximateForecasts(t *te
 	}
 }
 
+func TestCustomerHubSupplyPolicySettingsApplyOnlyToSelectedTarget(t *testing.T) {
+	settings := CustomerAutoReplenishSettings{
+		Enabled:      true,
+		TargetHubIDs: []string{"hub-a", "hub-b"},
+	}
+	if selected := customerHubSupplyPolicySettingsForTarget(settings, "hub-b"); !selected.Enabled {
+		t.Fatal("selected Hub lost the organization policy")
+	}
+	if unselected := customerHubSupplyPolicySettingsForTarget(settings, "hub-c"); unselected.Enabled {
+		t.Fatal("unselected Hub inherited the organization policy")
+	}
+	legacy := settings
+	legacy.TargetHubIDs = nil
+	legacy.HubID = "hub-legacy"
+	if selected := customerHubSupplyPolicySettingsForTarget(legacy, "hub-legacy"); !selected.Enabled {
+		t.Fatal("legacy primary Hub lost its compatibility policy")
+	}
+}
+
 func TestApplyCustomerHubSupplyPolicyFailsClosedWhenForecastUnsupported(t *testing.T) {
 	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
 	forecast := &CustomerHubSupplyForecast{State: "unsupported", AvailableNow: 0}
@@ -217,14 +254,18 @@ func TestCustomerHubProjectionSanitizersDownsampleAndKeepEndpoints(t *testing.T)
 		t.Fatalf("usage downsample endpoints=%d first=%s last=%s", len(sanitizedUsage.Points), sanitizedUsage.Points[0].BucketAt, sanitizedUsage.Points[len(sanitizedUsage.Points)-1].BucketAt)
 	}
 
-	supply := &CustomerHubSupplyForecast{State: "ready", ObservedAt: now, Points: make([]CustomerHubSupplyPoint, 600)}
+	supply := &CustomerHubSupplyForecast{
+		State: "ready", ObservedAt: now, PolicyReason: "hub_capacity_approximate",
+		Points: make([]CustomerHubSupplyPoint, 600),
+	}
 	for index := range supply.Points {
 		supply.Points[index] = CustomerHubSupplyPoint{At: now.Add(time.Duration(index) * time.Minute), SchedulableAccounts: 600 - index}
 	}
 	sanitizedSupply := sanitizeCustomerHubSupply(supply)
 	if len(sanitizedSupply.Points) != customerHubPersistedSupplyPointLimit ||
 		!sanitizedSupply.Points[0].At.Equal(supply.Points[0].At) ||
-		!sanitizedSupply.Points[len(sanitizedSupply.Points)-1].At.Equal(supply.Points[len(supply.Points)-1].At) {
+		!sanitizedSupply.Points[len(sanitizedSupply.Points)-1].At.Equal(supply.Points[len(supply.Points)-1].At) ||
+		sanitizedSupply.PolicyReason != "hub_capacity_approximate" {
 		t.Fatalf("supply downsample endpoints=%d first=%s last=%s", len(sanitizedSupply.Points), sanitizedSupply.Points[0].At, sanitizedSupply.Points[len(sanitizedSupply.Points)-1].At)
 	}
 }

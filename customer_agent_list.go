@@ -10,19 +10,19 @@ import (
 	"time"
 )
 
-var allowedAgentPageSizes = map[int]struct{}{10: {}, 20: {}, 50: {}, 100: {}}
+const (
+	defaultAgentPageSize = 10
+	maxAgentPageSize     = 100
+)
 
 func normalizeAgentChildListQuery(query AgentChildListQuery) (AgentChildListQuery, error) {
 	if query.Page == 0 {
 		query.Page = 1
 	}
 	if query.PageSize == 0 {
-		query.PageSize = 10
+		query.PageSize = defaultAgentPageSize
 	}
-	if query.Page < 1 {
-		return query, ErrAgentListQueryInvalid
-	}
-	if _, ok := allowedAgentPageSizes[query.PageSize]; !ok {
+	if query.Page < 1 || query.PageSize < 1 || query.PageSize > maxAgentPageSize {
 		return query, ErrAgentListQueryInvalid
 	}
 	query.Type = strings.TrimSpace(query.Type)

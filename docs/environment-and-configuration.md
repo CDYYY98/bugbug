@@ -170,7 +170,7 @@ CODEXFLOW_HUB_LIVE_READ=1
 #### 采样与展示语义
 
 - 启用读取后，服务启动时会先执行一轮采样，随后约每 60 秒检查到期的 Hub。多实例通过 PostgreSQL advisory lock 保证同一轮只由一个实例执行；单轮最多处理 50 个目标、最多 4 个并发，单个 Hub 请求最长 15 秒，整轮最长 45 秒。目标较多或 Hub 变慢时，剩余目标会留待后续轮次。
-- 仅已保存且配置了可用认证的 Hub 会被主动采样；Sub2 可使用兼容 API Key，或保存的管理员邮箱/密码登录后取得短期 JWT。`GET /api/customer/hub-status` 返回当前组织内各 Hub 的已保存样本；`customer_owner` 和 `customer_operator` 可调用 `POST /api/customer/hubs/{hub_id}/status/refresh` 立即更新单个 Hub，同一组织、同一 Hub 最多 4 次/分钟。
+- 仅已保存且配置了管理员 API Key 的 Hub 会被主动采样；Sub2 的所有管理请求固定使用 `x-api-key`，不使用管理员邮箱/密码登录或 JWT。`GET /api/customer/hub-status` 返回当前组织内各 Hub 的已保存样本；`customer_owner` 和 `customer_operator` 可调用 `POST /api/customer/hubs/{hub_id}/status/refresh` 立即更新单个 Hub，同一组织、同一 Hub 最多 4 次/分钟。
 - 样本中的“可调度账号数”来自 Hub 返回的聚合；“配置并发容量”仅为 `可调度账号数 × 已保存的每账号并发`，是配置推导值，**不是**实时占用并发。明确返回 `0` 才表示无可调度账号；没有可用样本时该值为空，不能当作 `0`。
 - `approximate=true` 或 `degraded` 表示上游只提供近似汇总。健康/降级样本超过 180 秒未更新会显示为 `stale`。OAuth 额度、消耗速率、实时并发占用和连续供给预测没有可靠数据源时必须显示“未提供”，不能填 `$0` 或伪造数值。
 - 失败只暴露固定错误码，例如 `hub_not_configured`、`live_read_disabled`、`monitor_group_required`、`unauthorized`、`forbidden`、`not_found`、`rate_limited`、`timeout`、`protocol_error`、`configuration_error`、`hub_unavailable`；不返回上游响应正文或错误原文。关闭读取开关后，后台不会再向 Hub 发请求；已有样本保留，未采样的已配置 Hub 显示 `disabled` / `live_read_disabled`，手动刷新返回冲突。

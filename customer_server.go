@@ -41,8 +41,13 @@ type customerSettingsRequest struct {
 	ProductCode                  *string `json:"product_code"`
 	LowWatermark                 *int    `json:"low_watermark"`
 	ReplenishLimit               *int    `json:"replenish_limit"`
+	ReplenishMinimum             *int    `json:"replenish_minimum"`
 	ReplenishOnETA               *bool   `json:"replenish_on_eta"`
 	ForecastLeadMinutes          *int    `json:"forecast_lead_minutes"`
+	ProjectedInterruptionEnabled *bool   `json:"projected_interruption_enabled"`
+	InterruptionLeadMinutes      *int    `json:"interruption_lead_minutes"`
+	UtilizationTriggerEnabled    *bool   `json:"utilization_trigger_enabled"`
+	UtilizationThresholdPercent  *int    `json:"utilization_threshold_percent"`
 	ReplenishOnSchedule          *bool   `json:"replenish_on_schedule"`
 	ScheduleIntervalMinutes      *int    `json:"schedule_interval_minutes"`
 	ScheduleQuantity             *int    `json:"schedule_quantity"`
@@ -919,6 +924,29 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("策略暂不可用"), http.StatusServiceUnavailable)
 		return
 	}
+	applyCustomerSettingsPatch(&current, request)
+	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
+	if errors.Is(err, ErrCustomerSettings) {
+		writeError(w, errors.New("策略参数无效：启用时需选择商品，并至少开启一种自动补池触发器"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法保存策略"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, saved, http.StatusOK)
+}
+
+// applyCustomerSettingsPatch overlays a customer request onto an existing
+// policy. Both persistence and draft-only preview use this exact merge so a
+// preview cannot disagree with what the Save button would later write.
+func applyCustomerSettingsPatch(current *CustomerAutoReplenishSettings, request customerSettingsRequest) {
+	if current == nil {
+		return
+	}
+	// trigger_mode is returned for legacy clients only. New independent
+	// switches must not inherit a stale mode from a prior GET response.
+	current.TriggerMode = ""
 	if request.Enabled != nil {
 		current.Enabled = *request.Enabled
 	}
@@ -931,11 +959,38 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	if request.ReplenishLimit != nil {
 		current.ReplenishLimit = *request.ReplenishLimit
 	}
+	if request.ReplenishMinimum != nil {
+		current.ReplenishMinimum = *request.ReplenishMinimum
+	}
 	if request.ReplenishOnETA != nil {
 		current.ReplenishOnETA = *request.ReplenishOnETA
+		if request.ProjectedInterruptionEnabled == nil {
+			current.ProjectedInterruptionEnabled = *request.ReplenishOnETA
+		}
 	}
 	if request.ForecastLeadMinutes != nil {
 		current.ForecastLeadMinutes = *request.ForecastLeadMinutes
+		if request.InterruptionLeadMinutes == nil {
+			current.InterruptionLeadMinutes = *request.ForecastLeadMinutes
+		}
+	}
+	if request.ProjectedInterruptionEnabled != nil {
+		current.ProjectedInterruptionEnabled = *request.ProjectedInterruptionEnabled
+		if request.ReplenishOnETA == nil {
+			current.ReplenishOnETA = *request.ProjectedInterruptionEnabled
+		}
+	}
+	if request.InterruptionLeadMinutes != nil {
+		current.InterruptionLeadMinutes = *request.InterruptionLeadMinutes
+		if request.ForecastLeadMinutes == nil {
+			current.ForecastLeadMinutes = *request.InterruptionLeadMinutes
+		}
+	}
+	if request.UtilizationTriggerEnabled != nil {
+		current.UtilizationTriggerEnabled = *request.UtilizationTriggerEnabled
+	}
+	if request.UtilizationThresholdPercent != nil {
+		current.UtilizationThresholdPercent = *request.UtilizationThresholdPercent
 	}
 	if request.ReplenishOnSchedule != nil {
 		current.ReplenishOnSchedule = *request.ReplenishOnSchedule
@@ -983,18 +1038,42 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 		current.DeleteCPAWsOn402 = *request.DeleteCPAWsOn402
 	}
 	if request.TriggerMode != nil {
+		// Actual legacy clients retain their existing behavior. The new UI does
+		// not send this field at all.
 		current.TriggerMode = *request.TriggerMode
 	}
-	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
-	if errors.Is(err, ErrCustomerSettings) {
-		writeError(w, errors.New("策略参数无效：启用时需选择商品，并选择定时触发或水位补齐模式"), http.StatusBadRequest)
+}
+
+// applyCustomerPreviewRuntime retains runtime state which normalize deliberately
+// omits. When the draft changes timed-cycle inputs, mirror the save path by
+// starting a fresh slot after a complete interval rather than making it due now.
+func applyCustomerPreviewRuntime(draft *CustomerAutoReplenishSettings, current CustomerAutoReplenishSettings, now time.Time) {
+	if draft == nil {
 		return
 	}
-	if err != nil {
-		writeError(w, errors.New("无法保存策略"), http.StatusServiceUnavailable)
+	draft.LastExecutionAt = current.LastExecutionAt
+	draft.LastHubAvailable = current.LastHubAvailable
+	draft.LastOrderID = current.LastOrderID
+	draft.LastError = current.LastError
+	draft.LastEvaluatedAt = current.LastEvaluatedAt
+	draft.NextEvaluationAt = current.NextEvaluationAt
+
+	resetSchedule := current.Enabled != draft.Enabled ||
+		current.ProductCode != draft.ProductCode ||
+		current.HubID != draft.HubID ||
+		current.ReplenishOnSchedule != draft.ReplenishOnSchedule ||
+		current.ScheduleIntervalMinutes != draft.ScheduleIntervalMinutes ||
+		current.ScheduleQuantity != draft.ScheduleQuantity
+	if draft.ReplenishOnSchedule && resetSchedule {
+		dueAt := now.UTC().Add(time.Duration(draft.ScheduleIntervalMinutes) * time.Minute)
+		draft.NextScheduleAt = &dueAt
+		draft.ScheduleCycleStartedAt = nil
+		draft.ScheduleRemaining = 0
 		return
 	}
-	writeJSON(w, saved, http.StatusOK)
+	draft.NextScheduleAt = current.NextScheduleAt
+	draft.ScheduleCycleStartedAt = current.ScheduleCycleStartedAt
+	draft.ScheduleRemaining = current.ScheduleRemaining
 }
 
 func (s *Server) customerListAPICredentials(w http.ResponseWriter, r *http.Request) {
@@ -1073,7 +1152,30 @@ func (s *Server) customerEvaluateSettings(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	result, err := s.customers.EvaluateAutoReplenishPreview(r.Context(), principal, time.Now(), nil)
+	request, ok := decodeCustomerJSON[customerSettingsRequest](w, r)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	current, err := s.customers.AutoReplenishSettings(r.Context(), principal, now)
+	if err != nil {
+		writeError(w, errors.New("策略暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	applyCustomerSettingsPatch(&current, request)
+	draft, err := normalizeAutoReplenishSettings(current, now)
+	if errors.Is(err, ErrCustomerSettings) {
+		writeError(w, errors.New("策略参数无效，无法测试当前草稿"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("策略草稿暂不可用"), http.StatusServiceUnavailable)
+		return
+	}
+	applyCustomerPreviewRuntime(&draft, current, now)
+	// This path is intentionally draft-only: no SaveAutoReplenishSettings call,
+	// no policy activation, no run creation, and no wallet mutation.
+	result, err := s.customers.evaluateAutoReplenishPreviewWithSettings(r.Context(), principal, draft, now, nil)
 	if err != nil {
 		writeError(w, errors.New("策略评估暂不可用"), http.StatusServiceUnavailable)
 		return

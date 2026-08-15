@@ -29,28 +29,29 @@ var (
 )
 
 type CustomerHubConnection struct {
-	PublicID                string     `json:"hub_id"`
-	HubType                 string     `json:"hub_type"`
-	Label                   string     `json:"label"`
-	BaseURL                 string     `json:"base_url"`
-	APIKeyConfigured        bool       `json:"api_key_configured"`
-	AdminEmail              string     `json:"admin_email,omitempty"`
-	AdminPasswordConfigured bool       `json:"admin_password_configured"`
-	GroupIDs                []int      `json:"group_ids"`
-	MonitorGroupID          int        `json:"monitor_group_id,omitempty"`
-	MonitorGroupName        string     `json:"monitor_group_name,omitempty"`
-	AccountConcurrency      int        `json:"account_concurrency"`
-	AccountPriority         int        `json:"account_priority"`
-	UpdateExisting          bool       `json:"update_existing"`
-	LivePushEnabled         bool       `json:"live_push_enabled"`
-	LivePushAllowed         bool       `json:"live_push_allowed"`
-	LastValidatedAt         *time.Time `json:"last_validated_at,omitempty"`
-	LastValidationStatus    string     `json:"last_validation_status,omitempty"`
-	LastValidationNote      string     `json:"last_validation_note,omitempty"`
-	UpdatedAt               time.Time  `json:"updated_at"`
+	PublicID               string     `json:"hub_id"`
+	HubType                string     `json:"hub_type"`
+	Label                  string     `json:"label"`
+	BaseURL                string     `json:"base_url"`
+	APIKeyConfigured       bool       `json:"api_key_configured"`
+	GroupIDs               []int      `json:"group_ids"`
+	MonitorGroupID         int        `json:"monitor_group_id,omitempty"`
+	MonitorGroupName       string     `json:"monitor_group_name,omitempty"`
+	AccountConcurrency     int        `json:"account_concurrency"`
+	AccountPriority        int        `json:"account_priority"`
+	AccountLoadFactor      int        `json:"account_load_factor"`
+	ImportModels           []string   `json:"import_models"`
+	OpenAIPassthrough      bool       `json:"openai_passthrough"`
+	MonitorIntervalSeconds int        `json:"monitor_interval_seconds"`
+	UpdateExisting         bool       `json:"update_existing"`
+	LivePushEnabled        bool       `json:"live_push_enabled"`
+	LivePushAllowed        bool       `json:"live_push_allowed"`
+	LastValidatedAt        *time.Time `json:"last_validated_at,omitempty"`
+	LastValidationStatus   string     `json:"last_validation_status,omitempty"`
+	LastValidationNote     string     `json:"last_validation_note,omitempty"`
+	UpdatedAt              time.Time  `json:"updated_at"`
 	// write-only fields (never returned)
-	APIKey        string `json:"api_key,omitempty"`
-	AdminPassword string `json:"admin_password,omitempty"`
+	APIKey string `json:"api_key,omitempty"`
 }
 
 type CustomerHubUpsertInput struct {
@@ -58,16 +59,30 @@ type CustomerHubUpsertInput struct {
 	Label              string `json:"label"`
 	BaseURL            string `json:"base_url"`
 	APIKey             string `json:"api_key"`
-	AdminEmail         string `json:"admin_email"`
-	AdminPassword      string `json:"admin_password"`
 	GroupIDs           []int  `json:"group_ids"`
 	AccountConcurrency int    `json:"account_concurrency"`
 	AccountPriority    int    `json:"account_priority"`
-	UpdateExisting     *bool  `json:"update_existing"`
+	// Nil preserves an existing Hub value. This lets API clients update legacy
+	// fields without silently resetting the per-Hub import configuration.
+	AccountLoadFactor      *int     `json:"account_load_factor"`
+	ImportModels           []string `json:"import_models"`
+	OpenAIPassthrough      *bool    `json:"openai_passthrough"`
+	MonitorIntervalSeconds *int     `json:"monitor_interval_seconds"`
+	UpdateExisting         *bool    `json:"update_existing"`
 	// LivePushEnabled is a customer-level switch and still requires the global
 	// CODEXFLOW_HUB_LIVE_PUSH gate before it can be enabled.
 	LivePushEnabled *bool `json:"live_push_enabled"`
 }
+
+const (
+	defaultCustomerHubAccountLoadFactor      = 10
+	maxCustomerHubAccountLoadFactor          = 10000
+	defaultCustomerHubMonitorIntervalSeconds = 5
+	minCustomerHubMonitorIntervalSeconds     = 5
+	maxCustomerHubMonitorIntervalSeconds     = 3600
+	maxCustomerHubImportModels               = 64
+	maxCustomerHubImportModelLength          = 128
+)
 
 func customerHubLiveAllowed() bool {
 	return strings.TrimSpace(os.Getenv("CODEXFLOW_HUB_LIVE_PUSH")) == "1"
@@ -80,10 +95,9 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT public_id, hub_type, label, base_url,
 			api_key_cipher IS NOT NULL AND length(api_key_cipher) > 0,
-			admin_email,
-			admin_password_cipher IS NOT NULL AND length(admin_password_cipher) > 0,
 			group_ids_json, COALESCE(monitor_group_id, 0), COALESCE(monitor_group_name, ''),
-			account_concurrency, account_priority, update_existing, live_push_enabled,
+			account_concurrency, account_priority, account_load_factor, import_models_json,
+			openai_passthrough, monitor_interval_seconds, update_existing, live_push_enabled,
 			last_validated_at, last_validation_status, last_validation_note, updated_at
 		FROM customer_hub_connections
 		WHERE organization_id = $1
@@ -96,11 +110,13 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 	liveAllowed := customerHubLiveAllowed()
 	for rows.Next() {
 		var item CustomerHubConnection
-		var groupRaw []byte
+		var groupRaw, modelsRaw []byte
 		if err := rows.Scan(
 			&item.PublicID, &item.HubType, &item.Label, &item.BaseURL,
-			&item.APIKeyConfigured, &item.AdminEmail, &item.AdminPasswordConfigured,
-			&groupRaw, &item.MonitorGroupID, &item.MonitorGroupName, &item.AccountConcurrency, &item.AccountPriority, &item.UpdateExisting, &item.LivePushEnabled,
+			&item.APIKeyConfigured,
+			&groupRaw, &item.MonitorGroupID, &item.MonitorGroupName,
+			&item.AccountConcurrency, &item.AccountPriority, &item.AccountLoadFactor, &modelsRaw,
+			&item.OpenAIPassthrough, &item.MonitorIntervalSeconds, &item.UpdateExisting, &item.LivePushEnabled,
 			&item.LastValidatedAt, &item.LastValidationStatus, &item.LastValidationNote, &item.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -110,6 +126,21 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 			item.GroupIDs = []int{}
 		}
 		item.GroupIDs = stripHubGroupID(item.GroupIDs, item.MonitorGroupID)
+		if err := json.Unmarshal(modelsRaw, &item.ImportModels); err != nil {
+			item.ImportModels = []string{}
+		}
+		if item.ImportModels == nil {
+			item.ImportModels = []string{}
+		}
+		if models, err := normalizeCustomerHubImportModels(item.ImportModels); err == nil {
+			item.ImportModels = models
+		} else {
+			// A manually-corrupted row must not be reflected into the customer UI.
+			// The adapter path fails closed with an error before importing.
+			item.ImportModels = []string{}
+		}
+		item.AccountLoadFactor = normalizeCustomerHubAccountLoadFactor(item.AccountLoadFactor)
+		item.MonitorIntervalSeconds = normalizeCustomerHubMonitorInterval(item.MonitorIntervalSeconds)
 		item.LivePushAllowed = liveAllowed
 		out = append(out, item)
 	}
@@ -158,19 +189,60 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		groupIDs = []int{}
 	}
 	groupJSON, _ := json.Marshal(groupIDs)
-	adminEmail := strings.TrimSpace(strings.ToLower(input.AdminEmail))
-
 	var existingID string
-	var existingKey, existingPass []byte
+	var existingKey []byte
 	var existingLivePush bool
 	var existingMonitorGroupID int
+	existingLoadFactor := defaultCustomerHubAccountLoadFactor
+	existingImportModels := []string{}
+	var existingImportModelsRaw []byte
+	var existingOpenAIPassthrough bool
+	existingMonitorInterval := defaultCustomerHubMonitorIntervalSeconds
 	err = repository.database.pool.QueryRow(ctx, `
-		SELECT id, api_key_cipher, admin_password_cipher, live_push_enabled, COALESCE(monitor_group_id, 0)
+		SELECT id, api_key_cipher, live_push_enabled, COALESCE(monitor_group_id, 0),
+		       account_load_factor, import_models_json, openai_passthrough, monitor_interval_seconds
 		FROM customer_hub_connections
 		WHERE organization_id = $1 AND hub_type = $2 AND label = $3`,
-		principal.OrganizationID, hubType, label).Scan(&existingID, &existingKey, &existingPass, &existingLivePush, &existingMonitorGroupID)
+		principal.OrganizationID, hubType, label).Scan(
+		&existingID, &existingKey, &existingLivePush, &existingMonitorGroupID,
+		&existingLoadFactor, &existingImportModelsRaw, &existingOpenAIPassthrough, &existingMonitorInterval,
+	)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return CustomerHubConnection{}, fmt.Errorf("load hub connection: %w", err)
+	}
+	if existingID != "" {
+		if err := json.Unmarshal(existingImportModelsRaw, &existingImportModels); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("decode stored Hub import models: %w", err)
+		}
+		if existingImportModels, err = normalizeCustomerHubImportModels(existingImportModels); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("validate stored Hub import models: %w", err)
+		}
+	}
+	loadFactor, err := resolveCustomerHubAccountLoadFactor(existingLoadFactor, input.AccountLoadFactor)
+	if err != nil {
+		return CustomerHubConnection{}, err
+	}
+	importModels := existingImportModels
+	if input.ImportModels != nil {
+		importModels, err = normalizeCustomerHubImportModels(input.ImportModels)
+		if err != nil {
+			return CustomerHubConnection{}, err
+		}
+	}
+	if importModels == nil {
+		importModels = []string{}
+	}
+	importModelsJSON, err := json.Marshal(importModels)
+	if err != nil {
+		return CustomerHubConnection{}, fmt.Errorf("encode Hub import models: %w", err)
+	}
+	openAIPassthrough := existingOpenAIPassthrough
+	if input.OpenAIPassthrough != nil {
+		openAIPassthrough = *input.OpenAIPassthrough
+	}
+	monitorInterval, err := resolveCustomerHubMonitorInterval(existingMonitorInterval, input.MonitorIntervalSeconds)
+	if err != nil {
+		return CustomerHubConnection{}, err
 	}
 	groupIDs = stripHubGroupID(groupIDs, existingMonitorGroupID)
 	groupJSON, _ = json.Marshal(groupIDs)
@@ -195,13 +267,8 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 	} else if len(existingKey) > 0 {
 		apiKeyFP = fingerprintSecretBytes(existingKey)
 	}
-	passCipher := existingPass
-	if strings.TrimSpace(input.AdminPassword) != "" {
-		sealed, _, sealErr := sealCustomerSecret(strings.TrimSpace(input.AdminPassword))
-		if sealErr != nil {
-			return CustomerHubConnection{}, sealErr
-		}
-		passCipher = sealed
+	if len(apiKeyCipher) == 0 {
+		return CustomerHubConnection{}, fmt.Errorf("%w: admin api key is required", ErrCustomerHub)
 	}
 
 	if existingID == "" {
@@ -217,13 +284,16 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		if _, err := repository.database.pool.Exec(ctx, `
 			INSERT INTO customer_hub_connections(
 				id, organization_id, public_id, hub_type, label, base_url,
-				api_key_cipher, api_key_fingerprint, admin_email, admin_password_cipher,
-				group_ids_json, account_concurrency, account_priority, update_existing, live_push_enabled,
+				api_key_cipher, api_key_fingerprint,
+				group_ids_json, account_concurrency, account_priority, account_load_factor,
+				import_models_json, openai_passthrough, monitor_interval_seconds,
+				update_existing, live_push_enabled,
 				last_validation_status, last_validation_note, created_at, updated_at
 			) VALUES (
-				$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,'saved',$16,$17,$17
+				$1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,'saved',$18,$19,$19
 			)`, id, principal.OrganizationID, publicID, hubType, label, baseURL,
-			apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
+			apiKeyCipher, apiKeyFP, groupJSON, concurrency, priority, loadFactor, importModelsJSON,
+			openAIPassthrough, monitorInterval, updateExisting, livePush, liveNote, now.UTC()); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("insert hub connection: %w", err)
 		}
 	} else {
@@ -232,17 +302,20 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 				base_url = $2,
 				api_key_cipher = $3,
 				api_key_fingerprint = $4,
-				admin_email = $5,
-				admin_password_cipher = $6,
-				group_ids_json = $7::jsonb,
-				account_concurrency = $8,
-				account_priority = $9,
-				update_existing = $10,
-				live_push_enabled = $11,
+				group_ids_json = $5::jsonb,
+				account_concurrency = $6,
+				account_priority = $7,
+				account_load_factor = $8,
+				import_models_json = $9::jsonb,
+				openai_passthrough = $10,
+				monitor_interval_seconds = $11,
+				update_existing = $12,
+				live_push_enabled = $13,
 				last_validation_status = 'saved',
-				last_validation_note = $12,
-				updated_at = $13
-			WHERE id = $1`, existingID, baseURL, apiKeyCipher, apiKeyFP, adminEmail, passCipher, groupJSON, concurrency, priority, updateExisting, livePush, liveNote, now.UTC()); err != nil {
+				last_validation_note = $14,
+				updated_at = $15
+			WHERE id = $1`, existingID, baseURL, apiKeyCipher, apiKeyFP, groupJSON, concurrency, priority,
+			loadFactor, importModelsJSON, openAIPassthrough, monitorInterval, updateExisting, livePush, liveNote, now.UTC()); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("update hub connection: %w", err)
 		}
 	}
@@ -323,9 +396,9 @@ func (repository *CustomerRepository) ValidateHubConnection(ctx context.Context,
 	if target.BaseURL == "" {
 		status = "invalid"
 		note = "base_url is required"
-	} else if !target.APIKeyConfigured && !(target.HubType == "sub2api" && target.AdminEmail != "" && target.AdminPasswordConfigured) {
+	} else if !target.APIKeyConfigured {
 		status = "invalid"
-		note = "api_key or admin email/password is required"
+		note = "admin api key is required"
 	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_hub_connections
@@ -458,23 +531,126 @@ func normalizeHubAccountPriority(priority int) int {
 	return priority
 }
 
-// BuildSub2ImportPayload documents the Sub2 admin import shape.
-// priority is independent of concurrency (lower number is scheduled first).
-// schedulable is always true on import/create/re-add; it is not a Hub settings field.
+func normalizeCustomerHubAccountLoadFactor(value int) int {
+	if value <= 0 {
+		return defaultCustomerHubAccountLoadFactor
+	}
+	if value > maxCustomerHubAccountLoadFactor {
+		return maxCustomerHubAccountLoadFactor
+	}
+	return value
+}
+
+func resolveCustomerHubAccountLoadFactor(existing int, requested *int) (int, error) {
+	if requested == nil {
+		return normalizeCustomerHubAccountLoadFactor(existing), nil
+	}
+	if *requested < 1 || *requested > maxCustomerHubAccountLoadFactor {
+		return 0, ErrCustomerHub
+	}
+	return *requested, nil
+}
+
+// normalizeCustomerHubMonitorInterval is used both for safe reads of legacy
+// rows and by the Hub status worker. The upsert path rejects an explicitly
+// invalid interval instead of silently changing an operator's requested value.
+func normalizeCustomerHubMonitorInterval(value int) int {
+	if value <= 0 {
+		return defaultCustomerHubMonitorIntervalSeconds
+	}
+	if value < minCustomerHubMonitorIntervalSeconds {
+		return minCustomerHubMonitorIntervalSeconds
+	}
+	if value > maxCustomerHubMonitorIntervalSeconds {
+		return maxCustomerHubMonitorIntervalSeconds
+	}
+	return value
+}
+
+func resolveCustomerHubMonitorInterval(existing int, requested *int) (int, error) {
+	if requested == nil {
+		return normalizeCustomerHubMonitorInterval(existing), nil
+	}
+	if *requested < minCustomerHubMonitorIntervalSeconds || *requested > maxCustomerHubMonitorIntervalSeconds {
+		return 0, ErrCustomerHub
+	}
+	return *requested, nil
+}
+
+func normalizeCustomerHubImportModels(models []string) ([]string, error) {
+	if len(models) > maxCustomerHubImportModels {
+		return nil, ErrCustomerHub
+	}
+	seen := make(map[string]struct{}, len(models))
+	normalized := make([]string, 0, len(models))
+	for _, raw := range models {
+		model := strings.TrimSpace(raw)
+		if model == "" {
+			continue
+		}
+		if len(model) > maxCustomerHubImportModelLength || strings.ContainsAny(model, "\x00\r\n\t") {
+			return nil, ErrCustomerHub
+		}
+		key := strings.ToLower(model)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		normalized = append(normalized, model)
+	}
+	if len(normalized) > maxCustomerHubImportModels {
+		return nil, ErrCustomerHub
+	}
+	return normalized, nil
+}
+
+// BuildSub2ImportPayload returns the default Sub2 import shape. New callers
+// should use BuildSub2ImportPayloadWithHubSettings so the persisted Hub import
+// settings are passed through to the target account.
 func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, concurrency, priority int, updateExisting bool) map[string]any {
+	return BuildSub2ImportPayloadWithHubSettings(
+		contentJSON, name, groupIDs, concurrency, priority, updateExisting,
+		defaultCustomerHubAccountLoadFactor, nil, false,
+	)
+}
+
+// BuildSub2ImportPayloadWithHubSettings documents the Sub2 admin import
+// shape. Priority is independent of concurrency (lower is scheduled first).
+// Schedulable is always true on import/create/re-add; it is not a Hub setting.
+//
+// The current Sub2 Codex-session import contract accepts load_factor at the
+// top level, model_mapping inside credential_extras, and
+// openai_passthrough inside extra. Sending these documented fields makes the
+// customer-facing Hub controls affect each imported account rather than only
+// living in our database.
+func BuildSub2ImportPayloadWithHubSettings(contentJSON string, name string, groupIDs []int, concurrency, priority int, updateExisting bool, loadFactor int, importModels []string, openAIPassthrough bool) map[string]any {
 	if concurrency < 1 {
 		concurrency = 20
 	}
 	priority = normalizeHubAccountPriority(priority)
+	loadFactor = normalizeCustomerHubAccountLoadFactor(loadFactor)
 	if groupIDs == nil {
 		groupIDs = []int{}
 	}
+	modelMapping := make(map[string]string)
+	if normalized, err := normalizeCustomerHubImportModels(importModels); err == nil {
+		for _, model := range normalized {
+			modelMapping[model] = model
+		}
+	}
 	return map[string]any{
-		"content":                    contentJSON,
-		"name":                       name,
-		"group_ids":                  groupIDs,
-		"concurrency":                concurrency,
-		"priority":                   priority,
+		"content":     contentJSON,
+		"name":        name,
+		"group_ids":   groupIDs,
+		"concurrency": concurrency,
+		"priority":    priority,
+		"load_factor": loadFactor,
+		"credential_extras": map[string]any{
+			"model_mapping": modelMapping,
+		},
+		"extra": map[string]any{
+			"openai_passthrough": openAIPassthrough,
+		},
 		"schedulable":                true,
 		"update_existing":            updateExisting,
 		"confirm_mixed_channel_risk": true,

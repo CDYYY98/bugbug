@@ -42,7 +42,7 @@ func TestCustomerHubStatusJSONIsSanitized(t *testing.T) {
 	allowed := map[string]bool{
 		"hub_id": true, "hub_type": true, "label": true, "state": true,
 		"observed_at": true, "schedulable_accounts": true, "account_concurrency": true,
-		"configured_capacity": true, "approximate": true, "error_code": true,
+		"configured_capacity": true, "monitor_interval_seconds": true, "approximate": true, "error_code": true,
 		"monitor_group_configured": true,
 	}
 	for field := range fields {
@@ -63,6 +63,18 @@ func TestCustomerHubStatusJSONIsSanitized(t *testing.T) {
 	}
 	if got := string(fields["configured_capacity"]); got != "0" {
 		t.Fatalf("zero configured capacity must remain visible, got %s", got)
+	}
+}
+
+func TestCustomerHubStatusStaleAfterHonorsConfiguredMonitorInterval(t *testing.T) {
+	if got, want := customerHubStatusStaleAfter(5), 15*time.Second; got != want {
+		t.Fatalf("five-second monitor stale delay=%s want %s", got, want)
+	}
+	if got, want := customerHubStatusStaleAfter(60), 3*time.Minute; got != want {
+		t.Fatalf("minute monitor stale delay=%s want %s", got, want)
+	}
+	if got, want := customerHubStatusStaleAfter(0), 15*time.Second; got != want {
+		t.Fatalf("zero monitor interval must normalize to five seconds, got %s want %s", got, want)
 	}
 }
 
@@ -239,14 +251,23 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 
 	hubA := mustCreateCustomerHubStatusTestHub(t, repository, ownerA, "tenant-a", "tenant-a-status-secret", now)
 	hubB := mustCreateCustomerHubStatusTestHub(t, repository, ownerB, "tenant-b", "tenant-b-status-secret", now)
-	loginOnlyHub, err := repository.UpsertHubConnection(ctx, ownerA, CustomerHubUpsertInput{
-		HubType:       "sub2api",
-		Label:         "tenant-a-login-only",
-		BaseURL:       "https://tenant-a-login-only.example.invalid",
-		AdminEmail:    "operator@example.test",
-		AdminPassword: "test-admin-password",
+	legacyHub, err := repository.UpsertHubConnection(ctx, ownerA, CustomerHubUpsertInput{
+		HubType: "sub2api", Label: "tenant-a-legacy-admin-password",
+		BaseURL: "https://tenant-a-legacy.example.invalid", APIKey: "temporary-admin-api-key",
 	}, now)
 	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPasswordCipher, _, err := sealCustomerSecret("legacy-password-must-not-be-used")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_hub_connections
+		SET api_key_cipher=NULL, api_key_fingerprint='',
+		    admin_email=$1, admin_password_cipher=$2
+		WHERE public_id=$3 AND organization_id=$4`,
+		"legacy@example.test", legacyPasswordCipher, legacyHub.PublicID, ownerA.OrganizationID); err != nil {
 		t.Fatal(err)
 	}
 	zero := int64(0)
@@ -254,12 +275,12 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loginOnlyTarget, err := repository.loadCustomerHubStatusTarget(ctx, ownerA, loginOnlyHub.PublicID)
+	legacyTarget, err := repository.loadCustomerHubStatusTarget(ctx, ownerA, legacyHub.PublicID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !loginOnlyTarget.CredentialsConfigured {
-		t.Fatal("Sub2 Hub with only admin login credentials must be eligible for status sampling")
+	if legacyTarget.APIKeyConfigured {
+		t.Fatal("legacy admin email/password must not make a Hub eligible for status sampling")
 	}
 	targetB, err := repository.loadCustomerHubStatusTarget(ctx, ownerB, hubB.PublicID)
 	if err != nil {
@@ -281,13 +302,13 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tenantAStatus, loginOnlyStatus *CustomerHubStatus
+	var tenantAStatus, legacyStatus *CustomerHubStatus
 	for index := range itemsA {
 		switch itemsA[index].HubID {
 		case hubA.PublicID:
 			tenantAStatus = &itemsA[index]
-		case loginOnlyHub.PublicID:
-			loginOnlyStatus = &itemsA[index]
+		case legacyHub.PublicID:
+			legacyStatus = &itemsA[index]
 		}
 	}
 	if len(itemsA) != 2 || tenantAStatus == nil || tenantAStatus.State != "healthy" ||
@@ -295,8 +316,15 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 		tenantAStatus.ConfiguredCapacity == nil || *tenantAStatus.ConfiguredCapacity != 0 {
 		t.Fatalf("tenant A statuses=%#v", itemsA)
 	}
-	if loginOnlyStatus == nil || loginOnlyStatus.State == "not_configured" || loginOnlyStatus.ErrorCode == "hub_not_configured" {
-		t.Fatalf("Sub2 Hub with only admin credentials must not be marked unconfigured: %#v", loginOnlyStatus)
+	if legacyStatus == nil || legacyStatus.State != "not_configured" || legacyStatus.ErrorCode != "hub_not_configured" {
+		t.Fatalf("legacy admin-only status=%#v", legacyStatus)
+	}
+	dueTargets, err := repository.listCustomerHubStatusTargets(ctx, now.Add(-time.Minute), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dueTargets) != 0 {
+		t.Fatalf("legacy admin-only Hub entered scheduled sampling: %#v", dueTargets)
 	}
 	if _, err := repository.loadCustomerHubStatusTarget(ctx, ownerA, hubB.PublicID); !errors.Is(err, ErrHubNotFound) {
 		t.Fatalf("tenant A loaded tenant B Hub: %v", err)
@@ -341,7 +369,7 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 	}
 }
 
-func TestCustomerHubStatusRoundSamplesSub2AdminLoginOnlyHub(t *testing.T) {
+func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
@@ -366,20 +394,15 @@ func TestCustomerHubStatusRoundSamplesSub2AdminLoginOnlyHub(t *testing.T) {
 		resetSupplyTestData(t, database)
 	}()
 
-	var logins atomic.Int32
 	var capacityReads atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch {
-		case request.Method == http.MethodPost && request.URL.Path == sub2AdminLoginPath:
-			if request.Header.Get("Authorization") != "" || request.Header.Get("x-api-key") != "" {
-				t.Errorf("Sub2 login inherited management authentication headers")
-			}
-			logins.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"access_token":"status-round-jwt"}`))
 		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
-			if request.Header.Get("Authorization") != "Bearer status-round-jwt" {
-				t.Errorf("capacity authorization=%q", request.Header.Get("Authorization"))
+			if request.Header.Get("Authorization") != "" {
+				t.Errorf("capacity request unexpectedly used Authorization=%q", request.Header.Get("Authorization"))
+			}
+			if request.Header.Get("x-api-key") != "status-round-admin-api-key" {
+				t.Errorf("capacity API key=%q", request.Header.Get("x-api-key"))
 			}
 			if request.URL.Query().Get("group") != "917" {
 				t.Errorf("capacity monitor group=%q", request.URL.Query().Get("group"))
@@ -395,18 +418,25 @@ func TestCustomerHubStatusRoundSamplesSub2AdminLoginOnlyHub(t *testing.T) {
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	repository := NewCustomerRepository(database)
-	owner := mustCreateCustomerHubStatusTestCustomer(t, repository, "status-round-admin-login", now)
+	owner := mustCreateCustomerHubStatusTestCustomer(t, repository, "status-round-admin-api-key", now)
+	if _, err := repository.UpsertHubConnection(ctx, owner, CustomerHubUpsertInput{
+		HubType: "sub2api", Label: "status-round-missing-api-key", BaseURL: server.URL,
+	}, now); !errors.Is(err, ErrCustomerHub) {
+		t.Fatalf("Sub2 Hub without admin API key error=%v, want ErrCustomerHub", err)
+	}
 	hub, err := repository.UpsertHubConnection(ctx, owner, CustomerHubUpsertInput{
-		HubType: "sub2api", Label: "status-round-admin-login", BaseURL: server.URL,
-		AdminEmail: "operator@example.test", AdminPassword: "test-admin-password", AccountConcurrency: 4,
+		HubType: "sub2api", Label: "status-round-admin-api-key", BaseURL: server.URL,
+		APIKey: "status-round-admin-api-key", AccountConcurrency: 4,
 	}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `
 		UPDATE customer_hub_connections
-		SET monitor_group_id=$1, monitor_group_name=$2
-		WHERE public_id=$3 AND organization_id=$4`, 917, "codexflow-monitor-status-round", hub.PublicID, owner.OrganizationID); err != nil {
+		SET monitor_group_id=$1, monitor_group_name=$2,
+		    admin_email='legacy@example.test', admin_password_cipher=$3
+		WHERE public_id=$4 AND organization_id=$5`,
+		917, "codexflow-monitor-status-round", []byte("legacy-password-cipher-must-not-be-read"), hub.PublicID, owner.OrganizationID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -416,9 +446,6 @@ func TestCustomerHubStatusRoundSamplesSub2AdminLoginOnlyHub(t *testing.T) {
 	}
 	if processed != 1 {
 		t.Fatalf("processed=%d want 1", processed)
-	}
-	if got := logins.Load(); got != 1 {
-		t.Fatalf("login calls=%d want 1", got)
 	}
 	if got := capacityReads.Load(); got != 1 {
 		t.Fatalf("capacity reads=%d want 1", got)

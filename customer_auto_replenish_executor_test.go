@@ -134,6 +134,110 @@ func TestCalculateAutoReplenishQuantityWatermarkUsesSchedulableNotTotal(t *testi
 	}
 }
 
+func TestCalculateAutoReplenishQuantityProjectedInterruptionRequiresZero(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishLimit: 20, ReplenishMinimum: 3,
+		ProjectedInterruptionEnabled: true,
+		ReplenishOnSchedule:          false,
+	}
+	quantity, reason := calculateAutoReplenishQuantity(settings, 0, now)
+	if quantity != 3 || reason != "projected_interruption" {
+		t.Fatalf("zero projected capacity = %d/%q, want 3/projected_interruption", quantity, reason)
+	}
+	quantity, reason = calculateAutoReplenishQuantity(settings, 1, now)
+	if quantity != 0 || reason != "projected_capacity_available" {
+		t.Fatalf("nonzero projected capacity = %d/%q, want 0/projected_capacity_available", quantity, reason)
+	}
+}
+
+func TestCalculateAutoReplenishQuantityUsesRealUtilizationOnly(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishLimit: 20, ReplenishMinimum: 4,
+		UtilizationTriggerEnabled:   true,
+		UtilizationThresholdPercent: 80,
+		ReplenishOnSchedule:         false,
+	}
+	quantity, reason := calculateAutoReplenishQuantityWithUtilization(settings, 8, now, nil)
+	if quantity != 0 || reason != "utilization_unavailable" {
+		t.Fatalf("missing utilization = %d/%q, want 0/utilization_unavailable", quantity, reason)
+	}
+	below := 79
+	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, 8, now, &below)
+	if quantity != 0 || reason != "utilization_below_threshold" {
+		t.Fatalf("below threshold = %d/%q, want 0/utilization_below_threshold", quantity, reason)
+	}
+	atThreshold := 80
+	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, 8, now, &atThreshold)
+	if quantity != 4 || reason != "utilization_threshold" {
+		t.Fatalf("threshold utilization = %d/%q, want 4/utilization_threshold", quantity, reason)
+	}
+}
+
+func TestCalculateAutoReplenishQuantityScheduleNotDueUsesNeutralReason(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	next := now.Add(time.Hour)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishLimit: 20, ReplenishOnSchedule: true,
+		ScheduleQuantity: 2, NextScheduleAt: &next,
+	}
+	quantity, reason := calculateAutoReplenishQuantity(settings, 8, now)
+	if quantity != 0 || reason != "schedule_not_due" {
+		t.Fatalf("not-due schedule = %d/%q, want 0/schedule_not_due", quantity, reason)
+	}
+}
+
+func TestNormalizeAutoReplenishSettingsKeepsIndependentTriggersIndependent(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", ReplenishLimit: 10, ReplenishMinimum: 2,
+		ProjectedInterruptionEnabled: true, InterruptionLeadMinutes: 15,
+		UtilizationThresholdPercent: 80, ForecastLeadMinutes: 30,
+		ReplenishOnSchedule: false, ScheduleIntervalMinutes: 60, ScheduleQuantity: 2,
+		PollIntervalSeconds: 60, ExecutionMode: "shadow", TargetWatermark: 5,
+		CooldownMinutes: 15, FreshWindowMinutes: 20,
+	}, now)
+	if err != nil {
+		t.Fatalf("independent projected trigger rejected: %v", err)
+	}
+	if saved.ReplenishOnSchedule {
+		t.Fatal("projected-only policy silently enabled the legacy schedule trigger")
+	}
+	if saved.TriggerMode == autoReplenishTriggerSchedule {
+		t.Fatalf("projected-only policy synthesized legacy schedule mode: %q", saved.TriggerMode)
+	}
+	if !saved.ProjectedInterruptionEnabled || saved.ReplenishMinimum != 2 {
+		t.Fatalf("independent values lost: projected=%v minimum=%d", saved.ProjectedInterruptionEnabled, saved.ReplenishMinimum)
+	}
+}
+
+func TestNormalizeAutoReplenishSettingsUtilizationOnlyDoesNotFallBackToSchedule(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", ReplenishLimit: 10, ReplenishMinimum: 2,
+		UtilizationTriggerEnabled: true, UtilizationThresholdPercent: 80,
+		ReplenishOnETA: false, ReplenishOnSchedule: false,
+		ForecastLeadMinutes: 30, InterruptionLeadMinutes: 10,
+		ScheduleIntervalMinutes: 60, ScheduleQuantity: 2, PollIntervalSeconds: 60,
+		ExecutionMode: "shadow", TargetWatermark: 5, CooldownMinutes: 15,
+		FreshWindowMinutes: 20,
+	}, now)
+	if err != nil {
+		t.Fatalf("utilization-only trigger rejected: %v", err)
+	}
+	if saved.ReplenishOnSchedule || saved.TriggerMode != "" {
+		t.Fatalf("utilization-only policy schedule=%v mode=%q, want false/empty", saved.ReplenishOnSchedule, saved.TriggerMode)
+	}
+}
+
+func TestDefaultAutoReplenishSettingsUseProjectedInterruption(t *testing.T) {
+	settings := defaultCustomerAutoReplenishSettings(time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC))
+	if !settings.ProjectedInterruptionEnabled || !settings.ReplenishOnETA || settings.ReplenishOnSchedule {
+		t.Fatalf("new default trigger state projected=%v eta=%v schedule=%v, want true/true/false", settings.ProjectedInterruptionEnabled, settings.ReplenishOnETA, settings.ReplenishOnSchedule)
+	}
+}
+
 func TestNormalizeAutoReplenishScheduleModeSkipsWatermarkGap(t *testing.T) {
 	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
 	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{

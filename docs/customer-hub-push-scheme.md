@@ -177,7 +177,7 @@ Body: multipart file = one auth-file JSON
 
 - [x] 表 `customer_hub_connections` + AES-GCM 密存  
 - [x] API 列表/保存/本地 validate；响应无 key  
-- [x] `POST /api/customer/pickup/orders/{id}/push` 入队 `customer_pickup_push_jobs` 后返回 202；worker 每波认领 100 座调用 import  
+- [x] `POST /api/customer/pickup/orders/{id}/push` 入队 `customer_pickup_push_jobs` 后返回 202；worker 每波认领 100 座调用 import
 - [x] Sub2API import adapter：`POST /api/v1/admin/accounts/import/codex-session` + `x-api-key` + `content/group_ids/concurrency/update_existing/confirm_mixed_channel_risk`  
 - [x] CPA import adapter：`POST /v0/management/auth-files` multipart `file` + `Authorization: Bearer` / `X-Management-Key`  
 - [x] Sub2API groups 读取接口与 UI 按钮接线  

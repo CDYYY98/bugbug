@@ -25,6 +25,7 @@ func TestMigration041BackfillsLegacyScheduleDebitForCancellation(t *testing.T) {
 	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 		t.Fatal(err)
 	}
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
@@ -230,6 +231,7 @@ func TestMigration041DoesNotReattachLegacyCycleAfterScheduleSettingsReset(t *tes
 			if _, err := repository.SaveAutoReplenishSettings(ctx, principal, settings, now); err != nil {
 				t.Fatal(err)
 			}
+			forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, now)
 			if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(time.Second), 50, hub.Client()); err != nil {
 				t.Fatal(err)
 			}
@@ -289,10 +291,13 @@ func TestMigration041DoesNotReattachLegacyCycleAfterScheduleSettingsReset(t *tes
 					saved.ScheduleCycleStartedAt, saved.ScheduleRemaining,
 				)
 			}
-			if saved.NextScheduleAt == nil || saved.NextScheduleAt.After(saved.UpdatedAt) {
+			interval := time.Duration(saved.ScheduleIntervalMinutes) * time.Minute
+			if saved.NextScheduleAt == nil || !saved.NextScheduleAt.After(saved.UpdatedAt) ||
+				saved.NextScheduleAt.Sub(saved.UpdatedAt) < interval-time.Second ||
+				saved.NextScheduleAt.Sub(saved.UpdatedAt) > interval+time.Second {
 				t.Fatalf(
-					"saved reset next_schedule/updated_at=%v/%s, want immediately due slot",
-					saved.NextScheduleAt, saved.UpdatedAt,
+					"saved reset next_schedule/updated_at=%v/%s, want one full %s interval",
+					saved.NextScheduleAt, saved.UpdatedAt, interval,
 				)
 			}
 			if saved.LastOrderID != orderPublicID || saved.LastTriggerReason != "settings_saved_live" {

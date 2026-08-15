@@ -7,17 +7,27 @@ import (
 )
 
 type AutoReplenishEvaluation struct {
-	OrganizationPublicID string    `json:"organization_id,omitempty"`
-	Enabled              bool      `json:"enabled"`
-	ProductCode          string    `json:"product_code"`
-	Available            int       `json:"available"`
-	LowWatermark         int       `json:"low_watermark"`
-	WouldTrigger         bool      `json:"would_trigger"`
-	SuggestedQuantity    int       `json:"suggested_quantity"`
-	Reason               string    `json:"reason"`
-	ExecutionMode        string    `json:"execution_mode"`
-	AvailableSource      string    `json:"available_source,omitempty"`
-	EvaluatedAt          time.Time `json:"evaluated_at"`
+	OrganizationPublicID string `json:"organization_id,omitempty"`
+	Enabled              bool   `json:"enabled"`
+	ProductCode          string `json:"product_code"`
+	// Available remains the backwards-compatible effective availability used
+	// by the decision. The three fields below expose its composition so a zero
+	// Hub count is never hidden behind an opaque “no refill needed” result.
+	Available               int       `json:"available"`
+	HubSchedulable          int       `json:"hub_schedulable"`
+	PendingPushBacklog      int       `json:"pending_push_backlog"`
+	EffectiveAvailable      int       `json:"effective_available"`
+	ProjectedSchedulable    *int      `json:"projected_schedulable,omitempty"`
+	LowWatermark            int       `json:"low_watermark"`
+	WouldTrigger            bool      `json:"would_trigger"`
+	SuggestedQuantity       int       `json:"suggested_quantity"`
+	Reason                  string    `json:"reason"`
+	ExecutionMode           string    `json:"execution_mode"`
+	ConfiguredExecutionMode string    `json:"configured_execution_mode,omitempty"`
+	AvailableSource         string    `json:"available_source,omitempty"`
+	UtilizationPercent      *int      `json:"utilization_percent,omitempty"`
+	UtilizationStatus       string    `json:"utilization_status,omitempty"`
+	EvaluatedAt             time.Time `json:"evaluated_at"`
 }
 
 // EvaluateAutoReplenishShadow decides whether a policy *would* fire.

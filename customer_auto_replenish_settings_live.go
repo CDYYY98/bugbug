@@ -17,6 +17,9 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 	settings := defaultCustomerAutoReplenishSettings(now)
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT settings.enabled, settings.product_code, settings.low_watermark, settings.replenish_limit,
+		       settings.replenish_minimum, settings.projected_interruption_enabled,
+		       settings.interruption_lead_minutes, settings.utilization_trigger_enabled,
+		       settings.utilization_threshold_percent,
 		       settings.replenish_on_eta, settings.forecast_lead_minutes,
 		       settings.replenish_on_schedule, settings.schedule_interval_minutes,
 		       settings.schedule_quantity, settings.poll_interval_seconds,
@@ -36,6 +39,9 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		LEFT JOIN customer_hub_connections hub ON hub.id = settings.hub_connection_id
 		WHERE settings.organization_id = $1`, principal.OrganizationID).Scan(
 		&settings.Enabled, &settings.ProductCode, &settings.LowWatermark, &settings.ReplenishLimit,
+		&settings.ReplenishMinimum, &settings.ProjectedInterruptionEnabled,
+		&settings.InterruptionLeadMinutes, &settings.UtilizationTriggerEnabled,
+		&settings.UtilizationThresholdPercent,
 		&settings.ReplenishOnETA, &settings.ForecastLeadMinutes,
 		&settings.ReplenishOnSchedule, &settings.ScheduleIntervalMinutes,
 		&settings.ScheduleQuantity, &settings.PollIntervalSeconds,
@@ -58,6 +64,11 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 	if err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("load auto replenish settings: %w", err)
 	}
+	// TriggerMode is not persisted. `settings` starts with the legacy default
+	// (schedule), so leave that transient default out of the derivation. If we
+	// did not clear it here, every persisted ETA/watermark row was read back as
+	// schedule and a subsequent save turned ETA off.
+	settings.TriggerMode = ""
 	settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
 	settings.ExecutionNote = autoReplenishExecutionNote(settings)
 	return settings, nil
@@ -101,11 +112,18 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 	settings.NextEvaluationAt = &evaluatedAt
 	var nextScheduleAt *time.Time
 	if settings.ReplenishOnSchedule {
-		nextScheduleAt = &evaluatedAt
+		// A newly enabled (or materially changed) schedule starts its first
+		// cycle after a complete configured interval. Independent projected or
+		// utilization triggers may still fire earlier; only the timed trigger
+		// waits for this slot.
+		dueAt := evaluatedAt.Add(time.Duration(settings.ScheduleIntervalMinutes) * time.Minute)
+		nextScheduleAt = &dueAt
 	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		INSERT INTO customer_auto_replenish_settings(
 			organization_id, enabled, product_code, low_watermark, replenish_limit,
+			replenish_minimum, projected_interruption_enabled, interruption_lead_minutes,
+			utilization_trigger_enabled, utilization_threshold_percent,
 			replenish_on_eta, forecast_lead_minutes, replenish_on_schedule,
 			schedule_interval_minutes, schedule_quantity, poll_interval_seconds,
 			policy_state, last_trigger_reason, last_evaluated_at, updated_at, version,
@@ -115,14 +133,19 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			delete_cpa_on_ttl, delete_cpa_ws_on_402,
 			next_schedule_at, schedule_cycle_started_at, schedule_remaining_quantity
 		) VALUES (
-			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,1,
-			$16,$17,$18,$19,$20,$21,$22,'',$23,$24,$25,$26,$27,$28,NULL,0
+			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,1,
+			$21,$22,$23,$24,$25,$26,$27,'',$28,$29,$30,$31,$32,$33,NULL,0
 		)
 		ON CONFLICT (organization_id) DO UPDATE SET
 			enabled = EXCLUDED.enabled,
 			product_code = EXCLUDED.product_code,
 			low_watermark = EXCLUDED.low_watermark,
 			replenish_limit = EXCLUDED.replenish_limit,
+			replenish_minimum = EXCLUDED.replenish_minimum,
+			projected_interruption_enabled = EXCLUDED.projected_interruption_enabled,
+			interruption_lead_minutes = EXCLUDED.interruption_lead_minutes,
+			utilization_trigger_enabled = EXCLUDED.utilization_trigger_enabled,
+			utilization_threshold_percent = EXCLUDED.utilization_threshold_percent,
 			replenish_on_eta = EXCLUDED.replenish_on_eta,
 			forecast_lead_minutes = EXCLUDED.forecast_lead_minutes,
 			replenish_on_schedule = EXCLUDED.replenish_on_schedule,
@@ -178,11 +201,15 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			updated_at = EXCLUDED.updated_at,
 			version = customer_auto_replenish_settings.version + 1`,
 		principal.OrganizationID, settings.Enabled, settings.ProductCode,
-		settings.LowWatermark, settings.ReplenishLimit, settings.ReplenishOnETA,
-		settings.ForecastLeadMinutes, settings.ReplenishOnSchedule,
-		settings.ScheduleIntervalMinutes, settings.ScheduleQuantity,
-		settings.PollIntervalSeconds, settings.PolicyState,
-		settings.LastTriggerReason, settings.LastEvaluatedAt, settings.UpdatedAt,
+		settings.LowWatermark, settings.ReplenishLimit,
+		settings.ReplenishMinimum, settings.ProjectedInterruptionEnabled,
+		settings.InterruptionLeadMinutes, settings.UtilizationTriggerEnabled,
+		settings.UtilizationThresholdPercent,
+		settings.ReplenishOnETA, settings.ForecastLeadMinutes,
+		settings.ReplenishOnSchedule, settings.ScheduleIntervalMinutes,
+		settings.ScheduleQuantity, settings.PollIntervalSeconds,
+		settings.PolicyState, settings.LastTriggerReason,
+		settings.LastEvaluatedAt, settings.UpdatedAt,
 		settings.ExecutionMode, hubConnectionID, settings.LivePush,
 		settings.TargetWatermark, settings.CooldownMinutes,
 		settings.MaxBudgetFen, settings.NextEvaluationAt,
@@ -202,8 +229,13 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	settings.ProductCode = strings.ToLower(strings.TrimSpace(input.ProductCode))
 	settings.LowWatermark = input.LowWatermark
 	settings.ReplenishLimit = input.ReplenishLimit
+	settings.ReplenishMinimum = input.ReplenishMinimum
 	settings.ReplenishOnETA = input.ReplenishOnETA
 	settings.ForecastLeadMinutes = input.ForecastLeadMinutes
+	settings.ProjectedInterruptionEnabled = input.ProjectedInterruptionEnabled
+	settings.InterruptionLeadMinutes = input.InterruptionLeadMinutes
+	settings.UtilizationTriggerEnabled = input.UtilizationTriggerEnabled
+	settings.UtilizationThresholdPercent = input.UtilizationThresholdPercent
 	settings.ReplenishOnSchedule = input.ReplenishOnSchedule
 	settings.ScheduleIntervalMinutes = input.ScheduleIntervalMinutes
 	settings.ScheduleQuantity = input.ScheduleQuantity
@@ -222,11 +254,30 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	settings.AutoRepushOnCredentialUpdate = input.AutoRepushOnCredentialUpdate
 	settings.DeleteCPAOnTTL = input.DeleteCPAOnTTL
 	settings.DeleteCPAWsOn402 = input.DeleteCPAWsOn402
-	settings.TriggerMode = input.TriggerMode
-	triggerMode := resolveAutoReplenishTriggerMode(settings)
-	applyAutoReplenishTriggerMode(&settings, triggerMode)
+	legacyTriggerMode := strings.ToLower(strings.TrimSpace(input.TriggerMode))
+	switch legacyTriggerMode {
+	case autoReplenishTriggerSchedule, autoReplenishTriggerWatermark, autoReplenishTriggerBoth:
+		// A legacy client explicitly selected one of the old exclusive modes.
+		// Honor it, while leaving the new independent trigger booleans intact.
+		applyAutoReplenishTriggerMode(&settings, legacyTriggerMode)
+	default:
+		// New clients do not send trigger_mode. Do not manufacture the old
+		// schedule default here: that would silently enable a timed trigger
+		// when a customer selected only projected interruption or utilization.
+		settings.TriggerMode = ""
+		settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
+	}
 	if settings.FreshWindowMinutes == 0 {
 		settings.FreshWindowMinutes = 20
+	}
+	if settings.ReplenishMinimum == 0 {
+		settings.ReplenishMinimum = 1
+	}
+	if settings.InterruptionLeadMinutes == 0 {
+		settings.InterruptionLeadMinutes = 10
+	}
+	if settings.UtilizationThresholdPercent == 0 {
+		settings.UtilizationThresholdPercent = 80
 	}
 	if settings.TargetWatermark == 0 {
 		settings.TargetWatermark = max(settings.LowWatermark+1, 5)
@@ -236,18 +287,25 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	}
 	// Schedule mode does not use watermarks; keep a valid stored pair so old
 	// readers and later mode switches do not trip hard validation.
-	if settings.TriggerMode == autoReplenishTriggerSchedule && settings.TargetWatermark <= settings.LowWatermark {
+	if settings.ReplenishOnSchedule && settings.TargetWatermark <= settings.LowWatermark {
 		settings.TargetWatermark = settings.LowWatermark + 1
 	}
-	if settings.TriggerMode == autoReplenishTriggerSchedule && settings.ScheduleQuantity > settings.ReplenishLimit {
+	if settings.ReplenishOnSchedule && settings.ScheduleQuantity > settings.ReplenishLimit {
 		settings.ReplenishLimit = settings.ScheduleQuantity
 	}
-	watermarkRequired := settings.TriggerMode == autoReplenishTriggerWatermark || settings.TriggerMode == autoReplenishTriggerBoth
+	// The projected-interruption trigger is not a low-watermark refill. It
+	// fires when the selected Hub has no schedulable OAuth at the configured
+	// safety horizon, so it does not require a target-watermark relationship.
+	watermarkRequired := !settings.ProjectedInterruptionEnabled && settings.ReplenishOnETA
 	if settings.LowWatermark < 0 || settings.LowWatermark > 999 ||
 		settings.ReplenishLimit < 1 || settings.ReplenishLimit > customerOrderQuantityMax ||
+		settings.ReplenishMinimum < 1 || settings.ReplenishMinimum > settings.ReplenishLimit ||
 		settings.ForecastLeadMinutes < 1 || settings.ForecastLeadMinutes > 1440 ||
+		settings.InterruptionLeadMinutes < 1 || settings.InterruptionLeadMinutes > 1440 ||
+		settings.UtilizationThresholdPercent < 1 || settings.UtilizationThresholdPercent > 100 ||
 		settings.ScheduleIntervalMinutes < 5 || settings.ScheduleIntervalMinutes > 10080 ||
 		settings.ScheduleQuantity < 1 || settings.ScheduleQuantity > customerOrderQuantityMax ||
+		(settings.ReplenishOnSchedule && settings.ScheduleQuantity < settings.ReplenishMinimum) ||
 		settings.PollIntervalSeconds < 5 || settings.PollIntervalSeconds > 3600 ||
 		settings.TargetWatermark < 1 || settings.TargetWatermark > customerWatermarkMax ||
 		(watermarkRequired && settings.TargetWatermark <= settings.LowWatermark) ||
@@ -257,7 +315,7 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 		(settings.ExecutionMode != "shadow" && settings.ExecutionMode != "live") {
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
-	if settings.Enabled && (settings.ProductCode == "" || (!settings.ReplenishOnETA && !settings.ReplenishOnSchedule)) {
+	if settings.Enabled && (settings.ProductCode == "" || (!settings.ProjectedInterruptionEnabled && !settings.UtilizationTriggerEnabled && !settings.ReplenishOnETA && !settings.ReplenishOnSchedule)) {
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
 	if settings.Enabled && settings.ExecutionMode == "live" {
@@ -270,13 +328,23 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 }
 
 func autoReplenishExecutionNote(settings CustomerAutoReplenishSettings) string {
-	modeHint := "定时触发：从开车时刻起按硬间隔补指定数量；到点释放未完成采购，已交付继续异步推送。"
-	switch settings.TriggerMode {
-	case autoReplenishTriggerWatermark:
-		modeHint = "水位补齐：可用账号跌破触发水位时补到目标水位。"
-	case autoReplenishTriggerBoth:
-		modeHint = "兼容模式：定时与水位条件均可触发。"
+	triggerHints := make([]string, 0, 3)
+	if settings.ProjectedInterruptionEnabled {
+		triggerHints = append(triggerHints, "预计供给中断触发：安全窗口内可调度 OAuth 归零时补货。")
+	} else if settings.ReplenishOnETA {
+		// Only pre-migration policies use the legacy watermark semantics.
+		triggerHints = append(triggerHints, "水位补齐：可用账号跌破触发水位时补到目标水位。")
 	}
+	if settings.UtilizationTriggerEnabled {
+		triggerHints = append(triggerHints, "并发利用率触发：Hub 返回的真实利用率达到阈值时补货。")
+	}
+	if settings.ReplenishOnSchedule {
+		triggerHints = append(triggerHints, "定时触发：从开车时刻起按硬间隔补指定数量；到点释放未完成采购，已交付继续异步推送。")
+	}
+	if len(triggerHints) == 0 {
+		triggerHints = append(triggerHints, "未配置自动补池触发条件。")
+	}
+	modeHint := strings.Join(triggerHints, " ")
 	if settings.ExecutionMode == "live" {
 		if settings.AutoRepushOnCredentialUpdate {
 			return modeHint + " 实时模式已启用：补池推送后，供货重授权会自动 Apply 最新令牌到已推 Hub 账号（高并发；Test 抽检异步）。"

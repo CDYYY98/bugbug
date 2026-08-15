@@ -439,15 +439,16 @@ func (repository *CustomerRepository) DownloadPickupArtifact(ctx context.Context
 }
 
 // loadPickupSub2Download builds a downloadable Sub2 payload for the customer
-// download API. Unlike the hub push loader it uses ReadCommitted, skips
-// push-item materialization, and only joins secret_refs needed to refresh
-// rotated credentials into the JSON artifact.
+// download API. It uses one repeatable-read snapshot so a concurrent delivery
+// wave cannot expose an old order count with new wave rows. It skips push-item
+// materialization and only joins secret_refs needed to refresh rotated
+// credentials into the JSON artifact.
 func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context, principal CustomerPrincipal, publicID string) (pickupSub2Delivery, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || repository.store == nil ||
 		principal.OrganizationID == "" || strings.TrimSpace(publicID) == "" {
 		return pickupSub2Delivery{}, ErrPickupNotFound
 	}
-	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	tx, err := repository.database.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return pickupSub2Delivery{}, fmt.Errorf("begin pickup download read: %w", err)
 	}

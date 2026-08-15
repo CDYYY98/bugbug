@@ -163,10 +163,13 @@ func (s *Server) customerHubStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{
-		"hubs":                    items,
-		"live_read_enabled":       customerHubLiveReadAllowed(),
-		"sample_interval_seconds": int(customerHubStatusPollInterval.Seconds()),
-		"stale_after_seconds":     int(customerHubStatusStaleAfter.Seconds()),
+		"hubs":                         items,
+		"live_read_enabled":            customerHubLiveReadAllowed(),
+		"sample_interval_seconds":      int(customerHubStatusWorkerTick.Seconds()),
+		"stale_after_seconds":          int(customerHubStatusStaleAfter(5).Seconds()),
+		"minimum_stale_after_seconds":  int(customerHubStatusStaleAfter(5).Seconds()),
+		"stale_after_interval_multiple": customerHubStatusStaleMultiplier,
+		"per_hub_interval":             true,
 	}, http.StatusOK)
 }
 

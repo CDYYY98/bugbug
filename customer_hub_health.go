@@ -37,8 +37,8 @@ var (
 
 // CustomerHubManagementError identifies a failure of the Hub management API
 // itself. In particular, an HTTP 401 here means the configured management
-// authentication was rejected (after the adapter's single Sub2 JWT refresh
-// retry); it must not be confused with a tested account returning 401.
+// API key was rejected; it must not be confused with a tested account
+// returning 401.
 type CustomerHubManagementError struct {
 	Operation  string
 	StatusCode int

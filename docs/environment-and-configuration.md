@@ -162,7 +162,7 @@ go run . -host 127.0.0.1 -port 8000
 
 ### 5.2 正式 Hub 状态读取
 
-客户控制台的 Hub 监控读取的是已绑定 Hub 的**正式在线采样**，不是本机文件快照。先确保数据库已应用 `047_customer_hub_status.sql`。若已设置 `CODEXFLOW_HUB_LIVE_PUSH=1`，状态读取会自动启用；只想读取而不启用推送时，显式设置：
+客户控制台的 Hub 监控读取的是已绑定 Hub 的**正式在线采样**，不是本机文件快照。先确保数据库已应用 Hub 状态迁移（至少包含 `047_customer_hub_status.sql` 与 `054_customer_hub_capacity_insights.sql`）。若已设置 `CODEXFLOW_HUB_LIVE_PUSH=1`，状态读取会自动启用；只想读取而不启用推送时，显式设置：
 
 ```text
 CODEXFLOW_HUB_LIVE_READ=1
@@ -172,16 +172,20 @@ CODEXFLOW_HUB_LIVE_READ=1
 
 #### 采样与展示语义
 
-- 启用读取后，服务启动时会先执行一轮采样，随后约每 60 秒检查到期的 Hub。多实例通过 PostgreSQL advisory lock 保证同一轮只由一个实例执行；单轮最多处理 50 个目标、最多 4 个并发，单个 Hub 请求最长 15 秒，整轮最长 45 秒。目标较多或 Hub 变慢时，剩余目标会留待后续轮次。
-- 仅已保存且配置了管理员 API Key 的 Hub 会被主动采样；Sub2 的所有管理请求固定使用 `x-api-key`，不使用管理员邮箱/密码登录或 JWT。`GET /api/customer/hub-status` 返回当前组织内各 Hub 的已保存样本；`customer_owner` 和 `customer_operator` 可调用 `POST /api/customer/hubs/{hub_id}/status/refresh` 立即更新单个 Hub，同一组织、同一 Hub 最多 4 次/分钟。
-- 样本中的“可调度账号数”来自 Hub 返回的聚合；“配置并发容量”仅为 `可调度账号数 × 已保存的每账号并发`，是配置推导值，**不是**实时占用并发。明确返回 `0` 才表示无可调度账号；没有可用样本时该值为空，不能当作 `0`。
-- `approximate=true` 或 `degraded` 表示上游只提供近似汇总。健康/降级样本超过 180 秒未更新会显示为 `stale`。OAuth 额度、消耗速率、实时并发占用和连续供给预测没有可靠数据源时必须显示“未提供”，不能填 `$0` 或伪造数值。
+- 启用读取后，服务启动时会先执行一轮采样。后台每 5 秒检查一次是否有 Hub 到达各自保存的 `monitor_interval_seconds`（最小 5 秒）；多实例通过 PostgreSQL advisory lock 保证同一轮只由一个实例执行。单轮最多处理 50 个目标、最多 4 个并发，单个 Hub 请求最长 15 秒，整轮最长 45 秒。目标较多或 Hub 变慢时，剩余目标会留待后续轮次。
+- 仅已保存且配置了管理员 API Key 的 Hub 会被主动采样；Sub2 的所有管理请求固定使用 `x-api-key`，不使用管理员邮箱/密码登录或 JWT。`GET /api/customer/hub-status` 返回当前组织内各 Hub 的已保存、脱敏样本；`customer_owner` 和 `customer_operator` 可调用 `POST /api/customer/hubs/{hub_id}/status/refresh` 立即更新单个 Hub，同一组织、同一 Hub 最多 4 次/分钟。
+- 页面主指标“正常可调度账号数”比 Hub 原生调度条件更严格：账号必须为 `active`、`schedulable=true`、当前未被限流/过载/临时不可调度，并且没有固定到期时间或 `expires_at` 尚未到期。`expires_at=null` 表示无固定到期，应计入；明确到期的账号即使 Hub 关闭了自动暂停、仍允许调度，也不计入主指标，而是以“已到期但 Hub 手动保留调度”聚合单独说明。非正常、临时不可用和有效期未知也分别聚合展示。
+- “配置并发容量”仅为 `正常可调度账号数 × 已保存的每账号并发`，是配置推导值，**不是**实时占用并发；明确返回 `0` 才表示无正常可调度账号，没有可用样本时该值为空，不能当作 `0`。自动补池的实际调度仍使用 Hub 原生可调度数，展示口径不会改变线上供货决策。
+- `approximate=true` 或 `degraded` 表示上游只提供近似汇总。健康/降级样本超过该 Hub 监控间隔的 3 倍未更新会显示为 `stale`（页面文案为“采样超时”），它不表示账号已过期。
+- Sub2 可额外返回保存监控分组、OpenAI 平台在**过去一小时滚动窗口**内的 `request_count_total` 与 `token_consumed`，并最多每 60 秒采样一次。它们是 Hub 已转发流量的计数和速率数据，**不是 OAuth 余额、OAuth 配额，也不能据此预测 OAuth 耗尽或剩余可用时长**。流量查询失败不影响容量样本；最后一次完整流量样本会保留，过期后应显示为未提供而不是填 `0`。
+- “预计连续供给”只根据正常可调度账号的可验证到期时间与自动补池低水位计算：有限且精确时给出达到低水位的时间；存在无固定到期账号时标记为开放期限；有效期未知、Hub 手动保留到期账号、近似样本或已低于水位时不作有限时间承诺。该指标不包含 OAuth 配额耗尽、后续自动补池成功或实时并发占用。
+- 组织选择多个 `live_push_enabled` Hub 时，概览不将账号或流量简单相加：只有全部选中目标均为新鲜、精确采样时，正常账号数和连续供给才按最弱目标显示；任一目标采样超时、近似或不可用时，概览明确显示数据不完整而不作组织级预测。流量仍按该最弱目标的独立窗口展示，避免把镜像目标的同一类流量重复累计。
 - 失败只暴露固定错误码，例如 `hub_not_configured`、`live_read_disabled`、`monitor_group_required`、`unauthorized`、`forbidden`、`not_found`、`rate_limited`、`timeout`、`protocol_error`、`configuration_error`、`hub_unavailable`；不返回上游响应正文或错误原文。关闭读取开关后，后台不会再向 Hub 发请求；已有样本保留，未采样的已配置 Hub 显示 `disabled` / `live_read_disabled`，手动刷新返回冲突。
 
 #### 权限、安全与无写入边界
 
 - 状态列表要求已登录的客户会话，并按组织隔离；普通组织成员只能读取本组织的脱敏状态。Hub 配置、校验、分组读取和手动状态刷新仅限 `customer_owner` / `customer_operator`。
-- 状态 API 和本地状态表只保留 Hub ID、类型、标签、状态、采样时间、可调度账号数、配置并发、推导容量、近似标记和固定错误码。不得返回或记录 Hub URL、API Key、密文、分组 ID/名称、账号/邮箱/workspace 明细或原始 Hub 响应。
+- 状态 API 和本地状态表只保留 Hub ID、类型、标签、状态、采样时间、正常可调度账号数、已过期/手动保留/非正常/临时不可用/有效期未知等聚合、配置并发、推导容量、供给期限标记、过去一小时流量聚合、近似标记和固定错误码。不得返回或记录 Hub URL、API Key、密文、分组 ID/名称、账号/邮箱/workspace 明细、单账号到期时间、OAuth 余额/配额或原始 Hub 响应。
 - 采样和手动刷新只对已保存 Hub 发送读取请求，绝不创建 Sub2 监控分组、修改 Hub 配置、导入/推送账号、创建订单或写入余额。Sub2 未保存监控分组时仅返回 `monitor_group_required`；不会为监控而创建该分组。采样结果会写入本服务 PostgreSQL 的脱敏状态表，这是本地持久化，不是对 Hub 的写入。
 
 集成测试：

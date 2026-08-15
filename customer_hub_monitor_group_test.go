@@ -392,8 +392,8 @@ func TestSnapshotSub2CapacityRequiresMonitorGroupFilter(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{
 				"items": []any{
-					map[string]any{"schedulable": true, "expires_at": future},
-					map[string]any{"schedulable": false, "expires_at": future},
+					map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": true, "expires_at": future},
+					map[string]any{"status": "active", "schedulable": false, "auto_pause_on_expired": true, "expires_at": future},
 				},
 				"total": 500,
 				"pages": 1,

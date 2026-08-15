@@ -18,15 +18,32 @@ import (
 func TestCustomerHubStatusJSONIsSanitized(t *testing.T) {
 	now := time.Date(2026, time.August, 15, 10, 30, 0, 0, time.UTC)
 	zero := int64(0)
+	usageRequests := int64(17)
+	usageTokens := int64(123456)
+	coverageUntil := now.Add(6 * time.Hour)
 	item := CustomerHubStatus{
 		HubID:                  "hub_public_status",
 		HubType:                "sub2api",
 		Label:                  "production hub",
+		LivePushEnabled:        true,
 		State:                  "healthy",
 		ObservedAt:             &now,
 		SchedulableAccounts:    &zero,
 		AccountConcurrency:     20,
 		ConfiguredCapacity:     &zero,
+		ExpiredAccounts:        1,
+		ExpiryOverrideAccounts: 2,
+		NonNormalAccounts:      3,
+		TemporarilyUnavailable: 4,
+		UnknownExpiryAccounts:  5,
+		ExpiringWithin24Hours:  6,
+		CoverageUntilAt:        &coverageUntil,
+		CoverageWatermark:      2,
+		UsageObservedAt:        &now,
+		UsageWindowStart:       &now,
+		UsageWindowEnd:         &coverageUntil,
+		UsageRequestCount:      &usageRequests,
+		UsageTokenConsumed:     &usageTokens,
 		Approximate:            false,
 		MonitorGroupConfigured: true,
 	}
@@ -40,9 +57,16 @@ func TestCustomerHubStatusJSONIsSanitized(t *testing.T) {
 		t.Fatal(err)
 	}
 	allowed := map[string]bool{
-		"hub_id": true, "hub_type": true, "label": true, "state": true,
+		"hub_id": true, "hub_type": true, "label": true, "live_push_enabled": true, "state": true,
 		"observed_at": true, "schedulable_accounts": true, "account_concurrency": true,
-		"configured_capacity": true, "monitor_interval_seconds": true, "approximate": true, "error_code": true,
+		"configured_capacity": true,
+		"expired_accounts":    true, "expiry_override_accounts": true, "non_normal_accounts": true,
+		"temporarily_unavailable_accounts": true, "unknown_expiry_accounts": true, "expiring_within_24_hours": true,
+		"coverage_until_at": true, "coverage_watermark": true, "coverage_horizon_open_ended": true,
+		"coverage_horizon_unknown": true, "coverage_below_watermark": true,
+		"usage_observed_at": true, "usage_window_start": true, "usage_window_end": true,
+		"usage_request_count": true, "usage_token_consumed": true,
+		"monitor_interval_seconds": true, "approximate": true, "error_code": true,
 		"monitor_group_configured": true,
 	}
 	for field := range fields {
@@ -66,6 +90,81 @@ func TestCustomerHubStatusJSONIsSanitized(t *testing.T) {
 	}
 }
 
+func TestCustomerHubCoverageFromExpiry(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	soon := now.Add(time.Hour)
+	later := now.Add(3 * time.Hour)
+
+	tests := []struct {
+		name      string
+		snapshot  CustomerHubCapacitySnapshot
+		watermark int
+		until     *time.Time
+		open      bool
+		unknown   bool
+		below     bool
+	}{
+		{
+			name:      "at low watermark is immediately below coverage",
+			snapshot:  CustomerHubCapacitySnapshot{NormalAvailable: 2, NormalExpiryTimes: []time.Time{soon, later}},
+			watermark: 2,
+			below:     true,
+		},
+		{
+			name: "uses chronological expiry and combines the same instant",
+			snapshot: CustomerHubCapacitySnapshot{
+				NormalAvailable:   3,
+				NormalExpiryTimes: []time.Time{later, soon, later},
+			},
+			watermark: 1,
+			until:     &later,
+		},
+		{
+			name: "non-expiring normal seat leaves coverage open ended",
+			snapshot: CustomerHubCapacitySnapshot{
+				NormalAvailable:           2,
+				NormalExpiryTimes:         []time.Time{soon},
+				NonExpiringNormalAccounts: 1,
+				SupplyHorizonOpenEnded:    true,
+			},
+			watermark: 0,
+			open:      true,
+		},
+		{
+			name: "unknown account expiry disables prediction",
+			snapshot: CustomerHubCapacitySnapshot{
+				NormalAvailable:      3,
+				NormalExpiryTimes:    []time.Time{soon, later, later},
+				SupplyHorizonUnknown: true,
+			},
+			watermark: 1,
+			unknown:   true,
+		},
+		{
+			name: "approximate parsing disables prediction",
+			snapshot: CustomerHubCapacitySnapshot{
+				NormalAvailable:   3,
+				NormalExpiryTimes: []time.Time{soon, later, later},
+				Approximate:       true,
+			},
+			watermark: 1,
+			unknown:   true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			until, open, unknown, below := customerHubCoverageFromExpiry(test.snapshot, test.watermark)
+			if (until == nil) != (test.until == nil) || (until != nil && !until.Equal(*test.until)) {
+				t.Fatalf("coverage until=%v, want %v", until, test.until)
+			}
+			if open != test.open || unknown != test.unknown || below != test.below {
+				t.Fatalf("coverage flags open=%v unknown=%v below=%v, want %v/%v/%v", open, unknown, below, test.open, test.unknown, test.below)
+			}
+		})
+	}
+}
+
 func TestCustomerHubStatusStaleAfterHonorsConfiguredMonitorInterval(t *testing.T) {
 	if got, want := customerHubStatusStaleAfter(5), 15*time.Second; got != want {
 		t.Fatalf("five-second monitor stale delay=%s want %s", got, want)
@@ -75,6 +174,20 @@ func TestCustomerHubStatusStaleAfterHonorsConfiguredMonitorInterval(t *testing.T
 	}
 	if got, want := customerHubStatusStaleAfter(0), 15*time.Second; got != want {
 		t.Fatalf("zero monitor interval must normalize to five seconds, got %s want %s", got, want)
+	}
+}
+
+func TestCustomerHubUsageDueHonorsPerHubOneMinuteReadLimit(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	if !customerHubUsageDue(nil, now) {
+		t.Fatal("first usage read must be due")
+	}
+	checked := now
+	if customerHubUsageDue(&checked, now.Add(customerHubUsageSampleInterval-time.Nanosecond)) {
+		t.Fatal("usage must not be read more often than once per minute")
+	}
+	if !customerHubUsageDue(&checked, now.Add(customerHubUsageSampleInterval)) {
+		t.Fatal("usage read must be due at the one-minute boundary")
 	}
 }
 
@@ -394,7 +507,10 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 		resetSupplyTestData(t, database)
 	}()
 
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	future := now.Add(24 * time.Hour).Unix()
 	var capacityReads atomic.Int32
+	var usageReads atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch {
 		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
@@ -409,14 +525,29 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 			}
 			capacityReads.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"data":{"items":[{"schedulable":true}],"total":1,"pages":1}}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"items": []any{map[string]any{
+					"status": "active", "schedulable": true, "auto_pause_on_expired": true, "expires_at": future,
+				}},
+				"total": 1, "pages": 1,
+			}})
+		case request.Method == http.MethodGet && request.URL.Path == sub2UsageOverviewPath:
+			if request.URL.Query().Get("group_id") != "917" || request.URL.Query().Get("time_range") != "1h" || request.URL.Query().Get("platform") != "openai" {
+				t.Errorf("usage query=%s", request.URL.RawQuery)
+			}
+			usageReads.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"request_count_total": 17,
+				"token_consumed":      123456,
+				"start_time":          now.Add(-time.Hour).Unix(),
+				"end_time":            now.Unix(),
+			}})
 		default:
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 		}
 	}))
 	defer server.Close()
 
-	now := time.Now().UTC().Truncate(time.Microsecond)
 	repository := NewCustomerRepository(database)
 	owner := mustCreateCustomerHubStatusTestCustomer(t, repository, "status-round-admin-api-key", now)
 	if _, err := repository.UpsertHubConnection(ctx, owner, CustomerHubUpsertInput{
@@ -450,13 +581,19 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 	if got := capacityReads.Load(); got != 1 {
 		t.Fatalf("capacity reads=%d want 1", got)
 	}
+	if got := usageReads.Load(); got != 1 {
+		t.Fatalf("usage reads=%d want 1", got)
+	}
 
 	items, err := repository.ListCustomerHubStatuses(ctx, owner, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(items) != 1 || items[0].State != "healthy" || items[0].SchedulableAccounts == nil || *items[0].SchedulableAccounts != 1 ||
-		items[0].ConfiguredCapacity == nil || *items[0].ConfiguredCapacity != 4 || items[0].ErrorCode != "" {
+		items[0].ConfiguredCapacity == nil || *items[0].ConfiguredCapacity != 4 ||
+		items[0].UsageRequestCount == nil || *items[0].UsageRequestCount != 17 ||
+		items[0].UsageTokenConsumed == nil || *items[0].UsageTokenConsumed != 123456 ||
+		items[0].ErrorCode != "" {
 		t.Fatalf("status items=%#v", items)
 	}
 }

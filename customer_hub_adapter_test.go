@@ -919,10 +919,10 @@ func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{
 				"items": []any{
-					map[string]any{"schedulable": true, "expires_at": future},
-					map[string]any{"schedulable": false, "expires_at": future},
-					map[string]any{"schedulable": true, "expires_at": past},
-					map[string]any{"schedulable": true},
+					map[string]any{"status": "active", "schedulable": true, "expires_at": future, "auto_pause_on_expired": true},
+					map[string]any{"status": "active", "schedulable": false, "expires_at": future, "auto_pause_on_expired": true},
+					map[string]any{"status": "active", "schedulable": true, "expires_at": past, "auto_pause_on_expired": true},
+					map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": true},
 				},
 				"total": 500,
 				"pages": 1,
@@ -943,6 +943,130 @@ func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
 	}
 	if !snapshot.Approximate {
 		t.Fatal("missing expiry should mark the snapshot approximate without inflating available")
+	}
+}
+
+func TestParseSub2CapacityBreakdownSeparatesNormalExpiredAndBlockedAccounts(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	soon := now.Add(10 * time.Hour)
+	later := now.Add(48 * time.Hour)
+	past := now.Add(-time.Hour)
+	blockedUntil := now.Add(5 * time.Minute)
+	body, err := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"total": 9,
+			"pages": 1,
+			"items": []any{
+				// An old diagnostic alone must not remove an otherwise active seat.
+				map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": true, "expires_at": later.Unix(), "error_message": "previous refresh error"},
+				map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": true, "expires_at": soon.Unix()},
+				// A Hub may be configured to keep expired seats schedulable. It is
+				// native capacity, but must not be presented as a normal customer seat.
+				map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": false, "expires_at": past.Unix()},
+				map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": true, "expires_at": past.Unix()},
+				map[string]any{"status": "inactive", "schedulable": true, "auto_pause_on_expired": true, "expires_at": later.Unix()},
+				map[string]any{"status": "active", "schedulable": false, "auto_pause_on_expired": true, "expires_at": later.Unix()},
+				map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": true, "expires_at": later.Unix(), "rate_limit_reset_at": blockedUntil.Unix()},
+				map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": true, "expires_at": nil},
+				map[string]any{"status": "active", "schedulable": true, "auto_pause_on_expired": true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	breakdown, err := parseSub2CapacityBreakdown(body, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if breakdown.Available != 4 {
+		t.Fatalf("native available=%d, want 4 (including one manually retained expired seat)", breakdown.Available)
+	}
+	if breakdown.NormalAvailable != 3 {
+		t.Fatalf("normal available=%d, want 3; expired retained seat must be excluded", breakdown.NormalAvailable)
+	}
+	if breakdown.ExpiredAccounts != 1 || breakdown.ExpiryOverrideAccounts != 1 {
+		t.Fatalf("expiry accounting expired=%d override=%d, want 1/1", breakdown.ExpiredAccounts, breakdown.ExpiryOverrideAccounts)
+	}
+	if breakdown.NonNormalAccounts != 2 || breakdown.TemporarilyUnavailable != 1 {
+		t.Fatalf("non-normal=%d temporary=%d, want 2/1", breakdown.NonNormalAccounts, breakdown.TemporarilyUnavailable)
+	}
+	if breakdown.UnknownExpiryAccounts != 1 || breakdown.ExpiringWithin24Hours != 1 {
+		t.Fatalf("unknown expiry=%d expiring within 24h=%d, want 1/1", breakdown.UnknownExpiryAccounts, breakdown.ExpiringWithin24Hours)
+	}
+	if breakdown.Exact {
+		t.Fatal("missing explicit expires_at must make the breakdown approximate")
+	}
+	if !breakdown.SupplyHorizonOpenEnded || !breakdown.SupplyHorizonUnknown {
+		t.Fatalf("supply horizon open_ended=%v unknown=%v, want both true", breakdown.SupplyHorizonOpenEnded, breakdown.SupplyHorizonUnknown)
+	}
+	if breakdown.NextExpiryAt == nil || !breakdown.NextExpiryAt.Equal(soon) {
+		t.Fatalf("next expiry=%v, want %s", breakdown.NextExpiryAt, soon)
+	}
+	if breakdown.SupplyUntilAt == nil || !breakdown.SupplyUntilAt.Equal(later) {
+		t.Fatalf("supply until=%v, want %s", breakdown.SupplyUntilAt, later)
+	}
+	if len(breakdown.NormalExpiryTimes) != 2 || breakdown.NonExpiringNormalAccounts != 1 {
+		t.Fatalf("normal expiry inventory=%v non-expiring=%d, want two dated plus one open-ended", breakdown.NormalExpiryTimes, breakdown.NonExpiringNormalAccounts)
+	}
+}
+
+func TestSub2HTTPAdapterSnapshotUsageRequestsSavedGroupAndParsesOneHourOverview(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 15, 12, 30, 0, 0, time.UTC)
+	windowStart := now.Add(-customerHubUsageWindow)
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != sub2UsageOverviewPath {
+			t.Fatalf("unexpected usage request %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.URL.Query().Get("time_range"); got != "1h" {
+			t.Fatalf("time_range=%q, want 1h", got)
+		}
+		if got := r.URL.Query().Get("platform"); got != "openai" {
+			t.Fatalf("platform=%q, want openai", got)
+		}
+		if got := r.URL.Query().Get("group_id"); got != "12" {
+			t.Fatalf("group_id=%q, want saved monitor group 12", got)
+		}
+		if got := r.Header.Get("x-api-key"); got != "sub2-usage-secret" {
+			t.Fatalf("x-api-key=%q", got)
+		}
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Fatalf("unexpected Authorization header=%q", got)
+		}
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{
+				"request_count_total": "17",
+				"token_consumed":      123456,
+				"start_time":          windowStart.Unix(),
+				"end_time":            now.Unix(),
+			},
+		})
+	}))
+	defer server.Close()
+
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_usage", BaseURL: server.URL, APIKey: "sub2-usage-secret", MonitorGroupID: 12,
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := adapter.SnapshotUsage(t.Context(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("usage calls=%d, want one", calls.Load())
+	}
+	if snapshot.RequestCount != 17 || snapshot.TokenConsumed != 123456 {
+		t.Fatalf("usage snapshot=%#v, want request_count=17 token_consumed=123456", snapshot)
+	}
+	if !snapshot.ObservedAt.Equal(now) || !snapshot.WindowStart.Equal(windowStart) || !snapshot.WindowEnd.Equal(now) {
+		t.Fatalf("usage timestamps=%#v, want observed=%s window=%s..%s", snapshot, now, windowStart, now)
 	}
 }
 

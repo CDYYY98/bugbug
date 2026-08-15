@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -313,6 +314,44 @@ func customerHubForecastThreshold(settings CustomerAutoReplenishSettings) int {
 	return max(settings.LowWatermark, 0)
 }
 
+// customerHubSupplyPolicySettingsForTarget keeps the status projection and the
+// live worker aligned when an organization has several Hub connections. A
+// policy is only meaningful for a Hub selected as an auto-push target; an
+// unselected Hub must not inherit the organization's trigger switches.
+func customerHubSupplyPolicySettingsForTarget(settings CustomerAutoReplenishSettings, hubID string) CustomerAutoReplenishSettings {
+	hubID = strings.TrimSpace(hubID)
+	selected := false
+	for _, targetID := range settings.TargetHubIDs {
+		if strings.TrimSpace(targetID) == hubID && hubID != "" {
+			selected = true
+			break
+		}
+	}
+	if !selected && len(settings.TargetHubIDs) == 0 && strings.TrimSpace(settings.HubID) == hubID && hubID != "" {
+		selected = true
+	}
+	if !selected {
+		settings.Enabled = false
+	}
+	return settings
+}
+
+// customerHubCapacityDataIncomplete identifies a snapshot that must not drive
+// an account-count purchase. Sub2 responses with missing expiry/schedulable
+// fields are represented as an unknown supply forecast. CPA uses an explicit
+// unsupported forecast but still exposes a native count, so it remains usable
+// for its non-ETA capacity policy.
+func customerHubCapacityDataIncomplete(snapshot CustomerHubCapacitySnapshot) bool {
+	if snapshot.UnknownExpiryAccounts > 0 {
+		return true
+	}
+	return snapshot.SupplyForecast != nil && snapshot.SupplyForecast.State == "unknown"
+}
+
+func customerHubCapacityRequiredForPolicy(settings CustomerAutoReplenishSettings) bool {
+	return settings.ProjectedInterruptionEnabled || (!settings.ProjectedInterruptionEnabled && settings.ReplenishOnETA)
+}
+
 // customerHubForecastDecision is shared by preview and the live worker. It
 // fails closed when the expiry curve is incomplete: only an exact ready curve
 // can replace the current normal-account count with its lead-time projection.
@@ -378,6 +417,18 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 		forecast.LowWatermark = &low
 		forecast.TargetWatermark = &target
 		forecast.PushBacklog = &queued
+		if forecast.State == "unknown" {
+			// Unknown expiry/schedulable data must not be interpreted as zero
+			// capacity. Keep the raw curve visible, but fail closed for the
+			// account-count purchase decision.
+			zero := 0
+			wouldTrigger := false
+			forecast.EffectiveAvailable = nil
+			forecast.WouldTrigger = &wouldTrigger
+			forecast.SuggestedQuantity = &zero
+			forecast.PolicyReason = "hub_capacity_approximate"
+			return rawAvailable, 0, forecast.PolicyReason
+		}
 		for index := range forecast.Points {
 			effective := forecast.Points[index].SchedulableAccounts + queued
 			forecast.Points[index].EffectiveAvailable = &effective

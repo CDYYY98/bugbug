@@ -83,6 +83,25 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2CapacityForStatus(ctx context
 	return adapter.snapshotSub2CapacityWithTrend(ctx, now, forecastLead, false, includeTrend)
 }
 
+// snapshotSub2CapacityForWorker is the live-worker counterpart to the
+// read-only status sampler. It may bootstrap and persist the dedicated monitor
+// group for legacy Hub connections, then keeps the optional usage trend
+// non-fatal just like the status path.
+func (adapter *CustomerHubHTTPAdapter) snapshotSub2CapacityForWorker(ctx context.Context, now time.Time, forecastLead time.Duration, includeTrend bool) (CustomerHubCapacitySnapshot, error) {
+	if adapter == nil {
+		return CustomerHubCapacitySnapshot{}, errors.New("hub adapter is nil")
+	}
+	if adapter.config.HubType != "sub2api" {
+		return adapter.SnapshotCapacity(ctx, now, forecastLead)
+	}
+	if adapter.config.MonitorGroupID <= 0 {
+		if _, err := adapter.EnsureMonitorGroup(ctx); err != nil {
+			return CustomerHubCapacitySnapshot{}, err
+		}
+	}
+	return adapter.snapshotSub2CapacityWithTrend(ctx, now, forecastLead, false, includeTrend)
+}
+
 func (adapter *CustomerHubHTTPAdapter) snapshotSub2CapacityWithTrend(ctx context.Context, now time.Time, forecastLead time.Duration, trendRequired, includeTrend bool) (CustomerHubCapacitySnapshot, error) {
 	if adapter == nil {
 		return CustomerHubCapacitySnapshot{}, errors.New("hub adapter is nil")

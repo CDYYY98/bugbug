@@ -76,6 +76,7 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 	}
 	t.Setenv("CODEXFLOW_RETAIL_401_RECOVERY", "1")
 	t.Setenv("CODEXFLOW_MASTER_KEY", fmt.Sprintf("%064x", 0))
+	t.Setenv("CODEXFLOW_CHATGPT_BASE_URL", "http://127.0.0.1:1")
 	ctx := context.Background()
 	database, err := OpenSupplyPostgres(ctx, databaseURL)
 	if err != nil {

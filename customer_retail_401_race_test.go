@@ -169,7 +169,7 @@ func TestRetail401RaceMatrix(t *testing.T) {
 		}
 		_, err := repository.RefreshPickupOrderAftercare(ctx, CustomerPrincipal{
 			OrganizationID: orgID, UserID: userID, Email: userEmail,
-		}, publicID, now.Add(8*time.Second), http.DefaultClient, nil)
+		}, publicID, now.Add(8*time.Second), &http.Client{Timeout: 2 * time.Second}, nil)
 		if err != ErrRetail401RepairInProgress {
 			t.Fatalf("C10 err=%v", err)
 		}

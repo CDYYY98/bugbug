@@ -1093,6 +1093,16 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(8*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
+	// Same-round drain imports the live seat; the next tick closes the run.
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1 AND completed_at IS NULL`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(9*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.pool.QueryRow(ctx, `
 		SELECT state, completed_at
 		FROM customer_auto_replenish_runs
@@ -1124,7 +1134,7 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 	if deadState != "cancelled" || liveState != "succeeded" || hub.imports.Load() != 1 {
 		t.Fatalf("push states dead=%q live=%q imports=%d, want cancelled/succeeded/1", deadState, liveState, hub.imports.Load())
 	}
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(9*time.Second), 50, hub.Client()); err != nil {
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(10*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
 	if hub.imports.Load() != 1 {

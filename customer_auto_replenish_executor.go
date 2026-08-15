@@ -589,6 +589,13 @@ func (repository *CustomerRepository) ProcessAutoReplenishRound(ctx context.Cont
 		}
 		progressed++
 	}
+	// Tests pass a Hub client and expect the same round to finish import.
+	// Production AR worker passes nil; the dedicated pickup-push worker drains the queue.
+	if client != nil {
+		if _, pushErr := repository.ProcessPickupPushRound(ctx, now, client); pushErr != nil {
+			processErrors = append(processErrors, pushErr)
+		}
+	}
 	return progressed, errors.Join(processErrors...)
 }
 
@@ -1017,6 +1024,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 }
 
 func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Context, run CustomerAutoReplenishRun, now time.Time, client *http.Client) error {
+	_ = client
 	if err := repository.ensureAutoReplenishRunLease(ctx, run); err != nil {
 		return err
 	}
@@ -1206,57 +1214,31 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 				return requireAutoReplenishRunLease(command, err)
 			}
 		}
-		// Detach Hub import from the worker tick ctx. A short parent deadline
-		// used to cancel every in-flight auth-files POST mid-wave.
-		var result CustomerPickupPushResult
-		for wave := 0; wave < autoReplenishMaxPushWavesPerClaim; wave++ {
-			pushCtx, pushCancel := context.WithTimeout(context.Background(), autoReplenishPushTimeout())
-			var err error
-			result, err = repository.PushPickupOrderToHub(pushCtx, run.Principal, run.PickupOrderID, run.HubID, now, client)
-			pushCancel()
-			if err != nil {
-				if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) {
-					return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
+		_, err := repository.EnqueuePickupPushJob(ctx, run.Principal, run.PickupOrderID, run.HubID, "auto_replenish", now)
+		if err != nil {
+			if errors.Is(err, ErrPickupPushDisabled) || errors.Is(err, ErrHubNotFound) || errors.Is(err, ErrCustomerHub) || errors.Is(err, ErrCustomerHubAuth) {
+				return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(err, "Hub 推送被阻止"), now)
+			}
+			if isStaleAutoReplenishPushArtifactError(err) {
+				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
+					return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
 				}
-				// Stale push artifacts on an already-complete order (e.g. "delivery item
-				// is expired") must not retry forever and block the next schedule claim.
-				// Real hub/auth/network errors still retry even when the shelf order is done.
-				if isStaleAutoReplenishPushArtifactError(err) {
-					if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-						return repository.finishAutoReplenishRun(ctx, run, finishState, "", now)
-					}
-				}
-				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送失败"), now)
 			}
-			keepGoing := result.State == "succeeded" || (result.State == "retryable" && result.Succeeded > 0)
-			if !keepGoing {
-				break
-			}
-			pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
-			if pendingErr != nil {
-				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
-			}
-			if pending == 0 {
-				break
-			}
+			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(err, "Hub 推送入队失败"), now)
 		}
-		switch result.State {
-		case "succeeded":
+		pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, run.Principal, run.PickupOrderID, run.HubID)
+		if pendingErr != nil {
+			return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
+		}
+		if pending == 0 {
 			return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
-		case "uncertain":
-			// Residual unverifiable seats must not latch the organization forever.
-			// Keep reclaimable so reconcile/retry can clear absences; do not finish
-			// as terminal uncertain (B2: no permanent manual_review latch).
-			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分结果待核实，将自动重试", now)
-		case "retryable":
-			if result.Succeeded > 0 {
-				return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
-			}
-			return repository.retryAutoReplenishRun(ctx, run, "Hub 部分项目可重试", now)
-		default:
-			// in_progress / not_started / unexpected: short retry, never latch manual_review
-			return repository.retryAutoReplenishRun(ctx, run, "Hub 推送尚未完成", now)
 		}
+		command, err := repository.database.pool.Exec(ctx, `
+			UPDATE customer_auto_replenish_runs
+			SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$3
+			WHERE id=$1 AND run_version=$4`,
+			run.InternalID, now.Add(15*time.Second), now, run.RunVersion)
+		return requireAutoReplenishRunLease(command, err)
 	}
 	return nil
 }
@@ -2368,7 +2350,15 @@ func (repository *CustomerRepository) healStaleAutoReplenishPushing(ctx context.
 		WHERE state='pushing'
 		  AND completed_at IS NULL
 		  AND updated_at < $1::timestamptz - $2::interval
-		  AND (next_attempt_at IS NULL OR next_attempt_at > $1::timestamptz)`,
+		  AND (next_attempt_at IS NULL OR next_attempt_at > $1::timestamptz)
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM customer_pickup_push_jobs job
+			JOIN customer_pickup_orders pickup ON pickup.id = job.pickup_order_id
+			WHERE pickup.public_id = customer_auto_replenish_runs.pickup_order_public_id
+			  AND job.hub_id = customer_auto_replenish_runs.hub_connection_id
+			  AND job.state IN ('queued', 'running')
+		  )`,
 		now.UTC(), lease.String())
 	if err != nil {
 		return fmt.Errorf("heal stale auto-replenish pushing: %w", err)

@@ -125,7 +125,7 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 | `POST` | `/api/customer/pickup/orders/{id}/cancel` | `200` | 释放未捕获 hold |
 | `GET` | `/api/customer/pickup/orders/{id}/download?format=sub2` | `200` | 下载标准 Sub2 JSON；省略 `format` 时默认 Sub2 |
 | `GET` | `/api/customer/pickup/orders/{id}/download?format=cpa` | `200` | 下载 CPA ZIP：`manifest.json` + `accounts/item-NNNN.json` |
-| `POST` | `/api/customer/pickup/orders/{id}/push` | `200` | 请求体 `{"hub_id":"…"}`；手动/自动订单均可按指定 Hub 推送 Sub2 或 CPA |
+| `POST` | `/api/customer/pickup/orders/{id}/push` | `202` | 请求体 `{"hub_id":"…"}`；入队后立即返回，后台按 100 座一波导入。轮询 `GET /orders/{id}` 的 `hub_push_summaries` |
 | `GET` | `/api/customer/ledger` | `200` | `{"entries":[...]}` |
 
 **创建请求**

@@ -24,6 +24,26 @@ func TestHubMonitorGroupMigrationContract(t *testing.T) {
 	}
 }
 
+func TestCustomerPickupPushJobsMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/049_customer_pickup_push_jobs.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"CREATE TABLE IF NOT EXISTS customer_pickup_push_jobs",
+		"customer_pickup_push_jobs_order_hub_uq",
+		"customer_pickup_push_jobs_due_idx",
+		"customer_pickup_push_jobs_hub_idx",
+		"last_auth_status",
+		"'auto_replenish'",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 049 missing %q", required)
+		}
+	}
+}
+
 func TestSub2AccountBindingMigrationContract(t *testing.T) {
 	payload, err := os.ReadFile("migrations/048_sub2_account_binding.sql")
 	if err != nil {
@@ -68,6 +88,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"046_agent_uid_site_admin.sql",
 		"047_customer_hub_status.sql",
 		"048_sub2_account_binding.sql",
+		"049_customer_pickup_push_jobs.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

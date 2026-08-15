@@ -255,8 +255,25 @@ func TestAutoReplenishPersistContextSurvivesCancel(t *testing.T) {
 	}
 }
 
+func TestAutoReplenishPushingEnqueuesInsteadOfCallingHub(t *testing.T) {
+	payload, err := os.ReadFile("customer_auto_replenish_executor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(payload)
+	if !strings.Contains(text, `EnqueuePickupPushJob(ctx, run.Principal, run.PickupOrderID, run.HubID, "auto_replenish", now)`) {
+		t.Fatal("AR pushing must enqueue a pickup push job")
+	}
+	if strings.Contains(text, "PushPickupOrderToHub(") {
+		t.Fatal("AR tick must not call Hub import inline")
+	}
+	if !strings.Contains(text, "if client != nil") || !strings.Contains(text, "ProcessPickupPushRound") {
+		t.Fatal("production AR worker must leave queue drain to the pickup-push worker")
+	}
+}
+
 func TestAutoReplenishCaughtUpSkipsHeavyPush(t *testing.T) {
-	// Decision matrix used by pushing/retryable/blocked_hub before PushPickupOrderToHub.
+	// Decision matrix used by pushing/retryable/blocked_hub before enqueue.
 	cases := []struct {
 		name    string
 		pending int

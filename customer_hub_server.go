@@ -111,7 +111,7 @@ func (s *Server) customerValidateHub(w http.ResponseWriter, r *http.Request) {
 	if item.LastValidationStatus == "invalid" {
 		status = http.StatusBadRequest
 	} else if item.LastValidationStatus == "uncertain" {
-		status = http.StatusBadGateway
+		status = http.StatusServiceUnavailable
 	}
 	writeJSON(w, item, status)
 }
@@ -138,11 +138,17 @@ func (s *Server) customerHubGroups(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("无法读取 Hub 分组"), http.StatusServiceUnavailable)
 		return
 	}
-	status := http.StatusOK
-	if !probe.OK && probe.Status != "not_applicable" {
-		status = http.StatusBadGateway
+	writeJSON(w, probe, customerHubProbeHTTPStatus(probe))
+}
+
+func customerHubProbeHTTPStatus(probe CustomerHubProbeResult) int {
+	if probe.OK || probe.Status == "not_applicable" {
+		return http.StatusOK
 	}
-	writeJSON(w, probe, status)
+	if probe.StatusCode == http.StatusUnauthorized || probe.StatusCode == http.StatusForbidden {
+		return http.StatusBadRequest
+	}
+	return http.StatusServiceUnavailable
 }
 
 func (s *Server) customerHubStatus(w http.ResponseWriter, r *http.Request) {

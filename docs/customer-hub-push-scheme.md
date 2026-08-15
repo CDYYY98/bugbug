@@ -177,6 +177,7 @@ Body: multipart file = one auth-file JSON
 
 - [x] 表 `customer_hub_connections` + AES-GCM 密存  
 - [x] API 列表/保存/本地 validate；响应无 key  
+- [x] `POST /api/customer/pickup/orders/{id}/push` 入队 `customer_pickup_push_jobs` 后返回 202；worker 每波认领 100 座调用 import  
 - [x] Sub2API import adapter：`POST /api/v1/admin/accounts/import/codex-session` + `x-api-key` + `content/group_ids/concurrency/update_existing/confirm_mixed_channel_risk`  
 - [x] CPA import adapter：`POST /v0/management/auth-files` multipart `file` + `Authorization: Bearer` / `X-Management-Key`  
 - [x] Sub2API groups 读取接口与 UI 按钮接线  
@@ -192,6 +193,9 @@ Body: multipart file = one auth-file JSON
 CODEXFLOW_HUB_LIVE_PUSH=1
 
 # Hub 推送吞吐（导入 + 凭据重推共用）
+# CODEXFLOW_HUB_PUSH_CLAIM_LIMIT=100               # 每波认领座位数
+# CODEXFLOW_HUB_IMPORT_HTTP_TIMEOUT=60s            # 导入 POST
+# CODEXFLOW_HUB_GROUPS_HTTP_TIMEOUT=5s             # 门户 /groups 与 validate
 # CODEXFLOW_HUB_CREDENTIAL_REPUSH_CONCURRENCY=32   # 8–64；每 Hub worker
 # CODEXFLOW_HUB_ACTIVE_WEIGHT=32                   # 每 Hub in-flight 槽
 # CODEXFLOW_HUB_GLOBAL_ACTIVE_WEIGHT=160           # 全进程 in-flight 天花板

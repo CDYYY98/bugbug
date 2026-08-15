@@ -26,6 +26,17 @@ func (s *Server) runShadowAutoReplenishWorker() {
 		if _, err := s.workers().ProcessAutoReplenishRound(ctx, now, 50, nil); err != nil {
 			log.Printf("live auto-replenish execute: %v", err)
 		}
+		// Proxy failover is deliberately a separate bounded queue. It repairs
+		// already-imported accounts whose primary route died without changing the
+		// customer's saved proxy setting or blocking the normal replenishment FSM.
+		failoverRepository := s.workers()
+		if failoverRepository != nil {
+			failoverCtx, failoverCancel := context.WithTimeout(s.workerContext, 45*time.Second)
+			if _, err := failoverRepository.ProcessSub2ProxyFailoverRound(failoverCtx, now, 2, nil); err != nil {
+				log.Printf("Sub2 proxy failover: %v", err)
+			}
+			failoverCancel()
+		}
 		if lastShadow.IsZero() || now.Sub(lastShadow) >= time.Minute {
 			items, err := s.workers().EvaluateAllAutoReplenishShadow(ctx, now, 50)
 			if err != nil {

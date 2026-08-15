@@ -810,10 +810,10 @@ func normalizeCustomerHubImportModels(models []string) ([]string, error) {
 // BuildSub2ImportPayload returns the default Sub2 import shape. New callers
 // should use BuildSub2ImportPayloadWithHubSettings so the persisted Hub import
 // settings are passed through to the target account.
-func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, concurrency, priority int, updateExisting bool) map[string]any {
+func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, concurrency, priority int, updateExisting bool, proxyIDs ...*int64) map[string]any {
 	return BuildSub2ImportPayloadWithHubSettings(
 		contentJSON, name, groupIDs, concurrency, priority, updateExisting,
-		defaultCustomerHubAccountLoadFactor, nil, false,
+		defaultCustomerHubAccountLoadFactor, nil, false, proxyIDs...,
 	)
 }
 
@@ -826,7 +826,7 @@ func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, con
 // openai_passthrough inside extra. Sending these documented fields makes the
 // customer-facing Hub controls affect each imported account rather than only
 // living in our database.
-func BuildSub2ImportPayloadWithHubSettings(contentJSON string, name string, groupIDs []int, concurrency, priority int, updateExisting bool, loadFactor int, importModels []string, openAIPassthrough bool) map[string]any {
+func BuildSub2ImportPayloadWithHubSettings(contentJSON string, name string, groupIDs []int, concurrency, priority int, updateExisting bool, loadFactor int, importModels []string, openAIPassthrough bool, proxyIDs ...*int64) map[string]any {
 	if concurrency < 1 {
 		concurrency = 20
 	}
@@ -841,7 +841,7 @@ func BuildSub2ImportPayloadWithHubSettings(contentJSON string, name string, grou
 			modelMapping[model] = model
 		}
 	}
-	return map[string]any{
+	payload := map[string]any{
 		"content":     contentJSON,
 		"name":        name,
 		"group_ids":   groupIDs,
@@ -858,4 +858,8 @@ func BuildSub2ImportPayloadWithHubSettings(contentJSON string, name string, grou
 		"update_existing":            updateExisting,
 		"confirm_mixed_channel_risk": true,
 	}
+	if len(proxyIDs) > 0 && proxyIDs[0] != nil && *proxyIDs[0] > 0 {
+		payload["proxy_id"] = *proxyIDs[0]
+	}
+	return payload
 }

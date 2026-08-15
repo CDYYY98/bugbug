@@ -64,6 +64,11 @@ type customerSettingsRequest struct {
 	AutoRepushOnCredentialUpdate *bool   `json:"auto_repush_on_credential_update"`
 	DeleteCPAOnTTL               *bool   `json:"delete_cpa_on_ttl"`
 	DeleteCPAWsOn402             *bool   `json:"delete_cpa_ws_on_402"`
+	Sub2ProxyMode                *string `json:"sub2_proxy_mode"`
+	Sub2ProxyID                  *int64  `json:"sub2_proxy_id"`
+	Sub2ProxyName                *string `json:"sub2_proxy_name"`
+	Sub2ProxyURL                 *string `json:"sub2_proxy_url"`
+	Sub2ProxyFingerprint         *string `json:"sub2_proxy_fingerprint"`
 	TriggerMode                  *string `json:"trigger_mode"`
 }
 
@@ -1045,15 +1050,20 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	current, err := s.customers.AutoReplenishSettings(r.Context(), principal, time.Now())
-	if err != nil {
-		writeError(w, errors.New("策略暂不可用"), http.StatusServiceUnavailable)
-		return
-	}
-	applyCustomerSettingsPatch(&current, request)
-	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
+	saved, err := s.customers.updateAutoReplenishSettings(r.Context(), principal, time.Now(), func(current *CustomerAutoReplenishSettings) error {
+		applyCustomerSettingsPatch(current, request)
+		return nil
+	})
 	if errors.Is(err, ErrCustomerSettings) {
 		writeError(w, errors.New("策略参数无效：启用时需选择商品、至少一种触发方式、至少一个 Hub 推送目标并配置预算"), http.StatusBadRequest)
+		return
+	}
+	if errors.Is(err, ErrCustomerSub2Proxy) {
+		writeError(w, errors.New("Sub2API 代理配置无效，请重新选择代理或检查代理地址"), http.StatusBadRequest)
+		return
+	}
+	if errors.Is(err, ErrCustomerHubLivePushDisabled) {
+		writeError(w, errors.New("服务器尚未开启 Hub 出站，无法保存代理配置"), http.StatusConflict)
 		return
 	}
 	if err != nil {
@@ -1162,6 +1172,21 @@ func applyCustomerSettingsPatch(current *CustomerAutoReplenishSettings, request 
 	}
 	if request.DeleteCPAWsOn402 != nil {
 		current.DeleteCPAWsOn402 = *request.DeleteCPAWsOn402
+	}
+	if request.Sub2ProxyMode != nil {
+		current.Sub2ProxyMode = *request.Sub2ProxyMode
+	}
+	if request.Sub2ProxyID != nil {
+		current.Sub2ProxyID = request.Sub2ProxyID
+	}
+	if request.Sub2ProxyName != nil {
+		current.Sub2ProxyName = *request.Sub2ProxyName
+	}
+	if request.Sub2ProxyURL != nil {
+		current.Sub2ProxyURL = *request.Sub2ProxyURL
+	}
+	if request.Sub2ProxyFingerprint != nil {
+		current.Sub2ProxyFingerprint = *request.Sub2ProxyFingerprint
 	}
 	if request.TriggerMode != nil {
 		// Actual legacy clients retain their existing behavior. The new UI does

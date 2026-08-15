@@ -212,6 +212,7 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("PATCH /api/customer/hubs/{id}/selection", server.customerSetHubSelection)
 	server.mux.HandleFunc("POST /api/customer/hubs/{id}/validate", server.customerValidateHub)
 	server.mux.HandleFunc("GET /api/customer/hubs/{id}/groups", server.customerHubGroups)
+	server.mux.HandleFunc("GET /api/customer/hubs/{id}/proxies", server.customerHubProxies)
 	server.mux.HandleFunc("GET /api/customer/hub-status", server.customerHubStatus)
 	server.mux.HandleFunc("POST /api/customer/hubs/{id}/status/refresh", server.customerRefreshHubStatus)
 	server.mux.HandleFunc("GET /api/customer/api-credentials", server.customerListAPICredentials)

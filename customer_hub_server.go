@@ -201,6 +201,34 @@ func (s *Server) customerHubGroups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, probe, customerHubProbeHTTPStatus(probe))
 }
 
+func (s *Server) customerHubProxies(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerHubManager(w, r)
+	if !ok {
+		return
+	}
+	if !customerHubLiveAllowed() {
+		writeError(w, errors.New("服务器尚未开启 Hub 出站，暂时无法读取 Sub2API 代理"), http.StatusConflict)
+		return
+	}
+	items, err := s.customers.ListHubProxiesLive(r.Context(), principal, r.PathValue("id"), nil)
+	if errors.Is(err, ErrHubNotFound) {
+		writeError(w, errors.New("Hub 配置不存在"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrCustomerSub2Proxy) {
+		writeError(w, errors.New("该配置仅支持 Sub2API Hub"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("无法读取 Sub2API 代理列表"), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"proxies": items,
+		"note":    "只返回脱敏代理信息；用户名和密码不会下发到客户前端。",
+	}, http.StatusOK)
+}
+
 func customerHubProbeHTTPStatus(probe CustomerHubProbeResult) int {
 	if probe.OK || probe.Status == "not_applicable" {
 		return http.StatusOK

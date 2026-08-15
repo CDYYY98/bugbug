@@ -88,7 +88,9 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		       COALESCE(settings.delete_cpa_on_ttl, TRUE),
 		       COALESCE(settings.delete_cpa_ws_on_402, TRUE),
 		       settings.next_schedule_at, settings.schedule_cycle_started_at,
-		       COALESCE(settings.schedule_remaining_quantity, 0)
+		       COALESCE(settings.schedule_remaining_quantity, 0),
+		       COALESCE(settings.sub2_proxy_mode, 'none'), settings.sub2_proxy_id,
+		       COALESCE(settings.sub2_proxy_name, ''), COALESCE(settings.sub2_proxy_fingerprint, '')
 		FROM customer_auto_replenish_settings settings
 		LEFT JOIN customer_hub_connections hub ON hub.id = settings.hub_connection_id
 		WHERE settings.organization_id = $1`, principal.OrganizationID).Scan(
@@ -108,7 +110,8 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 		&settings.AutoRepushOnCredentialUpdate,
 		&settings.DeleteCPAOnTTL, &settings.DeleteCPAWsOn402,
 		&settings.NextScheduleAt, &settings.ScheduleCycleStartedAt,
-		&settings.ScheduleRemaining,
+		&settings.ScheduleRemaining, &settings.Sub2ProxyMode, &settings.Sub2ProxyID,
+		&settings.Sub2ProxyName, &settings.Sub2ProxyFingerprint,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		targets, targetErr := repository.autoReplenishHubTargets(ctx, principal)
@@ -132,11 +135,31 @@ func (repository *CustomerRepository) AutoReplenishSettings(ctx context.Context,
 	}
 	applyAutoReplenishHubTargets(&settings, targets)
 	settings.TriggerMode = resolveAutoReplenishTriggerMode(settings)
+	settings.Sub2ProxyConfigured = settings.Sub2ProxyID != nil && *settings.Sub2ProxyID > 0
 	settings.ExecutionNote = autoReplenishExecutionNote(settings)
 	return settings, nil
 }
 
+// SaveAutoReplenishSettings serializes the complete read/resolve/write cycle
+// per organization. Proxy resolution may call the remote Sub2API management
+// API, so the lock must cover that call as well as the final database write.
 func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Context, principal CustomerPrincipal, input CustomerAutoReplenishSettings, now time.Time) (CustomerAutoReplenishSettings, error) {
+	if strings.TrimSpace(principal.OrganizationID) == "" {
+		return repository.saveAutoReplenishSettingsUnlocked(ctx, principal, input, now)
+	}
+	var saved CustomerAutoReplenishSettings
+	err := repository.withAutoReplenishSub2ProxyLock(ctx, principal.OrganizationID, "", func(lockCtx context.Context) error {
+		var err error
+		saved, err = repository.saveAutoReplenishSettingsUnlocked(lockCtx, principal, input, now)
+		return err
+	})
+	if err != nil {
+		return CustomerAutoReplenishSettings{}, err
+	}
+	return saved, nil
+}
+
+func (repository *CustomerRepository) saveAutoReplenishSettingsUnlocked(ctx context.Context, principal CustomerPrincipal, input CustomerAutoReplenishSettings, now time.Time) (CustomerAutoReplenishSettings, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
 		return CustomerAutoReplenishSettings{}, errors.New("customer repository is not initialized")
 	}
@@ -167,8 +190,21 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}
 	var hubConnectionID *string
+	hubType := ""
 	if primary != nil {
 		hubConnectionID = &primary.InternalID
+		if err := tx.QueryRow(ctx, `SELECT hub_type FROM customer_hub_connections WHERE id=$1::uuid`, primary.InternalID).Scan(&hubType); err != nil {
+			return CustomerAutoReplenishSettings{}, ErrCustomerSettings
+		}
+	}
+	if settings.Sub2ProxyMode != autoReplenishSub2ProxyNone {
+		hubInternalID := ""
+		if hubConnectionID != nil {
+			hubInternalID = *hubConnectionID
+		}
+		if err := repository.resolveAutoReplenishSub2Proxy(ctx, principal, &settings, hubInternalID, hubType, nil); err != nil {
+			return CustomerAutoReplenishSettings{}, err
+		}
 	}
 
 	if settings.Enabled {
@@ -203,10 +239,11 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			cooldown_minutes, max_budget_fen, next_evaluation_at, last_error,
 			prefer_fresh_queue, fresh_window_minutes, auto_repush_on_credential_update,
 			delete_cpa_on_ttl, delete_cpa_ws_on_402,
+			sub2_proxy_mode, sub2_proxy_id, sub2_proxy_name, sub2_proxy_fingerprint,
 			next_schedule_at, schedule_cycle_started_at, schedule_remaining_quantity
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,1,
-			$21,$22,$23,$24,$25,$26,$27,'',$28,$29,$30,$31,$32,$33,NULL,0
+			$21,$22,$23,$24,$25,$26,$27,'',$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,NULL,0
 		)
 		ON CONFLICT (organization_id) DO UPDATE SET
 			enabled = EXCLUDED.enabled,
@@ -240,6 +277,10 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 			auto_repush_on_credential_update = EXCLUDED.auto_repush_on_credential_update,
 			delete_cpa_on_ttl = EXCLUDED.delete_cpa_on_ttl,
 			delete_cpa_ws_on_402 = EXCLUDED.delete_cpa_ws_on_402,
+			sub2_proxy_mode = EXCLUDED.sub2_proxy_mode,
+			sub2_proxy_id = EXCLUDED.sub2_proxy_id,
+			sub2_proxy_name = EXCLUDED.sub2_proxy_name,
+			sub2_proxy_fingerprint = EXCLUDED.sub2_proxy_fingerprint,
 			next_schedule_at = CASE
 			  WHEN customer_auto_replenish_settings.enabled IS DISTINCT FROM EXCLUDED.enabled
 			    OR customer_auto_replenish_settings.product_code IS DISTINCT FROM EXCLUDED.product_code
@@ -288,6 +329,8 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 		settings.PreferFreshQueue, settings.FreshWindowMinutes,
 		settings.AutoRepushOnCredentialUpdate,
 		settings.DeleteCPAOnTTL, settings.DeleteCPAWsOn402,
+		settings.Sub2ProxyMode, settings.Sub2ProxyID,
+		settings.Sub2ProxyName, settings.Sub2ProxyFingerprint,
 		nextScheduleAt,
 	); err != nil {
 		return CustomerAutoReplenishSettings{}, fmt.Errorf("save auto replenish settings: %w", err)
@@ -296,6 +339,33 @@ func (repository *CustomerRepository) SaveAutoReplenishSettings(ctx context.Cont
 		return CustomerAutoReplenishSettings{}, err
 	}
 	return repository.AutoReplenishSettings(ctx, principal, now)
+}
+
+func (repository *CustomerRepository) updateAutoReplenishSettings(
+	ctx context.Context,
+	principal CustomerPrincipal,
+	now time.Time,
+	patch func(*CustomerAutoReplenishSettings) error,
+) (CustomerAutoReplenishSettings, error) {
+	if patch == nil {
+		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
+	}
+	var saved CustomerAutoReplenishSettings
+	err := repository.withAutoReplenishSub2ProxyLock(ctx, principal.OrganizationID, "", func(lockCtx context.Context) error {
+		current, err := repository.AutoReplenishSettings(lockCtx, principal, now)
+		if err != nil {
+			return err
+		}
+		if err := patch(&current); err != nil {
+			return err
+		}
+		saved, err = repository.saveAutoReplenishSettingsUnlocked(lockCtx, principal, current, now)
+		return err
+	})
+	if err != nil {
+		return CustomerAutoReplenishSettings{}, err
+	}
+	return saved, nil
 }
 
 func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now time.Time) (CustomerAutoReplenishSettings, error) {
@@ -329,6 +399,23 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 	settings.AutoRepushOnCredentialUpdate = input.AutoRepushOnCredentialUpdate
 	settings.DeleteCPAOnTTL = input.DeleteCPAOnTTL
 	settings.DeleteCPAWsOn402 = input.DeleteCPAWsOn402
+	settings.Sub2ProxyMode = strings.ToLower(strings.TrimSpace(input.Sub2ProxyMode))
+	if settings.Sub2ProxyMode == "" {
+		settings.Sub2ProxyMode = autoReplenishSub2ProxyNone
+	}
+	if input.Sub2ProxyID != nil {
+		proxyID := *input.Sub2ProxyID
+		settings.Sub2ProxyID = &proxyID
+	}
+	settings.Sub2ProxyName = strings.TrimSpace(input.Sub2ProxyName)
+	settings.Sub2ProxyFingerprint = strings.TrimSpace(input.Sub2ProxyFingerprint)
+	settings.Sub2ProxyURL = strings.TrimSpace(input.Sub2ProxyURL)
+	if settings.Sub2ProxyMode == autoReplenishSub2ProxyNone {
+		settings.Sub2ProxyID = nil
+		settings.Sub2ProxyName = ""
+		settings.Sub2ProxyFingerprint = ""
+		settings.Sub2ProxyURL = ""
+	}
 	legacyTriggerMode := strings.ToLower(strings.TrimSpace(input.TriggerMode))
 	switch legacyTriggerMode {
 	case autoReplenishTriggerSchedule, autoReplenishTriggerWatermark, autoReplenishTriggerBoth:
@@ -387,6 +474,10 @@ func normalizeAutoReplenishSettings(input CustomerAutoReplenishSettings, now tim
 		settings.CooldownMinutes < 1 || settings.CooldownMinutes > 10080 ||
 		settings.MaxBudgetFen < 0 ||
 		settings.FreshWindowMinutes < 1 || settings.FreshWindowMinutes > 60 ||
+		(settings.Sub2ProxyMode != autoReplenishSub2ProxyNone &&
+			settings.Sub2ProxyMode != autoReplenishSub2ProxyCustom &&
+			settings.Sub2ProxyMode != autoReplenishSub2ProxyHub) ||
+		(settings.Sub2ProxyID != nil && *settings.Sub2ProxyID <= 0) ||
 		(settings.ExecutionMode != "shadow" && settings.ExecutionMode != "live") {
 		return CustomerAutoReplenishSettings{}, ErrCustomerSettings
 	}

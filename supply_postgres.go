@@ -58,6 +58,8 @@ var requiredSupplyMigrations = []string{
 	"054_customer_hub_capacity_insights.sql",
 	"055_runtime_leases.sql",
 	"056_customer_order_history_pagination.sql",
+	"057_sub2_auto_replenish_proxy.sql",
+	"058_sub2_proxy_failover.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -360,6 +362,26 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				    'interruption_lead_minutes', 'utilization_trigger_enabled',
 				    'utilization_threshold_percent'
 				  )`,
+		},
+		{
+			label: "customer_auto_replenish_settings Sub2 proxy binding",
+			query: `SELECT count(*)=4
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_auto_replenish_settings'
+				  AND column_name IN (
+				    'sub2_proxy_mode', 'sub2_proxy_id',
+				    'sub2_proxy_name', 'sub2_proxy_fingerprint'
+				  )`,
+		},
+		{
+			label: "customer_auto_replenish_runs.sub2_proxy_id",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_auto_replenish_runs'
+				  AND column_name='sub2_proxy_id'
+			)`,
 		},
 		{
 			label: "customer_auto_replenish_settings 3000 quantity limits",
@@ -726,6 +748,18 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		{
 			label: "customer_retail_401_probes lease index",
 			query: `SELECT to_regclass('customer_retail_401_probes_lease_idx') IS NOT NULL`,
+		},
+		{
+			label: "customer_sub2_proxy_failovers",
+			query: `SELECT to_regclass('customer_sub2_proxy_failovers') IS NOT NULL`,
+		},
+		{
+			label: "customer_sub2_proxy_failovers active index",
+			query: `SELECT to_regclass('customer_sub2_proxy_failovers_active_uq') IS NOT NULL`,
+		},
+		{
+			label: "customer_sub2_proxy_failovers due index",
+			query: `SELECT to_regclass('customer_sub2_proxy_failovers_due_idx') IS NOT NULL`,
 		},
 	}
 	for _, check := range checks {

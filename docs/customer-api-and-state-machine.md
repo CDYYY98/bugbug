@@ -112,7 +112,7 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 | `POST` | `/api/customer/redeem` | `200` | `{code}`；CDK 原子兑换入账。平台码仅顶级 1:1 到账。代理码按 `halfUp(票面 × 兑入费率 / 发行快照费率)` 到账，`amount_fen` 是到账、`face_fen` 是票面、`rate_adjusted` 表示是否折算。同一码重复提交 `409`，过期 `410`，缺发行快照 `409`，折算不足 1 分 `422`（码保持 unused） |
 | `GET` | `/api/customer/inventory?product=&quantity=` | `200` | FEFO 现货时效范围、预计单价/总价、完整锁款额；**不锁库存、不冻余额** |
 
-`quantity` 必须是 1–100 的整数；商品不存在或未启用 → `404`。
+`quantity`：API 为 1–3000 的整数，客户网页表单为 1–500；商品不存在或未启用 → `404`。
 
 ### 3.3 提货订单
 

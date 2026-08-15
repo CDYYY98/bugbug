@@ -26,8 +26,9 @@ create(+full hold)
 
 ## 货架
 
-- `GET /api/customer/inventory/shelves?product=`：各档 `bucket_start` / `available` / remaining 范围
-- 仅 `expires_at >= now+10m`；提货页 1s 轮询数量
+- `GET /api/customer/inventory/shelves?product=`：各档 `bucket_start` / `available`（未售） / `sold`（已售） / remaining 范围
+- 可售档：`expires_at >= now+10m` 且 sellable；售罄档若近 1 小时内有 `reserved`/`delivered` 仍返回（`available=0`）
+- 提货页 1s 轮询数量；芯片文案一对一映射 `未售←available`、`已售←sold`
 
 ## 鉴权
 

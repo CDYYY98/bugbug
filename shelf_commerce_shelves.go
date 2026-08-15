@@ -25,15 +25,27 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 			((date_trunc('hour', unit.expires_at AT TIME ZONE 'Asia/Shanghai')
 				+ make_interval(mins => (EXTRACT(MINUTE FROM unit.expires_at AT TIME ZONE 'Asia/Shanghai')::int / 10) * 10)
 			) AT TIME ZONE 'Asia/Shanghai') AS bucket_start,
-			min(unit.effective_from) AS departure_at,
-			count(*)::int AS available,
-			FLOOR(EXTRACT(EPOCH FROM (min(unit.expires_at) - $3)))::int AS min_remain,
-			FLOOR(EXTRACT(EPOCH FROM (max(unit.expires_at) - $3)))::int AS max_remain
+			COALESCE(
+				min(unit.effective_from) FILTER (WHERE `+pred+`),
+				min(unit.effective_from)
+			) AS departure_at,
+			count(*) FILTER (WHERE `+pred+`)::int AS available,
+			count(*) FILTER (WHERE unit.status IN ('reserved','delivered'))::int AS sold,
+			COALESCE(FLOOR(EXTRACT(EPOCH FROM (min(unit.expires_at) FILTER (WHERE `+pred+`) - $3)))::int, 0) AS min_remain,
+			COALESCE(FLOOR(EXTRACT(EPOCH FROM (max(unit.expires_at) FILTER (WHERE `+pred+`) - $3)))::int, 0) AS max_remain
 		FROM supply_units AS unit
 		JOIN supply_identities AS identity ON identity.id = unit.identity_id
 		WHERE unit.capability_code = $1
-			AND `+pred+`
+			AND (
+				(`+pred+`)
+				OR unit.status IN ('reserved','delivered')
+			)
 		GROUP BY 1
+		HAVING count(*) FILTER (WHERE `+pred+`) > 0
+			OR (
+				count(*) FILTER (WHERE unit.status IN ('reserved','delivered')) > 0
+				AND max(unit.updated_at) FILTER (WHERE unit.status IN ('reserved','delivered')) >= $3::timestamptz - interval '1 hour'
+			)
 		ORDER BY 1`, productCode, deadline, now.UTC())
 	if err != nil {
 		return CustomerShelfSnapshot{}, fmt.Errorf("list shelf buckets: %w", err)
@@ -42,8 +54,8 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 	out := CustomerShelfSnapshot{ProductCode: productCode, Buckets: make([]CustomerShelfBucket, 0), AsOf: now.UTC()}
 	for rows.Next() {
 		var bucketStart, departureAt time.Time
-		var available, minRemain, maxRemain int
-		if err := rows.Scan(&bucketStart, &departureAt, &available, &minRemain, &maxRemain); err != nil {
+		var available, sold, minRemain, maxRemain int
+		if err := rows.Scan(&bucketStart, &departureAt, &available, &sold, &minRemain, &maxRemain); err != nil {
 			return CustomerShelfSnapshot{}, err
 		}
 		if minRemain < 0 {
@@ -57,6 +69,7 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 			BucketStart:             normalized,
 			DepartureAt:             departureAt.In(shelfLocation),
 			Available:               available,
+			Sold:                    sold,
 			MinimumRemainingSeconds: minRemain,
 			MaximumRemainingSeconds: maxRemain,
 		})

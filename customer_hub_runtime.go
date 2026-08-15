@@ -68,6 +68,10 @@ func (repository *CustomerRepository) loadAutoReplenishHubAdapterConfigs(ctx con
 	if len(targets) == 0 {
 		return nil, ErrHubNotFound
 	}
+	settings, settingsErr := repository.AutoReplenishSettings(ctx, principal, time.Now())
+	if settingsErr != nil {
+		return nil, settingsErr
+	}
 	configs := make([]CustomerHubAdapterConfig, 0, len(targets))
 	for _, target := range targets {
 		config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, target.PublicID)
@@ -76,6 +80,11 @@ func (repository *CustomerRepository) loadAutoReplenishHubAdapterConfigs(ctx con
 		}
 		if !config.LivePushEnabled {
 			return nil, ErrPickupPushDisabled
+		}
+		if strings.EqualFold(strings.TrimSpace(config.HubID), strings.TrimSpace(settings.HubID)) &&
+			settings.Sub2ProxyID != nil && *settings.Sub2ProxyID > 0 {
+			proxyID := *settings.Sub2ProxyID
+			config.Sub2ProxyID = &proxyID
 		}
 		configs = append(configs, config)
 	}

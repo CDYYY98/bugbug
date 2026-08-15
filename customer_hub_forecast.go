@@ -145,6 +145,12 @@ func buildCustomerHubTokenTrend(buckets []customerHubUsageBucket, observedAt tim
 	}
 
 	last := trend.Points[len(trend.Points)-1]
+	latestBucketEnd := last.BucketAt.Add(time.Hour)
+	if latestBucketEnd.After(now) {
+		latestBucketEnd = now
+	}
+	trend.ObservedAt = latestBucketEnd
+	trend.WindowEnd = latestBucketEnd
 	trend.CurrentHourTokens = last.TotalTokens
 	trend.ActualTokensPerMinute = last.ActualTokensPerMinute
 	trend.ConservativeTokensPerMinute = last.ConservativeTokensPerMinute
@@ -154,6 +160,11 @@ func buildCustomerHubTokenTrend(buckets []customerHubUsageBucket, observedAt tim
 	} else {
 		trend.Confidence = "low"
 		trend.Reason = "insufficient_history"
+	}
+	if now.Sub(latestBucketEnd) > customerHubUsageStaleAfter {
+		trend.State = "stale"
+		trend.Confidence = "low"
+		trend.Reason = "latest_bucket_stale"
 	}
 	return trend
 }
@@ -342,10 +353,10 @@ func customerHubSupplyPolicySettingsForTarget(settings CustomerAutoReplenishSett
 // unsupported forecast but still exposes a native count, so it remains usable
 // for its non-ETA capacity policy.
 func customerHubCapacityDataIncomplete(snapshot CustomerHubCapacitySnapshot) bool {
-	if snapshot.UnknownExpiryAccounts > 0 {
+	if snapshot.Approximate || snapshot.UnknownExpiryAccounts > 0 || snapshot.SupplyHorizonUnknown {
 		return true
 	}
-	return snapshot.SupplyForecast != nil && snapshot.SupplyForecast.State == "unknown"
+	return snapshot.SupplyForecast == nil || snapshot.SupplyForecast.State != "ready"
 }
 
 func customerHubCapacityRequiredForPolicy(settings CustomerAutoReplenishSettings) bool {
@@ -362,6 +373,9 @@ func customerHubForecastDecision(snapshot CustomerHubCapacitySnapshot, backlog, 
 	}
 	current += max(backlog, 0)
 	if current <= threshold {
+		return current, false
+	}
+	if customerHubCapacityDataIncomplete(snapshot) {
 		return current, false
 	}
 	if snapshot.SupplyForecast != nil && snapshot.SupplyForecast.State == "ready" {
@@ -417,7 +431,7 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 		forecast.LowWatermark = &low
 		forecast.TargetWatermark = &target
 		forecast.PushBacklog = &queued
-		if forecast.State == "unknown" {
+		if forecast.State != "ready" {
 			// Unknown expiry/schedulable data must not be interpreted as zero
 			// capacity. Keep the raw curve visible, but fail closed for the
 			// account-count purchase decision.
@@ -427,6 +441,9 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 			forecast.WouldTrigger = &wouldTrigger
 			forecast.SuggestedQuantity = &zero
 			forecast.PolicyReason = "hub_capacity_approximate"
+			if forecast.State == "unsupported" {
+				forecast.PolicyReason = "supply_forecast_unsupported"
+			}
 			return rawAvailable, 0, forecast.PolicyReason
 		}
 		for index := range forecast.Points {

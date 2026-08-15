@@ -48,6 +48,8 @@ func TestCustomerHubForecastUIContract(t *testing.T) {
 		`chart.removeAttribute('hidden')`,
 		`localHubPreviewMode&&policy.execution_mode==='preview'`,
 		`function resetHubInsightCharts`,
+		`function renderLoadedHubStatus(payload=`,
+		`if(hubStatusLoaded&&!hubStatusLoadFailed)renderLoadedHubStatus()`,
 		`if(hubStatusLoaded)hubRenderInsights({hubs:hubStatusItems,live_read_enabled:hubLiveReadEnabled})`,
 		`resetHubInsightCharts('Hub 状态读取失败，等待重新采样。')`,
 		`would_trigger`,
@@ -68,6 +70,7 @@ func TestCustomerHubForecastUIContract(t *testing.T) {
 		"expiring-quota",
 		"calculateAutoReplenishQuantity",
 		"if(hubStatusLoaded)renderHubOverview()",
+		"if(hubStatusLoaded)renderHubStatus(",
 	} {
 		if strings.Contains(page, forbidden) {
 			t.Fatalf("customer Hub forecast UI contains forbidden client-side behavior %q", forbidden)

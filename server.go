@@ -4,7 +4,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +27,8 @@ import (
 //go:embed templates/* static/*
 var webAssets embed.FS
 
+const localHubPreviewTokenHeader = "X-CodexFlow-Local-Preview-Token"
+
 type Server struct {
 	store                   *Store
 	manager                 *JobManager
@@ -39,6 +45,7 @@ type Server struct {
 	workerWait              sync.WaitGroup
 	closeOnce               sync.Once
 	localHubPreview         *LocalHubPreviewSnapshot
+	localHubPreviewToken    string
 	arrivalMailMu           sync.Mutex
 	arrivalMailBackoffUntil time.Time
 	arrivalMailBackoffLevel int
@@ -66,7 +73,33 @@ func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 // used by the local Hub snapshot viewer. It does not initialize a database or
 // any background worker.
 func NewLocalHubPreviewServer(snapshot LocalHubPreviewSnapshot) (*Server, error) {
-	return newServer(nil, &snapshot)
+	token, err := newLocalHubPreviewToken()
+	if err != nil {
+		return nil, err
+	}
+	server, err := newServer(nil, &snapshot)
+	if err != nil {
+		return nil, err
+	}
+	server.localHubPreviewToken = token
+	return server, nil
+}
+
+func newLocalHubPreviewToken() (string, error) {
+	value := make([]byte, 32)
+	if _, err := rand.Read(value); err != nil {
+		return "", fmt.Errorf("generate local Hub preview token: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(value), nil
+}
+
+func localHubPreviewTokenMatches(expected, actual string) bool {
+	if expected == "" || actual == "" {
+		return false
+	}
+	expectedDigest := sha256.Sum256([]byte(expected))
+	actualDigest := sha256.Sum256([]byte(actual))
+	return subtle.ConstantTimeCompare(expectedDigest[:], actualDigest[:]) == 1
 }
 
 func newServer(store *Store, localHubPreview *LocalHubPreviewSnapshot, supplyDatabases ...*SupplyPostgres) (*Server, error) {
@@ -201,6 +234,9 @@ func newServer(store *Store, localHubPreview *LocalHubPreviewSnapshot, supplyDat
 	server.mux.HandleFunc("GET /api/customer/recoveries", server.customerListCredentialRecoveries)
 	server.mux.HandleFunc("POST /api/customer/recoveries/{id}/claim", server.customerClaimCredentialRecovery)
 	server.mux.HandleFunc("GET /api/customer/orders", server.customerListOrders)
+	server.mux.HandleFunc("GET /api/customer/orders/history", server.customerListOrderHistory)
+	server.mux.HandleFunc("GET /api/customer/orders/attention", server.customerListAttentionOrders)
+	server.mux.HandleFunc("GET /api/customer/orders/statuses", server.customerPickupOrderStatuses)
 	server.mux.HandleFunc("GET /api/customer/ledger", server.customerListLedger)
 	server.mux.HandleFunc("POST /api/customer/logout", server.customerLogout)
 	server.mux.HandleFunc("GET /api/customer/me", server.customerMe)
@@ -219,6 +255,7 @@ func newServer(store *Store, localHubPreview *LocalHubPreviewSnapshot, supplyDat
 	server.mux.HandleFunc("PATCH /api/customer/hubs/{id}/selection", server.customerSetHubSelection)
 	server.mux.HandleFunc("POST /api/customer/hubs/{id}/validate", server.customerValidateHub)
 	server.mux.HandleFunc("GET /api/customer/hubs/{id}/groups", server.customerHubGroups)
+	server.mux.HandleFunc("GET /api/customer/hubs/{id}/proxies", server.customerHubProxies)
 	server.mux.HandleFunc("GET /api/customer/hub-status", server.customerHubStatus)
 	server.mux.HandleFunc("POST /api/customer/hubs/{id}/status/refresh", server.customerRefreshHubStatus)
 	server.mux.HandleFunc("GET /api/customer/api-credentials", server.customerListAPICredentials)
@@ -304,6 +341,10 @@ func (s *Server) Handler() http.Handler {
 			w.Header().Set("Vary", "Authorization, X-Admin-Token")
 		}
 		if s.localHubPreview != nil {
+			if !localHubPreviewRequestAllowed(r) {
+				http.NotFound(w, r)
+				return
+			}
 			if unsafeMethod(r.Method) {
 				writeError(w, errors.New("本机 Hub 预览为只读模式"), http.StatusMethodNotAllowed)
 				return
@@ -377,7 +418,7 @@ func (s *Server) customerIndex(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "customer preview template unavailable", http.StatusInternalServerError)
 			return
 		}
-		data = injectLocalHubPreviewBootstrap(data)
+		data = injectLocalHubPreviewBootstrap(data, s.localHubPreviewToken)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(data)
 		return
@@ -385,11 +426,12 @@ func (s *Server) customerIndex(w http.ResponseWriter, _ *http.Request) {
 	s.writeTemplate(w, "templates/customer.html")
 }
 
-func injectLocalHubPreviewBootstrap(data []byte) []byte {
+func injectLocalHubPreviewBootstrap(data []byte, token string) []byte {
 	const marker = "<script>"
-	const bootstrap = `<script>(function(){
+	const bootstrapTemplate = `<script>(function(){
 const nativeFetch=window.fetch.bind(window);
-const localPreviewPromise=nativeFetch('/api/customer/local-hub-preview',{credentials:'omit'}).then(function(response){if(!response.ok)throw new Error('local preview snapshot unavailable');return response.json()});
+const localPreviewToken=__LOCAL_PREVIEW_TOKEN__;
+const localPreviewPromise=nativeFetch('/api/customer/local-hub-preview',{credentials:'omit',headers:{'X-CodexFlow-Local-Preview-Token':localPreviewToken}}).then(function(response){if(!response.ok)throw new Error('local preview snapshot unavailable');return response.json()});
 window.fetch=function(input,init){
   const raw=typeof input==='string'?input:(input&&input.url)||'';
   const url=new URL(raw,window.location.href);
@@ -419,11 +461,14 @@ window.setInterval(function(){
   document.querySelectorAll('#hub-list input,#hub-add,#hub-select-all,#hub-clear-selection,#refresh-hub-status,.buy-code-action,.redeem-action').forEach(function(node){node.disabled=true;node.hidden=true});
 },250);
 })();</script>`
+	tokenJSON, _ := json.Marshal(token)
+	bootstrap := strings.Replace(bootstrapTemplate, "__LOCAL_PREVIEW_TOKEN__", string(tokenJSON), 1)
 	return bytes.Replace(data, []byte(marker), []byte(bootstrap+marker), 1)
 }
 
 func (s *Server) customerLocalHubPreview(w http.ResponseWriter, r *http.Request) {
-	if s == nil || s.localHubPreview == nil || !localHubPreviewRequestAllowed(r) {
+	if s == nil || s.localHubPreview == nil || !localHubPreviewRequestAllowed(r) ||
+		!localHubPreviewTokenMatches(s.localHubPreviewToken, r.Header.Get(localHubPreviewTokenHeader)) {
 		http.NotFound(w, r)
 		return
 	}

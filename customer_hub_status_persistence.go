@@ -8,10 +8,31 @@ import (
 )
 
 const (
-	customerHubPersistedUsagePointLimit  = 168
-	customerHubPersistedSupplyPointLimit = 600
+	customerHubPersistedUsagePointLimit  = 48
+	customerHubPersistedSupplyPointLimit = 128
 	customerHubPersistedJSONLimit        = 1 << 20
 )
+
+func customerHubEvenlySpacedIndexes(length, limit int) []int {
+	if length <= 0 || limit <= 0 {
+		return nil
+	}
+	if length <= limit {
+		indexes := make([]int, length)
+		for index := range indexes {
+			indexes[index] = index
+		}
+		return indexes
+	}
+	if limit == 1 {
+		return []int{length - 1}
+	}
+	indexes := make([]int, limit)
+	for index := range indexes {
+		indexes[index] = int(math.Round(float64(index) * float64(length-1) / float64(limit-1)))
+	}
+	return indexes
+}
 
 // Rebuild persisted projections field by field. This prevents future live
 // response additions from becoming customer-visible or entering the database.
@@ -34,11 +55,12 @@ func sanitizeCustomerHubUsage(value *CustomerHubTokenTrend) *CustomerHubTokenTre
 		Reason:                      sanitizeCustomerHubReason(value.Reason),
 		Points:                      make([]CustomerHubTokenTrendPoint, 0, min(len(value.Points), customerHubPersistedUsagePointLimit)),
 	}
+	points := make([]CustomerHubTokenTrendPoint, 0, len(value.Points))
 	for _, point := range value.Points {
-		if len(result.Points) >= customerHubPersistedUsagePointLimit || point.BucketAt.IsZero() {
+		if point.BucketAt.IsZero() {
 			continue
 		}
-		result.Points = append(result.Points, CustomerHubTokenTrendPoint{
+		points = append(points, CustomerHubTokenTrendPoint{
 			BucketAt:                    point.BucketAt.UTC(),
 			Requests:                    nonNegativeCustomerHubInt64(point.Requests),
 			InputTokens:                 nonNegativeCustomerHubInt64(point.InputTokens),
@@ -49,6 +71,9 @@ func sanitizeCustomerHubUsage(value *CustomerHubTokenTrend) *CustomerHubTokenTre
 			ActualTokensPerMinute:       nonNegativeCustomerHubRate(point.ActualTokensPerMinute),
 			ConservativeTokensPerMinute: nonNegativeCustomerHubRate(point.ConservativeTokensPerMinute),
 		})
+	}
+	for _, index := range customerHubEvenlySpacedIndexes(len(points), customerHubPersistedUsagePointLimit) {
+		result.Points = append(result.Points, points[index])
 	}
 	if result.SampleHours > len(result.Points) {
 		result.SampleHours = len(result.Points)
@@ -81,15 +106,19 @@ func sanitizeCustomerHubSupply(value *CustomerHubSupplyForecast) *CustomerHubSup
 		Reason:                     sanitizeCustomerHubReason(value.Reason),
 		Points:                     make([]CustomerHubSupplyPoint, 0, min(len(value.Points), customerHubPersistedSupplyPointLimit)),
 	}
+	points := make([]CustomerHubSupplyPoint, 0, len(value.Points))
 	for _, point := range value.Points {
-		if len(result.Points) >= customerHubPersistedSupplyPointLimit || point.At.IsZero() {
+		if point.At.IsZero() {
 			continue
 		}
-		result.Points = append(result.Points, CustomerHubSupplyPoint{
+		points = append(points, CustomerHubSupplyPoint{
 			At:                  point.At.UTC(),
 			SchedulableAccounts: nonNegativeCustomerHubInt(point.SchedulableAccounts),
 			EffectiveAvailable:  sanitizeCustomerHubOptionalInt(point.EffectiveAvailable),
 		})
+	}
+	for _, index := range customerHubEvenlySpacedIndexes(len(points), customerHubPersistedSupplyPointLimit) {
+		result.Points = append(result.Points, points[index])
 	}
 	return result
 }

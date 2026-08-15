@@ -198,6 +198,93 @@ func TestCustomerHubCapacityInsightsMigrationContract(t *testing.T) {
 	}
 }
 
+func TestCustomerOrderHistoryPaginationMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/056_customer_order_history_pagination.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"last_order_sequence",
+		"order_sequence",
+		"ROW_NUMBER() OVER",
+		"PARTITION BY organization_id",
+		"customer_pickup_orders_org_sequence_uq",
+		"customer_pickup_orders_sequence_positive",
+		"customer_pickup_orders_assign_sequence",
+		"BEFORE INSERT ON customer_pickup_orders",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 056 missing %q", required)
+		}
+	}
+	if strings.Contains(strings.ToUpper(source), "CREATE INDEX CONCURRENTLY") {
+		t.Fatal("migration 056 runs in a transaction and must not use CREATE INDEX CONCURRENTLY")
+	}
+
+	validatorPayload, err := os.ReadFile("supply_postgres.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := string(validatorPayload)
+	for _, required := range []string{
+		"AND convalidated",
+		"AND index_row.indisvalid",
+		"AND index_row.indisready",
+		"AND tgenabled IN ('O','A')",
+	} {
+		if !strings.Contains(validator, required) {
+			t.Fatalf("required schema gate missing %q", required)
+		}
+	}
+}
+
+func TestSub2AutoReplenishProxyMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/057_sub2_auto_replenish_proxy.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"sub2_proxy_mode",
+		"sub2_proxy_id",
+		"sub2_proxy_name",
+		"sub2_proxy_fingerprint",
+		"customer_auto_replenish_runs",
+		"CHECK (sub2_proxy_id IS NULL OR sub2_proxy_id > 0)",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 057 missing %q", required)
+		}
+	}
+}
+
+func TestSub2ProxyFailoverMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/058_sub2_proxy_failover.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"customer_sub2_proxy_failovers",
+		"primary_proxy_id",
+		"fallback_mode",
+		"failure_count",
+		"lease_token",
+		"customer_sub2_proxy_failovers_active_uq",
+		"customer_sub2_proxy_failovers_due_idx",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 058 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"access_token", "refresh_token", "proxy_password", "api_key_cipher"} {
+		if strings.Contains(strings.ToLower(source), forbidden) {
+			t.Fatalf("migration 058 must not persist %q", forbidden)
+		}
+	}
+}
+
 func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	want := []string{
 		"028_strict_agent_rate_ladder.sql",
@@ -228,7 +315,10 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"053_retail_401_recovery_probe.sql",
 		"054_customer_hub_capacity_insights.sql",
 		"055_runtime_leases.sql",
-		"056_customer_hub_forecast.sql",
+		"056_customer_order_history_pagination.sql",
+		"057_sub2_auto_replenish_proxy.sql",
+		"058_sub2_proxy_failover.sql",
+		"059_customer_hub_forecast.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -241,7 +331,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 }
 
 func TestCustomerHubForecastMigrationContract(t *testing.T) {
-	payload, err := os.ReadFile("migrations/056_customer_hub_forecast.sql")
+	payload, err := os.ReadFile("migrations/059_customer_hub_forecast.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,10 +340,11 @@ func TestCustomerHubForecastMigrationContract(t *testing.T) {
 		"customer_hub_status_latest",
 		"usage_json JSONB",
 		"supply_json JSONB",
+		"projection_checked_at TIMESTAMPTZ",
 		"ADD COLUMN IF NOT EXISTS",
 	} {
 		if !strings.Contains(source, required) {
-			t.Fatalf("migration 056 missing %q", required)
+			t.Fatalf("migration 059 missing %q", required)
 		}
 	}
 	for _, forbidden := range []string{
@@ -261,7 +352,7 @@ func TestCustomerHubForecastMigrationContract(t *testing.T) {
 		"workspace_id", "refresh_token", "raw_response", "email",
 	} {
 		if strings.Contains(strings.ToLower(source), forbidden) {
-			t.Fatalf("migration 056 must not persist %q", forbidden)
+			t.Fatalf("migration 059 must not persist %q", forbidden)
 		}
 	}
 }

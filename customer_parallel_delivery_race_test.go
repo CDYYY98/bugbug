@@ -978,6 +978,16 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 		); err != nil {
 			t.Fatal(err)
 		}
+		var takenAt time.Time
+		if err := fixture.database.pool.QueryRow(fixture.ctx, `
+			SELECT max(take.taken_at)
+			FROM customer_pickup_takes take
+			JOIN customer_pickup_orders pickup ON pickup.id = take.pickup_order_id
+			WHERE pickup.public_id = $1 AND pickup.organization_id = $2`,
+			order.PublicID, fixture.principal.OrganizationID,
+		).Scan(&takenAt); err != nil {
+			t.Fatal(err)
+		}
 		const downloads = 100
 		digests := make([][sha256.Size]byte, downloads)
 		payloads := make([][]byte, downloads)
@@ -1006,6 +1016,13 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 			if digests[index] != digests[0] {
 				t.Fatalf("download %d SHA changed", index)
 			}
+		}
+		var firstDocument Sub2Document
+		if err := json.Unmarshal(payloads[0], &firstDocument); err != nil {
+			t.Fatalf("decode first stable download: %v", err)
+		}
+		if want := takenAt.UTC().Format(time.RFC3339); firstDocument.ExportedAt != want {
+			t.Fatalf("stable download exported_at=%q want delivery time %q", firstDocument.ExportedAt, want)
 		}
 	})
 

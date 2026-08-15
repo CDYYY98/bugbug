@@ -258,7 +258,7 @@ func parseSupplyServiceExpiry(value string, now time.Time) (time.Time, error) {
 			return parsed.UTC(), nil
 		}
 	}
-	if parsed, err := time.ParseInLocation("2006-01-02T15:04", value, time.Local); err == nil {
+	if parsed, err := time.ParseInLocation("2006-01-02T15:04", value, shelfLocation); err == nil {
 		if !parsed.After(now) {
 			return time.Time{}, errors.New("service_expires_at 必须晚于当前时间")
 		}

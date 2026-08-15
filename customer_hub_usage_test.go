@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -261,6 +262,45 @@ func TestSnapshotSub2CapacityMissingExpiryCannotPredictSupply(t *testing.T) {
 	if snapshot.SupplyForecast == nil || snapshot.SupplyForecast.State != "unknown" ||
 		snapshot.SupplyForecast.ProjectedSchedulableAtLead != nil {
 		t.Fatalf("incomplete expiry must not produce an ETA: %#v", snapshot.SupplyForecast)
+	}
+}
+
+func TestSnapshotSub2CapacityForWorkerBootstrapsLegacyMonitorGroup(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 16, 12, 30, 0, 0, time.UTC)
+	var persistedID atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if serveSub2MonitorGroupAPI(w, request) {
+			return
+		}
+		if request.Method != http.MethodGet || request.URL.Path != sub2HealthPath {
+			t.Fatalf("unexpected worker request %s %s", request.Method, request.URL.Path)
+		}
+		if request.URL.Query().Get("group") != "12" {
+			t.Fatalf("worker capacity group=%q want 12", request.URL.Query().Get("group"))
+		}
+		_, _ = w.Write([]byte(`{"data":{"items":[],"total":0,"pages":1}}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_legacy_worker", BaseURL: server.URL, APIKey: "key",
+		PersistMonitorGroup: func(_ context.Context, groupID int, _ string) error {
+			persistedID.Store(int32(groupID))
+			return nil
+		},
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := adapter.snapshotSub2CapacityForWorker(t.Context(), now, 30*time.Minute, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persistedID.Load() != 12 || adapter.config.MonitorGroupID != 12 {
+		t.Fatalf("monitor group persisted=%d adapter=%d", persistedID.Load(), adapter.config.MonitorGroupID)
+	}
+	if snapshot.SupplyForecast == nil || snapshot.SupplyForecast.State != "ready" {
+		t.Fatalf("worker snapshot=%#v", snapshot)
 	}
 }
 

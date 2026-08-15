@@ -47,6 +47,20 @@ func TestBuildCustomerHubTokenTrendKeepsSuccessfulEmptySampleDistinctFromStale(t
 	}
 }
 
+func TestBuildCustomerHubTokenTrendUsesLatestBucketEndAndMarksOldDataStale(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 30, 0, 0, time.UTC)
+	trend := buildCustomerHubTokenTrend([]customerHubUsageBucket{{
+		BucketAt: now.Add(-2 * time.Hour), Requests: 5, TotalTokens: 600,
+	}}, now)
+	wantEnd := time.Date(2026, time.August, 16, 11, 0, 0, 0, time.UTC)
+	if trend.State != "stale" || trend.Reason != "latest_bucket_stale" {
+		t.Fatalf("old latest bucket state=%q reason=%q", trend.State, trend.Reason)
+	}
+	if !trend.ObservedAt.Equal(wantEnd) || !trend.WindowEnd.Equal(wantEnd) {
+		t.Fatalf("observed/window end=%s/%s want %s", trend.ObservedAt, trend.WindowEnd, wantEnd)
+	}
+}
+
 func TestBuildCustomerHubSupplyForecastDropsExpiredAccountsConservatively(t *testing.T) {
 	now := time.Date(2026, time.August, 16, 12, 2, 0, 0, time.UTC)
 	lead := 30 * time.Minute
@@ -124,6 +138,42 @@ func TestCustomerHubForecastDecisionRequiresCompleteSupplyData(t *testing.T) {
 	}
 }
 
+func TestCustomerHubCapacityPolicyRejectsUnsupportedOrApproximateForecasts(t *testing.T) {
+	unsupported := CustomerHubCapacitySnapshot{
+		Available: 3,
+		SupplyForecast: &CustomerHubSupplyForecast{
+			State: "unsupported", AvailableNow: 3,
+		},
+	}
+	if !customerHubCapacityDataIncomplete(unsupported) {
+		t.Fatal("unsupported supply forecast was treated as complete")
+	}
+	unsupported.SupplyForecast.State = "ready"
+	unsupported.Approximate = true
+	if !customerHubCapacityDataIncomplete(unsupported) {
+		t.Fatal("approximate capacity was treated as complete")
+	}
+	if customerHubCapacityRequiredForPolicy(CustomerAutoReplenishSettings{ReplenishOnSchedule: true}) {
+		t.Fatal("pure schedule unexpectedly requires an expiry forecast")
+	}
+	if !customerHubCapacityRequiredForPolicy(CustomerAutoReplenishSettings{ReplenishOnETA: true}) {
+		t.Fatal("ETA policy did not require an expiry forecast")
+	}
+}
+
+func TestApplyCustomerHubSupplyPolicyFailsClosedWhenForecastUnsupported(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	forecast := &CustomerHubSupplyForecast{State: "unsupported", AvailableNow: 0}
+	settings := CustomerAutoReplenishSettings{
+		Enabled: true, ProjectedInterruptionEnabled: true,
+		ReplenishMinimum: 1, ReplenishLimit: 10,
+	}
+	available, quantity, reason := applyCustomerHubSupplyPolicy(forecast, settings, 0, now)
+	if available != 0 || quantity != 0 || reason != "supply_forecast_unsupported" {
+		t.Fatalf("unsupported forecast available=%d quantity=%d reason=%q", available, quantity, reason)
+	}
+}
+
 func TestApplyCustomerHubSupplyPolicyMatchesWatermarkQuantity(t *testing.T) {
 	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
 	projected := 1
@@ -151,5 +201,30 @@ func TestApplyCustomerHubSupplyPolicyMatchesWatermarkQuantity(t *testing.T) {
 	}
 	if forecast.PolicyReason != "forecast_watermark" {
 		t.Fatalf("policy_reason=%q want forecast_watermark", forecast.PolicyReason)
+	}
+}
+
+func TestCustomerHubProjectionSanitizersDownsampleAndKeepEndpoints(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	usage := &CustomerHubTokenTrend{State: "ready", ObservedAt: now, WindowStart: now, WindowEnd: now, Points: make([]CustomerHubTokenTrendPoint, 120)}
+	for index := range usage.Points {
+		usage.Points[index] = CustomerHubTokenTrendPoint{BucketAt: now.Add(time.Duration(index) * time.Hour), TotalTokens: int64(index)}
+	}
+	sanitizedUsage := sanitizeCustomerHubUsage(usage)
+	if len(sanitizedUsage.Points) != customerHubPersistedUsagePointLimit ||
+		!sanitizedUsage.Points[0].BucketAt.Equal(usage.Points[0].BucketAt) ||
+		!sanitizedUsage.Points[len(sanitizedUsage.Points)-1].BucketAt.Equal(usage.Points[len(usage.Points)-1].BucketAt) {
+		t.Fatalf("usage downsample endpoints=%d first=%s last=%s", len(sanitizedUsage.Points), sanitizedUsage.Points[0].BucketAt, sanitizedUsage.Points[len(sanitizedUsage.Points)-1].BucketAt)
+	}
+
+	supply := &CustomerHubSupplyForecast{State: "ready", ObservedAt: now, Points: make([]CustomerHubSupplyPoint, 600)}
+	for index := range supply.Points {
+		supply.Points[index] = CustomerHubSupplyPoint{At: now.Add(time.Duration(index) * time.Minute), SchedulableAccounts: 600 - index}
+	}
+	sanitizedSupply := sanitizeCustomerHubSupply(supply)
+	if len(sanitizedSupply.Points) != customerHubPersistedSupplyPointLimit ||
+		!sanitizedSupply.Points[0].At.Equal(supply.Points[0].At) ||
+		!sanitizedSupply.Points[len(sanitizedSupply.Points)-1].At.Equal(supply.Points[len(supply.Points)-1].At) {
+		t.Fatalf("supply downsample endpoints=%d first=%s last=%s", len(sanitizedSupply.Points), sanitizedSupply.Points[0].At, sanitizedSupply.Points[len(sanitizedSupply.Points)-1].At)
 	}
 }

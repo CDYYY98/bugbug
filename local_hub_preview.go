@@ -415,6 +415,9 @@ func normalizeLocalHubPreviewSnapshot(snapshot LocalHubPreviewSnapshot) (LocalHu
 			selectedID = selected.HubID
 		}
 		snapshot.HubStatus.SelectedHubID = selectedID
+		for index := range snapshot.HubStatus.Hubs {
+			snapshot.HubStatus.Hubs[index].LivePushEnabled = snapshot.HubStatus.Hubs[index].HubID == selectedID
+		}
 		if snapshot.Hub.HubType == "" {
 			available := 0
 			if selected.SchedulableAccounts != nil {
@@ -488,6 +491,16 @@ func localHubPreviewListenHost(host string) bool {
 
 func localHubPreviewRequestAllowed(r *http.Request) bool {
 	if r == nil {
+		return false
+	}
+	requestHost := strings.TrimSpace(r.Host)
+	host := requestHost
+	if parsedHost, _, err := net.SplitHostPort(requestHost); err == nil {
+		host = parsedHost
+	} else if strings.Count(requestHost, ":") == 1 {
+		return false
+	}
+	if !localHubPreviewListenHost(host) {
 		return false
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))

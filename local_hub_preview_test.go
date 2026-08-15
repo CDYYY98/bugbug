@@ -126,6 +126,8 @@ func TestLocalHubPreviewHandlerIsLoopbackOnlyAndReadOnly(t *testing.T) {
 
 	request := httptest.NewRequest(http.MethodGet, "/api/customer/local-hub-preview", nil)
 	request.RemoteAddr = "127.0.0.1:12345"
+	request.Host = "127.0.0.1:8443"
+	request.Header.Set(localHubPreviewTokenHeader, server.localHubPreviewToken)
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
@@ -144,8 +146,39 @@ func TestLocalHubPreviewHandlerIsLoopbackOnlyAndReadOnly(t *testing.T) {
 		t.Fatalf("unexpected preview payload: %#v", payload)
 	}
 
+	page := httptest.NewRequest(http.MethodGet, "/", nil)
+	page.RemoteAddr = "[::1]:12345"
+	page.Host = "localhost:8443"
+	pageResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(pageResponse, page)
+	if pageResponse.Code != http.StatusOK || !strings.Contains(pageResponse.Body.String(), localHubPreviewTokenHeader) ||
+		!strings.Contains(pageResponse.Body.String(), server.localHubPreviewToken) {
+		t.Fatalf("local preview page bootstrap = %d", pageResponse.Code)
+	}
+
+	missingToken := httptest.NewRequest(http.MethodGet, "/api/customer/local-hub-preview", nil)
+	missingToken.RemoteAddr = "127.0.0.1:12345"
+	missingToken.Host = "localhost:8443"
+	missingTokenResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(missingTokenResponse, missingToken)
+	if missingTokenResponse.Code != http.StatusNotFound {
+		t.Fatalf("missing preview token response = %d", missingTokenResponse.Code)
+	}
+
+	wrongHost := httptest.NewRequest(http.MethodGet, "/api/customer/local-hub-preview", nil)
+	wrongHost.RemoteAddr = "127.0.0.1:12345"
+	wrongHost.Host = "preview.example.test"
+	wrongHost.Header.Set(localHubPreviewTokenHeader, server.localHubPreviewToken)
+	wrongHostResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(wrongHostResponse, wrongHost)
+	if wrongHostResponse.Code != http.StatusNotFound {
+		t.Fatalf("non-loopback Host response = %d", wrongHostResponse.Code)
+	}
+
 	remote := httptest.NewRequest(http.MethodGet, "/api/customer/local-hub-preview", nil)
 	remote.RemoteAddr = "192.0.2.10:12345"
+	remote.Host = "localhost:8443"
+	remote.Header.Set(localHubPreviewTokenHeader, server.localHubPreviewToken)
 	remoteResponse := httptest.NewRecorder()
 	server.Handler().ServeHTTP(remoteResponse, remote)
 	if remoteResponse.Code != http.StatusNotFound {
@@ -154,6 +187,7 @@ func TestLocalHubPreviewHandlerIsLoopbackOnlyAndReadOnly(t *testing.T) {
 
 	write := httptest.NewRequest(http.MethodPost, "/api/customer/redeem", nil)
 	write.RemoteAddr = "127.0.0.1:12345"
+	write.Host = "localhost:8443"
 	writeResponse := httptest.NewRecorder()
 	server.Handler().ServeHTTP(writeResponse, write)
 	if writeResponse.Code != http.StatusMethodNotAllowed {
@@ -162,9 +196,31 @@ func TestLocalHubPreviewHandlerIsLoopbackOnlyAndReadOnly(t *testing.T) {
 
 	otherCustomerAPI := httptest.NewRequest(http.MethodGet, "/api/customer/dashboard", nil)
 	otherCustomerAPI.RemoteAddr = "127.0.0.1:12345"
+	otherCustomerAPI.Host = "localhost:8443"
 	otherResponse := httptest.NewRecorder()
 	server.Handler().ServeHTTP(otherResponse, otherCustomerAPI)
 	if otherResponse.Code != http.StatusNotFound {
 		t.Fatalf("ordinary customer endpoint response = %d", otherResponse.Code)
+	}
+}
+
+func TestLocalHubPreviewServerUsesPerProcessRandomToken(t *testing.T) {
+	first, err := NewLocalHubPreviewServer(localHubPreviewFixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := NewLocalHubPreviewServer(localHubPreviewFixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if first.localHubPreviewToken == "" || second.localHubPreviewToken == "" ||
+		first.localHubPreviewToken == second.localHubPreviewToken {
+		t.Fatal("local preview tokens must be non-empty and unique per server")
+	}
+	if !localHubPreviewTokenMatches(first.localHubPreviewToken, first.localHubPreviewToken) ||
+		localHubPreviewTokenMatches(first.localHubPreviewToken, second.localHubPreviewToken) {
+		t.Fatal("local preview token comparison is invalid")
 	}
 }

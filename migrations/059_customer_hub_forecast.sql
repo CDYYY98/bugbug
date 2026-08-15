@@ -4,4 +4,5 @@
 
 ALTER TABLE customer_hub_status_latest
     ADD COLUMN IF NOT EXISTS usage_json JSONB NULL,
-    ADD COLUMN IF NOT EXISTS supply_json JSONB NULL;
+    ADD COLUMN IF NOT EXISTS supply_json JSONB NULL,
+    ADD COLUMN IF NOT EXISTS projection_checked_at TIMESTAMPTZ NULL;

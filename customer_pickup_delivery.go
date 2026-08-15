@@ -536,7 +536,7 @@ func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context
 		return pickupSub2Delivery{}, ErrPickupArtifact
 	}
 	delivery.TakenAt = latestTaken.UTC()
-	merged.ExportedAt = time.Now().UTC().Format(time.RFC3339)
+	merged.ExportedAt = delivery.TakenAt.Format(time.RFC3339)
 	delivery.Document = merged
 
 	secretRows, err := tx.Query(ctx, `
@@ -631,6 +631,133 @@ func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context
 }
 
 func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, principal CustomerPrincipal, publicID, hubPublicID string, now time.Time, client *http.Client) (CustomerPickupPushResult, error) {
+	proxyID, boundHubID, bound, err := repository.activeAutoReplenishPushBinding(ctx, principal, publicID, hubPublicID)
+	if err != nil {
+		return CustomerPickupPushResult{}, err
+	}
+	if bound {
+		// The run snapshot binds a proxy only to its primary Sub2API Hub. A
+		// multi-Hub auto-replenish order may also target CPA or another Hub;
+		// those pushes must continue without the primary Hub's proxy rather
+		// than being rejected as a mismatch.
+		if proxyID = autoReplenishProxyForHub(proxyID, boundHubID, hubPublicID); proxyID != nil {
+			return repository.pushPickupOrderToHubWithOptions(ctx, principal, publicID, hubPublicID, now, client, PickupHubPushOptions{Sub2ProxyID: proxyID})
+		}
+	}
+	return repository.pushPickupOrderToHubWithOptions(ctx, principal, publicID, hubPublicID, now, client, PickupHubPushOptions{})
+}
+
+func autoReplenishProxyForHub(proxyID *int64, boundHubID, targetHubID string) *int64 {
+	if proxyID == nil || *proxyID <= 0 || !strings.EqualFold(strings.TrimSpace(boundHubID), strings.TrimSpace(targetHubID)) {
+		return nil
+	}
+	copy := *proxyID
+	return &copy
+}
+
+func (repository *CustomerRepository) activeAutoReplenishPushBinding(ctx context.Context, principal CustomerPrincipal, orderPublicID, targetHubPublicID string) (proxyID *int64, hubPublicID string, bound bool, err error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || strings.TrimSpace(orderPublicID) == "" || strings.TrimSpace(targetHubPublicID) == "" {
+		return nil, "", false, nil
+	}
+	targetHubPublicID = strings.TrimSpace(targetHubPublicID)
+	err = repository.database.pool.QueryRow(ctx, `
+		SELECT hub.public_id, run.sub2_proxy_id
+		FROM customer_auto_replenish_runs run
+		JOIN customer_hub_connections hub ON hub.id = run.hub_connection_id
+		WHERE run.organization_id=$1
+		  AND run.pickup_order_public_id=$2
+		  AND hub.public_id=$3
+		  AND run.completed_at IS NULL
+		ORDER BY run.created_at DESC
+		LIMIT 1`, principal.OrganizationID, orderPublicID, targetHubPublicID).Scan(&hubPublicID, &proxyID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", false, nil
+	}
+	if err != nil {
+		return nil, "", false, fmt.Errorf("load active auto replenish push binding: %w", err)
+	}
+	return proxyID, hubPublicID, true, nil
+}
+
+func (repository *CustomerRepository) noteAutoReplenishProxyFallbackDirect(ctx context.Context, principal CustomerPrincipal, orderPublicID string, proxyID int64) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil ||
+		principal.OrganizationID == "" || strings.TrimSpace(orderPublicID) == "" || proxyID <= 0 {
+		return
+	}
+	_, _ = repository.database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET trigger_reason=CASE
+		      WHEN position('proxy_fallback_direct' IN trigger_reason) > 0 THEN trigger_reason
+		      ELSE trigger_reason || '_proxy_fallback_direct'
+		    END,
+		    updated_at=clock_timestamp()
+		WHERE organization_id=$1
+		  AND pickup_order_public_id=$2
+		  AND completed_at IS NULL
+		  AND sub2_proxy_id=$3`, principal.OrganizationID, orderPublicID, proxyID)
+}
+
+// PickupHubPushOptions are intentionally scoped to one push invocation. The
+// regular customer pickup path passes no options; automatic replenishment uses
+// the run snapshot to bind a Sub2API proxy without changing manual delivery.
+type PickupHubPushOptions struct {
+	Sub2ProxyID *int64
+}
+
+func newPickupHubAdapterWithProxyFallback(
+	ctx context.Context,
+	config CustomerHubAdapterConfig,
+	client *http.Client,
+	proxyID *int64,
+) (*CustomerHubHTTPAdapter, CustomerHubAdapterConfig, bool, error) {
+	if proxyID != nil && (!strings.EqualFold(strings.TrimSpace(config.HubType), "sub2api") || *proxyID <= 0) {
+		return nil, config, false, ErrCustomerSub2Proxy
+	}
+	config.Sub2ProxyID = nil
+	config.Sub2ProxyFallbackFromID = nil
+	adapter, err := NewCustomerHubHTTPAdapter(config, client)
+	if err != nil {
+		return nil, config, false, err
+	}
+	if proxyID == nil {
+		return adapter, config, false, nil
+	}
+	proxyCheckCtx, proxyCheckCancel := context.WithTimeout(ctx, 5*time.Second)
+	proxyHealth, proxyHealthErr := adapter.CheckSub2ProxyHealth(proxyCheckCtx, *proxyID)
+	proxyCheckCancel()
+	if ctx.Err() != nil {
+		return nil, config, false, ctx.Err()
+	}
+	if proxyHealthErr != nil {
+		return nil, config, false, fmt.Errorf("%w: %v", ErrCustomerSub2ProxyHealthUnavailable, proxyHealthErr)
+	}
+	// A direct fallback is allowed only for an explicit, successful management
+	// response that says the proxy is unreachable.  Treating a 401/404, timeout,
+	// malformed response, or an old Sub2 build as a dead proxy would silently
+	// expose the Hub's direct egress and can make the customer believe the
+	// configured route is being honored when it is not.
+	if !proxyHealth.ProbeKnown || proxyHealth.StatusCode < http.StatusOK || proxyHealth.StatusCode >= http.StatusMultipleChoices {
+		return nil, config, false, fmt.Errorf("%w: %s", ErrCustomerSub2ProxyHealthUnavailable, proxyHealth.Message)
+	}
+	if !proxyHealth.Healthy {
+		fallbackFrom := *proxyID
+		config.Sub2ProxyFallbackFromID = &fallbackFrom
+		return adapter, config, true, nil
+	}
+	proxyIDCopy := *proxyID
+	config.Sub2ProxyID = &proxyIDCopy
+	adapter, err = NewCustomerHubHTTPAdapter(config, client)
+	if err != nil {
+		return nil, config, false, err
+	}
+	return adapter, config, false, nil
+}
+
+func (repository *CustomerRepository) PushPickupOrderToHubWithProxy(ctx context.Context, principal CustomerPrincipal, publicID, hubPublicID string, now time.Time, client *http.Client, proxyID *int64) (CustomerPickupPushResult, error) {
+	return repository.pushPickupOrderToHubWithOptions(ctx, principal, publicID, hubPublicID, now, client, PickupHubPushOptions{Sub2ProxyID: proxyID})
+}
+
+func (repository *CustomerRepository) pushPickupOrderToHubWithOptions(ctx context.Context, principal CustomerPrincipal, publicID, hubPublicID string, now time.Time, client *http.Client, options PickupHubPushOptions) (CustomerPickupPushResult, error) {
 	if !customerHubLiveAllowed() {
 		return CustomerPickupPushResult{}, ErrPickupPushDisabled
 	}
@@ -647,9 +774,22 @@ func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, 
 	if config.HubType != "sub2api" && config.HubType != "cpa" {
 		return CustomerPickupPushResult{}, ErrPickupPushUnsupported
 	}
-	adapter, err := NewCustomerHubHTTPAdapter(config, client)
+	adapter, config, proxyFallbackDirect, err := newPickupHubAdapterWithProxyFallback(ctx, config, client, options.Sub2ProxyID)
 	if err != nil {
 		return CustomerPickupPushResult{}, err
+	}
+	if proxyFallbackDirect && options.Sub2ProxyID != nil {
+		proxyID := *options.Sub2ProxyID
+		// The configured IP is treated as optional routing, never as a reason
+		// to make a newly bought batch unusable. Keep the saved customer
+		// setting intact and route this automatic push through Hub direct.
+		repository.noteAutoReplenishProxyFallbackDirect(ctx, principal, publicID, proxyID)
+		repository.observeSub2ProxyFailureForOrder(ctx, principal, config, proxyID, now)
+		log.Printf("auto replenishment proxy fallback direct organization_id=%s order_id=%s hub_id=%s proxy_id=%d", principal.OrganizationID, publicID, hubPublicID, proxyID)
+	} else if options.Sub2ProxyID != nil {
+		_ = repository.observeSub2ProxySuccess(
+			ctx, principal.OrganizationID, config.InternalID, *options.Sub2ProxyID, now,
+		)
 	}
 	// Reclaim stranded running before this order's claim, even when AR worker is idle.
 	// Sweep errors must not block a live push.
@@ -1337,7 +1477,8 @@ func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliver
 		AccountConcurrency int    `json:"account_concurrency,omitempty"`
 		AccountPriority    int    `json:"account_priority"`
 		UpdateExisting     bool   `json:"update_existing,omitempty"`
-	}{hubType, baseURL, apiKeyFingerprint, sub2ImportContractVersion, content, sub2ImportName(item.Sub2Account, item), groups, accountConcurrency, accountPriority, config.UpdateExisting})
+		Sub2ProxyID        *int64 `json:"sub2_proxy_id,omitempty"`
+	}{hubType, baseURL, apiKeyFingerprint, sub2ImportContractVersion, content, sub2ImportName(item.Sub2Account, item), groups, accountConcurrency, accountPriority, config.UpdateExisting, config.Sub2ProxyID})
 	return sha256Hex(payload)
 }
 
@@ -1398,6 +1539,41 @@ func pickupPushGenerationCompatibility(state, existingDigest, requestDigest, _ s
 		return pickupPushGenerationPreserveSucceeded
 	}
 	return pickupPushGenerationFailClosed
+}
+
+func pickupPushGenerationCompatibilityWithProxyFallback(
+	state, existingDigest, requestDigest, legacyDigest, fallbackDigest string,
+) pickupPushGenerationAction {
+	action := pickupPushGenerationCompatibility(state, existingDigest, requestDigest, legacyDigest)
+	if action != pickupPushGenerationFailClosed || existingDigest != fallbackDigest {
+		return action
+	}
+	// A retryable operation created with the failed primary proxy is safe to
+	// replay through direct: the import idempotency key is unchanged and the
+	// remote request has not been proven successful. Unknown outcomes remain
+	// fail-closed until the normal Sub2 reconciliation path proves absence.
+	switch state {
+	case "queued", "running", string(supplyOperationRetryable):
+		return pickupPushGenerationCompatible
+	default:
+		return action
+	}
+}
+
+func pickupPushFallbackDigest(config CustomerHubAdapterConfig, item SupplyDeliveryItem) string {
+	if config.Sub2ProxyFallbackFromID != nil && *config.Sub2ProxyFallbackFromID > 0 {
+		primary := config
+		primary.Sub2ProxyID = config.Sub2ProxyFallbackFromID
+		primary.Sub2ProxyFallbackFromID = nil
+		return pickupPushRequestDigest(primary, item)
+	}
+	if config.Sub2ProxyID != nil && *config.Sub2ProxyID > 0 {
+		direct := config
+		direct.Sub2ProxyID = nil
+		direct.Sub2ProxyFallbackFromID = nil
+		return pickupPushRequestDigest(direct, item)
+	}
+	return ""
 }
 
 func preparePickupDeliveryForHub(delivery *pickupSub2Delivery, hubType string, now time.Time) error {
@@ -1524,8 +1700,9 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 		if err != nil {
 			return nil, 0, fmt.Errorf("load pickup push operation: %w", err)
 		}
-		generation := pickupPushGenerationCompatibility(
+		generation := pickupPushGenerationCompatibilityWithProxyFallback(
 			state, existingDigest, digest, pickupPushLegacyRequestDigest(config, item),
+			pickupPushFallbackDigest(config, item),
 		)
 		switch generation {
 		case pickupPushGenerationPreserveSucceeded:

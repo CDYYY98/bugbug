@@ -28,6 +28,21 @@ func TestParseSupplyServiceExpiry(t *testing.T) {
 	}
 }
 
+func TestParseSupplyServiceExpiryNaiveUsesShanghai(t *testing.T) {
+	now := time.Date(2026, 8, 15, 17, 30, 0, 0, time.UTC) // 01:30 Beijing on Aug 16
+	parsed, err := parseSupplyServiceExpiry("2026-08-16T09:00", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, 8, 16, 9, 0, 0, 0, shelfLocation).UTC()
+	if !parsed.Equal(want) {
+		t.Fatalf("naive expiry = %s, want Shanghai %s", parsed, want)
+	}
+	if parsed.Equal(time.Date(2026, 8, 16, 9, 0, 0, 0, time.UTC)) {
+		t.Fatal("naive YYYY-MM-DDTHH:mm must not be treated as UTC")
+	}
+}
+
 func TestSupplyUploadHTTPContractAllows256MiBPayload(t *testing.T) {
 	if maxSupplyUploadPayloadBytes < 256<<20 || maxSupplyUploadBytes < 256<<20 {
 		t.Fatalf("supply upload payload limit = %d, want at least 256 MiB", maxSupplyUploadPayloadBytes)

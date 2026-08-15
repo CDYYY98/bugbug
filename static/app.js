@@ -49,7 +49,7 @@ async function loadCurrentActor() {
 function formatTime(value) {
   if (!value) return "--";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("zh-CN", { hour12: false });
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
 }
 
 function statusBadge(text, kind = "muted") {

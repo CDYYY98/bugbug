@@ -198,6 +198,52 @@ func TestCustomerHubCapacityInsightsMigrationContract(t *testing.T) {
 	}
 }
 
+func TestSub2AutoReplenishProxyMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/056_sub2_auto_replenish_proxy.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"sub2_proxy_mode",
+		"sub2_proxy_id",
+		"sub2_proxy_name",
+		"sub2_proxy_fingerprint",
+		"customer_auto_replenish_runs",
+		"CHECK (sub2_proxy_id IS NULL OR sub2_proxy_id > 0)",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 056 missing %q", required)
+		}
+	}
+}
+
+func TestSub2ProxyFailoverMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/057_sub2_proxy_failover.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"customer_sub2_proxy_failovers",
+		"primary_proxy_id",
+		"fallback_mode",
+		"failure_count",
+		"lease_token",
+		"customer_sub2_proxy_failovers_active_uq",
+		"customer_sub2_proxy_failovers_due_idx",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 057 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"access_token", "refresh_token", "proxy_password", "api_key_cipher"} {
+		if strings.Contains(strings.ToLower(source), forbidden) {
+			t.Fatalf("migration 057 must not persist %q", forbidden)
+		}
+	}
+}
+
 func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	want := []string{
 		"028_strict_agent_rate_ladder.sql",
@@ -228,6 +274,8 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"053_retail_401_recovery_probe.sql",
 		"054_customer_hub_capacity_insights.sql",
 		"055_runtime_leases.sql",
+		"056_sub2_auto_replenish_proxy.sql",
+		"057_sub2_proxy_failover.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

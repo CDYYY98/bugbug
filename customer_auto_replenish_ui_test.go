@@ -258,3 +258,41 @@ func TestCustomerHubSelectionRouteIsRegistered(t *testing.T) {
 		t.Fatal("Hub deletion route is not registered")
 	}
 }
+
+func TestCustomerAutoReplenishUIExposesSub2ProxyFailoverControls(t *testing.T) {
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`id="sub2-proxy-card"`,
+		`data-proxy-mode="none"`,
+		`data-proxy-mode="custom"`,
+		`data-proxy-mode="hub"`,
+		`name="sub2_proxy_mode"`,
+		`name="sub2_proxy_url"`,
+		`name="sub2_proxy_id"`,
+		`id="sub2-proxy-refresh"`,
+		`/proxies`,
+		`function loadSub2ProxyOptions`,
+		`function syncSub2ProxyModeUI`,
+		`sub2_proxy_mode:proxyMode`,
+		`sub2_proxy_id:proxyID`,
+		`sub2_proxy_url:proxyURL`,
+		`只有 Hub 明确判定代理失效，才临时改走直连`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer UI missing Sub2 proxy failover control %q", fragment)
+		}
+	}
+	for _, forbidden := range []string{
+		`name="sub2_proxy_password"`,
+		`name="sub2_proxy_admin_key"`,
+		`proxy.password`,
+	} {
+		if strings.Contains(page, forbidden) {
+			t.Fatalf("customer UI must not expose proxy secret field %q", forbidden)
+		}
+	}
+}

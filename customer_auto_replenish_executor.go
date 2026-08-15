@@ -291,6 +291,7 @@ type CustomerAutoReplenishRun struct {
 	SettingsVersion int64             `json:"-"`
 	RunVersion      int64             `json:"-"`
 	AutoPush        bool              `json:"auto_push_enabled"`
+	Sub2ProxyID     *int64            `json:"sub2_proxy_id,omitempty"`
 	Principal       CustomerPrincipal `json:"-"`
 }
 
@@ -320,6 +321,7 @@ type liveAutoReplenishPolicy struct {
 	CooldownMinutes              int
 	MaxBudgetFen                 int64
 	AutoPush                     bool
+	Sub2ProxyID                  *int64
 	LastExecutionAt              *time.Time
 }
 
@@ -738,7 +740,8 @@ func (repository *CustomerRepository) claimDueAutoReplenishPolicies(ctx context.
 		       settings.schedule_remaining_quantity, settings.next_schedule_at,
 		       settings.schedule_cycle_started_at,
 		       settings.poll_interval_seconds, settings.cooldown_minutes,
-		       settings.max_budget_fen, settings.auto_push_enabled, settings.last_execution_at
+		       settings.max_budget_fen, settings.auto_push_enabled, settings.sub2_proxy_id,
+		       settings.last_execution_at
 		FROM customer_auto_replenish_settings settings
 		JOIN customer_organizations organization ON organization.id = settings.organization_id
 		JOIN customer_hub_connections hub ON hub.id = settings.hub_connection_id
@@ -780,7 +783,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishPolicies(ctx context.
 			&policy.ScheduleRemaining, &policy.NextScheduleAt,
 			&policy.ScheduleCycleStartedAt,
 			&policy.PollIntervalSeconds, &policy.CooldownMinutes,
-			&policy.MaxBudgetFen, &policy.AutoPush, &policy.LastExecutionAt,
+			&policy.MaxBudgetFen, &policy.AutoPush, &policy.Sub2ProxyID, &policy.LastExecutionAt,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -853,12 +856,28 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	availableSet := false
 	capacityUnavailable := false
 	approximate := false
+	proxyFallbackDirect := false
 	var utilizationPercent *int
 	for _, config := range configs {
 		adapter, adapterErr := NewCustomerHubHTTPAdapter(config, client)
 		if adapterErr != nil {
 			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "hub_adapter_invalid", redactedAutoReplenishError(adapterErr, "Hub 配置不可用"), nil, now)
 			return false, nil
+		}
+		if config.Sub2ProxyID != nil && *config.Sub2ProxyID > 0 {
+			proxyCheckCtx, proxyCheckCancel := context.WithTimeout(ctx, 5*time.Second)
+			proxyHealth, proxyHealthErr := adapter.CheckSub2ProxyHealth(proxyCheckCtx, *config.Sub2ProxyID)
+			proxyCheckCancel()
+			if proxyHealthErr != nil || !proxyHealth.ProbeKnown {
+				repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "sub2_proxy_health_unknown", "Sub2API 代理状态无法确认，已暂停本轮补池", nil, now)
+				return false, nil
+			}
+			if proxyHealth.Healthy {
+				_ = repository.observeSub2ProxySuccess(ctx, policy.Principal.OrganizationID, config.InternalID, *config.Sub2ProxyID, now)
+			} else {
+				proxyFallbackDirect = true
+				repository.observeSub2ProxyFailureForOrder(ctx, policy.Principal, config, *config.Sub2ProxyID, now)
+			}
 		}
 		snapshot, snapshotErr := adapter.SnapshotCapacity(ctx, now, lead)
 		if snapshotErr != nil {
@@ -920,6 +939,9 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	if capacityUnavailable && quantity >= 1 {
 		reason = reason + "_capacity_soft"
 	}
+	if proxyFallbackDirect {
+		reason += "_proxy_fallback_direct"
+	}
 	if quantity < 1 {
 		if policy.UtilizationTriggerEnabled && reason == "utilization_unavailable" {
 			reason = "hub_concurrency_unavailable"
@@ -965,14 +987,18 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 // failed cycles on a cooldown-sized wall bucket. Binding last_execution_at lets a
 // succeeded run unlock the next buy (ops/schedule) without waiting for that bucket
 // to roll, while unchanged last_execution_at keeps failure spam inside one bucket.
-func autoReplenishIdempotencyDigest(organizationID, hubInternalID, productCode string, lastExecutionAt *time.Time, now time.Time, pollIntervalSeconds, cooldownMinutes int) string {
+func autoReplenishIdempotencyDigest(organizationID, hubInternalID, productCode string, lastExecutionAt *time.Time, now time.Time, pollIntervalSeconds, cooldownMinutes int, proxyIDs ...*int64) string {
 	lastExecUnix := int64(0)
 	if lastExecutionAt != nil {
 		lastExecUnix = lastExecutionAt.UTC().Unix()
 	}
 	bucketSeconds := int64(max(cooldownMinutes*60, pollIntervalSeconds, 1))
 	rateBucket := now.UTC().Unix() / bucketSeconds
-	return sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", organizationID, hubInternalID, productCode, lastExecUnix, rateBucket)))
+	seed := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", organizationID, hubInternalID, productCode, lastExecUnix, rateBucket)
+	if len(proxyIDs) > 0 && proxyIDs[0] != nil && *proxyIDs[0] > 0 {
+		seed += fmt.Sprintf("\x00proxy:%d", *proxyIDs[0])
+	}
+	return sha256Hex([]byte(seed))
 }
 
 func autoReplenishPolicyConfigPredicate(alias string) string {
@@ -982,13 +1008,14 @@ func autoReplenishPolicyConfigPredicate(alias string) string {
 		  AND %s.hub_connection_id=$3
 		  AND %s.auto_push_enabled=$4
 		  AND %s.max_budget_fen=$5
+		  AND %s.sub2_proxy_id IS NOT DISTINCT FROM $6
 		  AND EXISTS (
 		    SELECT 1
 		    FROM customer_hub_connections hub
 		    WHERE hub.id=%s.hub_connection_id
 		      AND hub.organization_id=%s.organization_id
 		      AND hub.live_push_enabled=TRUE
-		  )`, alias, alias, alias, alias, alias, alias, alias, alias)
+		  )`, alias, alias, alias, alias, alias, alias, alias, alias, alias)
 }
 
 func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context, policy liveAutoReplenishPolicy, reason string, available, quantity int, quote int64, now time.Time) (bool, error) {
@@ -1004,6 +1031,7 @@ func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context
 	digest := autoReplenishIdempotencyDigest(
 		policy.Principal.OrganizationID, policy.HubInternalID, policy.ProductCode,
 		policy.LastExecutionAt, now, policy.PollIntervalSeconds, policy.CooldownMinutes,
+		policy.Sub2ProxyID,
 	)
 	scheduleCycleStartedAt := policy.ScheduleCycleStartedAt
 	if policy.ScheduleRemaining < 1 {
@@ -1022,7 +1050,7 @@ func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context
 		WHERE settings.organization_id=$1
 		FOR UPDATE`, autoReplenishPolicyConfigPredicate("settings")),
 		policy.Principal.OrganizationID, policy.ProductCode, policy.HubInternalID,
-		policy.AutoPush, policy.MaxBudgetFen,
+		policy.AutoPush, policy.MaxBudgetFen, policy.Sub2ProxyID,
 	).Scan(&currentVersion, &compatible); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
@@ -1037,14 +1065,14 @@ func (repository *CustomerRepository) insertAutoReplenishRun(ctx context.Context
 			id, public_id, organization_id, settings_version, hub_connection_id,
 			product_code, trigger_reason, idempotency_key_sha256,
 			hub_available_before, requested_quantity, quoted_total_fen,
-			max_budget_fen, auto_push_enabled, schedule_cycle_started_at,
+			max_budget_fen, auto_push_enabled, sub2_proxy_id, schedule_cycle_started_at,
 			state, next_attempt_at,
 			created_at, updated_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'queued',$15,$15,$15)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'queued',$16,$16,$16)
 		ON CONFLICT DO NOTHING`, id, publicID, policy.Principal.OrganizationID,
 		policy.SettingsVersion+1, policy.HubInternalID, policy.ProductCode, reason,
 		digest, available, quantity, quote, policy.MaxBudgetFen, policy.AutoPush,
-		scheduleCycleStartedAt, now)
+		policy.Sub2ProxyID, scheduleCycleStartedAt, now)
 	if err != nil {
 		return false, fmt.Errorf("insert auto-replenish run: %w", err)
 	}
@@ -1083,7 +1111,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 		       user_account.email_normalized, user_account.display_name, user_account.role_code,
 		       run.settings_version, hub.public_id, run.product_code, run.trigger_reason,
 		       run.hub_available_before, run.requested_quantity, run.quoted_total_fen,
-		       run.max_budget_fen, run.auto_push_enabled,
+		       run.max_budget_fen, run.auto_push_enabled, run.sub2_proxy_id,
 		       COALESCE(run.pickup_order_public_id, ''), run.state, run.attempt_count,
 		       run.run_version, run.next_attempt_at, run.last_error,
 		       run.created_at, run.updated_at, run.completed_at,
@@ -1118,7 +1146,7 @@ func (repository *CustomerRepository) claimDueAutoReplenishRuns(ctx context.Cont
 			&principal.DisplayName, &principal.Role, &run.SettingsVersion,
 			&run.HubID, &run.ProductCode, &run.TriggerReason, &run.HubAvailable,
 			&run.RequestedQuantity, &run.QuotedTotalFen, &run.MaxBudgetFen,
-			&run.AutoPush, &run.PickupOrderID, &run.State, &run.AttemptCount,
+			&run.AutoPush, &run.Sub2ProxyID, &run.PickupOrderID, &run.State, &run.AttemptCount,
 			&run.RunVersion, &run.NextAttemptAt, &run.LastError, &run.CreatedAt,
 			&run.UpdatedAt, &run.CompletedAt,
 			&run.ProcurementCompletedAt, &run.DeliveredQuantity,
@@ -1233,6 +1261,11 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 			    WHERE active_run.id=$5 AND active_run.run_version=$6
 			  )
 			  AND auto_push_enabled=$9
+			  AND sub2_proxy_id IS NOT DISTINCT FROM (
+			    SELECT active_run.sub2_proxy_id
+			    FROM customer_auto_replenish_runs active_run
+			    WHERE active_run.id=$5 AND active_run.run_version=$6
+			  )
 			  AND version=$7
 			  AND EXISTS (
 			    SELECT 1 FROM customer_hub_connections hub
@@ -2013,6 +2046,7 @@ func (repository *CustomerRepository) autoReplenishRunConfigCurrent(
 		       AND settings.hub_connection_id=run.hub_connection_id
 		       AND settings.auto_push_enabled=$3
 		       AND settings.max_budget_fen=$4
+		       AND settings.sub2_proxy_id IS NOT DISTINCT FROM run.sub2_proxy_id
 		       AND EXISTS (
 		         SELECT 1
 		         FROM customer_hub_connections hub
@@ -2081,11 +2115,12 @@ func (repository *CustomerRepository) updateDetachedAutoReplenishSettings(
 		  )
 		  AND auto_push_enabled=$4
 		  AND max_budget_fen=$5
+		  AND sub2_proxy_id IS NOT DISTINCT FROM $11
 		  AND last_order_public_id=$7
 		RETURNING version`,
 		run.Principal.OrganizationID, run.ProductCode, run.HubID,
 		run.AutoPush, run.MaxBudgetFen, autoReplenishRunSettingsVersion(run),
-		run.PickupOrderID, trigger, message, expedite,
+		run.PickupOrderID, trigger, message, expedite, run.Sub2ProxyID,
 	).Scan(&nextSettingsVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -2492,16 +2527,17 @@ func (repository *CustomerRepository) setAutoReplenishPolicyStatusForHubLiveStat
 		  AND hub_connection_id=$9
 		  AND auto_push_enabled=$10
 		  AND max_budget_fen=$11
+		  AND sub2_proxy_id IS NOT DISTINCT FROM $12
 		  AND EXISTS (
 		    SELECT 1
 		    FROM customer_hub_connections hub
 		    WHERE hub.id=customer_auto_replenish_settings.hub_connection_id
 		      AND hub.organization_id=customer_auto_replenish_settings.organization_id
-		      AND ($12::boolean IS NULL OR hub.live_push_enabled=$12)
+		      AND ($13::boolean IS NULL OR hub.live_push_enabled=$13)
 		  )`,
 		policy.Principal.OrganizationID, state, reason, message, available, now,
 		policy.SettingsVersion, policy.ProductCode, policy.HubInternalID,
-		policy.AutoPush, policy.MaxBudgetFen, expectedHubLivePush)
+		policy.AutoPush, policy.MaxBudgetFen, policy.Sub2ProxyID, expectedHubLivePush)
 }
 
 func hubRunningLeaseTimeout() time.Duration {
@@ -2614,7 +2650,7 @@ func (repository *CustomerRepository) ListAutoReplenishRuns(ctx context.Context,
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT run.public_id, hub.public_id, run.product_code, run.trigger_reason,
 		       run.hub_available_before, run.requested_quantity, run.quoted_total_fen,
-		       run.max_budget_fen, run.auto_push_enabled, COALESCE(run.pickup_order_public_id, ''), run.state,
+		       run.max_budget_fen, run.auto_push_enabled, run.sub2_proxy_id, COALESCE(run.pickup_order_public_id, ''), run.state,
 		       run.attempt_count, run.next_attempt_at, run.last_error,
 		       run.created_at, run.updated_at, run.completed_at,
 		       run.procurement_completed_at, run.delivered_quantity, run.schedule_cycle_started_at,
@@ -2633,7 +2669,7 @@ func (repository *CustomerRepository) ListAutoReplenishRuns(ctx context.Context,
 		var item CustomerAutoReplenishRun
 		if err := rows.Scan(&item.PublicID, &item.HubID, &item.ProductCode,
 			&item.TriggerReason, &item.HubAvailable, &item.RequestedQuantity,
-			&item.QuotedTotalFen, &item.MaxBudgetFen, &item.AutoPush, &item.PickupOrderID,
+			&item.QuotedTotalFen, &item.MaxBudgetFen, &item.AutoPush, &item.Sub2ProxyID, &item.PickupOrderID,
 			&item.State, &item.AttemptCount, &item.NextAttemptAt, &item.LastError,
 			&item.CreatedAt, &item.UpdatedAt, &item.CompletedAt,
 			&item.ProcurementCompletedAt, &item.DeliveredQuantity, &item.ScheduleCycleStartedAt,

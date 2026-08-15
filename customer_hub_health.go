@@ -56,6 +56,10 @@ func (err *CustomerHubManagementError) Unauthorized() bool {
 	return err != nil && err.StatusCode == http.StatusUnauthorized
 }
 
+func (err *CustomerHubManagementError) Forbidden() bool {
+	return err != nil && err.StatusCode == http.StatusForbidden
+}
+
 func (err *CustomerHubManagementError) NotFound() bool {
 	return err != nil && err.StatusCode == http.StatusNotFound
 }
@@ -82,15 +86,18 @@ func isSub2AccountNotFound(err error) bool {
 // CustomerHubAccountHealth is the non-secret account state needed by the
 // after-sales health worker. ExpiresAt is normalized to UTC.
 type CustomerHubAccountHealth struct {
-	ID              int64      `json:"id"`
-	Name            string     `json:"name"`
-	Status          string     `json:"status"`
-	Schedulable     bool       `json:"schedulable"`
-	Email           string     `json:"email"`
-	WorkspaceID     string     `json:"workspace_id"`
-	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
-	ErrorMessage    string     `json:"error_message"`
-	HasRefreshToken bool       `json:"has_refresh_token"`
+	ID                    int64      `json:"id"`
+	Name                  string     `json:"name"`
+	Status                string     `json:"status"`
+	Schedulable           bool       `json:"schedulable"`
+	ProxyIDPresent        bool       `json:"-"`
+	ProxyID               *int64     `json:"proxy_id,omitempty"`
+	ProxyFallbackOriginID *int64     `json:"proxy_fallback_origin_id,omitempty"`
+	Email                 string     `json:"email"`
+	WorkspaceID           string     `json:"workspace_id"`
+	ExpiresAt             *time.Time `json:"expires_at,omitempty"`
+	ErrorMessage          string     `json:"error_message"`
+	HasRefreshToken       bool       `json:"has_refresh_token"`
 }
 
 // CustomerHubAccountTestResult separates the management request status from
@@ -151,6 +158,42 @@ func (adapter *CustomerHubHTTPAdapter) ApplySub2OAuthCredentials(ctx context.Con
 	if err := adapter.enableSub2AccountScheduling(ctx, id); err != nil {
 		log.Printf("sub2 account %d credentials applied but enabling schedulable failed: %v", id, err)
 		return err
+	}
+	return nil
+}
+
+// UpdateSub2AccountProxy changes only the routing proxy of an existing account.
+// Sub2API uses proxy_id=0 to clear the proxy and route directly.
+func (adapter *CustomerHubHTTPAdapter) UpdateSub2AccountProxy(ctx context.Context, id int64, proxyID *int64, idempotencyKey string) error {
+	if err := adapter.requireSub2HealthAdapter(); err != nil {
+		return err
+	}
+	if id <= 0 {
+		return errors.New("sub2 account id must be positive")
+	}
+	payloadProxyID := int64(0)
+	if proxyID != nil {
+		if *proxyID <= 0 {
+			return errors.New("sub2 proxy id must be positive when configured")
+		}
+		payloadProxyID = *proxyID
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodPut, sub2HealthPath+"/"+strconv.FormatInt(id, 10), map[string]any{"proxy_id": payloadProxyID})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(idempotencyKey) != "" {
+		request.Header.Set("Idempotency-Key", strings.TrimSpace(idempotencyKey))
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return ErrSupplyOperationUncertain
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return newCustomerHubManagementError("update_account_proxy", response.StatusCode, body, response.Status)
+	}
+	if message := sub2ManagementEnvelopeError(body); message != "" {
+		return &CustomerHubManagementError{Operation: "update_account_proxy", StatusCode: response.StatusCode, Message: message}
 	}
 	return nil
 }
@@ -976,22 +1019,24 @@ func decodeSub2RawValue(decoder *json.Decoder) (json.RawMessage, error) {
 }
 
 type sub2AccountHealthWire struct {
-	ID                json.RawMessage `json:"id"`
-	Name              json.RawMessage `json:"name"`
-	Status            json.RawMessage `json:"status"`
-	Schedulable       json.RawMessage `json:"schedulable"`
-	Email             json.RawMessage `json:"email"`
-	ParentEmail       json.RawMessage `json:"parent_email"`
-	WorkspaceID       json.RawMessage `json:"workspace_id"`
-	ChatGPTAccountID  json.RawMessage `json:"chatgpt_account_id"`
-	AccountID         json.RawMessage `json:"account_id"`
-	AccessToken       json.RawMessage `json:"access_token"`
-	ExpiresAt         json.RawMessage `json:"expires_at"`
-	ErrorMessage      json.RawMessage `json:"error_message"`
-	HasRefreshToken   json.RawMessage `json:"has_refresh_token"`
-	Credentials       json.RawMessage `json:"credentials"`
-	CredentialsStatus json.RawMessage `json:"credentials_status"`
-	Extra             json.RawMessage `json:"extra"`
+	ID                    json.RawMessage `json:"id"`
+	Name                  json.RawMessage `json:"name"`
+	Status                json.RawMessage `json:"status"`
+	Schedulable           json.RawMessage `json:"schedulable"`
+	Email                 json.RawMessage `json:"email"`
+	ParentEmail           json.RawMessage `json:"parent_email"`
+	WorkspaceID           json.RawMessage `json:"workspace_id"`
+	ChatGPTAccountID      json.RawMessage `json:"chatgpt_account_id"`
+	AccountID             json.RawMessage `json:"account_id"`
+	AccessToken           json.RawMessage `json:"access_token"`
+	ExpiresAt             json.RawMessage `json:"expires_at"`
+	ErrorMessage          json.RawMessage `json:"error_message"`
+	HasRefreshToken       json.RawMessage `json:"has_refresh_token"`
+	Credentials           json.RawMessage `json:"credentials"`
+	CredentialsStatus     json.RawMessage `json:"credentials_status"`
+	Extra                 json.RawMessage `json:"extra"`
+	ProxyID               json.RawMessage `json:"proxy_id"`
+	ProxyFallbackOriginID json.RawMessage `json:"proxy_fallback_origin_id"`
 }
 
 type sub2AccountCredentialsWire struct {
@@ -1030,12 +1075,56 @@ func (wire sub2AccountHealthWire) account() (CustomerHubAccountHealth, error) {
 	if !hasRefreshToken {
 		hasRefreshToken, _ = sub2RawBool(credentials.HasRefreshToken)
 	}
+	proxyID, proxyIDPresent := parseSub2ProxyIDRaw(wire.ProxyID)
+	var proxyFallbackOriginID *int64
+	if value, valid := sub2RawInt64(wire.ProxyFallbackOriginID); valid && value > 0 {
+		proxyFallbackOriginID = &value
+	}
 	return CustomerHubAccountHealth{
 		ID: id, Name: sub2RawString(wire.Name), Status: sub2RawString(wire.Status),
 		Schedulable: sub2RawBoolValue(wire.Schedulable), Email: normalizedEmail(email),
 		WorkspaceID: normalizeHubWorkspaceID(workspaceID), ExpiresAt: sub2RawExpiry(wire.ExpiresAt),
+		ProxyIDPresent: proxyIDPresent, ProxyID: proxyID, ProxyFallbackOriginID: proxyFallbackOriginID,
 		ErrorMessage: sub2RawString(wire.ErrorMessage), HasRefreshToken: hasRefreshToken,
 	}, nil
+}
+
+func parseSub2ProxyIDRaw(raw json.RawMessage) (*int64, bool) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, false
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, true
+	}
+	value, valid := sub2RawInt64(raw)
+	if !valid || value < 0 {
+		return nil, false
+	}
+	if value == 0 {
+		return nil, true
+	}
+	return &value, true
+}
+
+func parseSub2ProxyIDField(object map[string]any) (*int64, bool) {
+	if object == nil {
+		return nil, false
+	}
+	raw, present := object["proxy_id"]
+	if !present {
+		return nil, false
+	}
+	if raw == nil {
+		return nil, true
+	}
+	value, valid := int64FromAny(raw)
+	if !valid || value < 0 {
+		return nil, false
+	}
+	if value == 0 {
+		return nil, true
+	}
+	return &value, true
 }
 
 func sub2RawAny(raw json.RawMessage) any {

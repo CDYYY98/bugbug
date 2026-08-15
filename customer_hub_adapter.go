@@ -81,8 +81,12 @@ type CustomerHubAdapterConfig struct {
 	OpenAIPassthrough      bool
 	MonitorIntervalSeconds int
 	UpdateExisting         bool
-	LivePushEnabled        bool
-	PersistMonitorGroup    func(ctx context.Context, groupID int, name string) error
+	Sub2ProxyID            *int64
+	// Internal generation evidence for an automatic-replenishment direct
+	// fallback. It is not serialized into the Hub import payload.
+	Sub2ProxyFallbackFromID *int64
+	LivePushEnabled         bool
+	PersistMonitorGroup     func(ctx context.Context, groupID int, name string) error
 }
 
 type CustomerHubCapacitySnapshot struct {
@@ -875,6 +879,7 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 		content, name, groupIDs,
 		adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting,
 		adapter.config.AccountLoadFactor, adapter.config.ImportModels, adapter.config.OpenAIPassthrough,
+		adapter.config.Sub2ProxyID,
 	)
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2ImportPath, payload)
 	if err != nil {

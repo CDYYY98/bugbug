@@ -75,6 +75,12 @@ type CustomerAutoReplenishSettings struct {
 	AutoRepushOnCredentialUpdate bool       `json:"auto_repush_on_credential_update"`
 	DeleteCPAOnTTL               bool       `json:"delete_cpa_on_ttl"`
 	DeleteCPAWsOn402             bool       `json:"delete_cpa_ws_on_402"`
+	Sub2ProxyMode                string     `json:"sub2_proxy_mode"`
+	Sub2ProxyID                  *int64     `json:"sub2_proxy_id,omitempty"`
+	Sub2ProxyName                string     `json:"sub2_proxy_name,omitempty"`
+	Sub2ProxyConfigured          bool       `json:"sub2_proxy_configured"`
+	Sub2ProxyURL                 string     `json:"-"`
+	Sub2ProxyFingerprint         string     `json:"-"`
 	// TriggerMode is retained for legacy clients. New clients configure the
 	// independent projected-interruption, utilization, and schedule triggers.
 	TriggerMode string `json:"trigger_mode"`
@@ -84,6 +90,9 @@ const (
 	autoReplenishTriggerSchedule  = "schedule"
 	autoReplenishTriggerWatermark = "watermark"
 	autoReplenishTriggerBoth      = "both"
+	autoReplenishSub2ProxyNone    = "none"
+	autoReplenishSub2ProxyCustom  = "custom"
+	autoReplenishSub2ProxyHub     = "hub"
 )
 
 func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSettings {
@@ -116,6 +125,7 @@ func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSe
 		AutoRepushOnCredentialUpdate: true,
 		DeleteCPAOnTTL:               true,
 		DeleteCPAWsOn402:             true,
+		Sub2ProxyMode:                autoReplenishSub2ProxyNone,
 		TriggerMode:                  autoReplenishTriggerWatermark,
 		ExecutionNote:                "策略可保存并回读；当前不会自动创建订单或访问外部 Hub。",
 	}

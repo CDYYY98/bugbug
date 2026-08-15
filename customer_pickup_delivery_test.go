@@ -1,7 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -172,6 +177,123 @@ func TestPickupPushRequestDigestNormalizesGroupOrder(t *testing.T) {
 	withMonitor.MonitorGroupID = 12
 	if pickupPushRequestDigest(left, item) == pickupPushRequestDigest(withMonitor, item) {
 		t.Fatal("monitor group id must change the push request digest")
+	}
+}
+
+func TestPickupPushRequestDigestBindsSub2Proxy(t *testing.T) {
+	item := SupplyDeliveryItem{Sub2Account: json.RawMessage(`{"credentials":{"email":"a@example.test"}}`)}
+	without := CustomerHubAdapterConfig{HubType: "sub2api", AccountConcurrency: 20}
+	id := int64(42)
+	with := without
+	with.Sub2ProxyID = &id
+	if pickupPushRequestDigest(without, item) == pickupPushRequestDigest(with, item) {
+		t.Fatal("changing Sub2 proxy must change the push request digest")
+	}
+	if pickupPushRequestDigest(without, item) != pickupPushRequestDigest(CustomerHubAdapterConfig{HubType: "sub2api", AccountConcurrency: 20}, item) {
+		t.Fatal("nil proxy must preserve the unbound digest")
+	}
+}
+
+func TestAutoReplenishProxyBindingIsScopedToBoundHub(t *testing.T) {
+	id := int64(42)
+	if got := autoReplenishProxyForHub(&id, "hub_sub2", "hub_cpa"); got != nil {
+		t.Fatalf("proxy leaked to a different Hub: %v", *got)
+	}
+	got := autoReplenishProxyForHub(&id, "hub_sub2", "HUB_SUB2")
+	if got == nil || *got != id {
+		t.Fatalf("proxy was not retained for its bound Hub: %v", got)
+	}
+	if got := autoReplenishProxyForHub(nil, "hub_sub2", "hub_sub2"); got != nil {
+		t.Fatalf("nil proxy unexpectedly became bound: %v", got)
+	}
+}
+
+func TestPickupHubAdapterFallsBackDirectWhenSub2ProxyIsUnhealthy(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	for _, healthy := range []bool{true, false} {
+		name := "unhealthy"
+		if healthy {
+			name = "healthy"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != sub2ProxiesPath+"/42"+sub2ProxyTestPathSuffix {
+					http.NotFound(w, r)
+					return
+				}
+				if r.Header.Get("x-api-key") != "proxy-health-key" {
+					http.Error(w, "missing key", http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`{"code":0,"data":{"success":` + fmt.Sprint(healthy) + `,"latency_ms":10}}`))
+			}))
+			defer server.Close()
+
+			proxyID := int64(42)
+			adapter, config, fallbackDirect, err := newPickupHubAdapterWithProxyFallback(
+				context.Background(),
+				CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "proxy-health-key"},
+				server.Client(),
+				&proxyID,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if adapter == nil || fallbackDirect == healthy {
+				t.Fatalf("adapter=%v fallback_direct=%v healthy=%v", adapter != nil, fallbackDirect, healthy)
+			}
+			payload := BuildSub2ImportPayload(`{"access_token":"x"}`, "account", nil, 1, 0, false, config.Sub2ProxyID)
+			if healthy {
+				if config.Sub2ProxyID == nil || *config.Sub2ProxyID != proxyID || adapter.config.Sub2ProxyID == nil {
+					t.Fatalf("healthy proxy was not bound: config=%#v adapter=%#v", config.Sub2ProxyID, adapter.config.Sub2ProxyID)
+				}
+				if payload["proxy_id"] != proxyID {
+					t.Fatalf("healthy import payload proxy_id = %#v", payload["proxy_id"])
+				}
+			} else if config.Sub2ProxyID != nil || adapter.config.Sub2ProxyID != nil {
+				t.Fatalf("unhealthy proxy survived direct fallback: config=%#v adapter=%#v", config.Sub2ProxyID, adapter.config.Sub2ProxyID)
+			} else if _, exists := payload["proxy_id"]; exists {
+				t.Fatalf("direct fallback payload still contains proxy_id: %#v", payload)
+			}
+		})
+	}
+}
+
+func TestPickupHubAdapterDoesNotFallbackWhenProxyProbeIsNotTrustworthy(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	tests := []struct {
+		name string
+		body string
+		code int
+	}{
+		{name: "management unauthorized", body: `{"detail":"invalid api key"}`, code: http.StatusUnauthorized},
+		{name: "malformed success", body: `not-json`, code: http.StatusOK},
+		{name: "missing probe result", body: `{"code":0,"data":{"message":"ok"}}`, code: http.StatusOK},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != sub2ProxiesPath+"/42"+sub2ProxyTestPathSuffix {
+					http.NotFound(w, r)
+					return
+				}
+				w.WriteHeader(test.code)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			proxyID := int64(42)
+			_, _, fallback, err := newPickupHubAdapterWithProxyFallback(
+				context.Background(),
+				CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "admin-key"},
+				server.Client(), &proxyID,
+			)
+			if err == nil || !errors.Is(err, ErrCustomerSub2ProxyHealthUnavailable) {
+				t.Fatalf("expected health-unavailable error, got fallback=%v err=%v", fallback, err)
+			}
+			if fallback {
+				t.Fatal("untrustworthy proxy probe must not enable direct fallback")
+			}
+		})
 	}
 }
 

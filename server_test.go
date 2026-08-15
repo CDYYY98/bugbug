@@ -1097,3 +1097,52 @@ func TestDeleteSelectedAccountsAPI(t *testing.T) {
 		t.Fatalf("accounts should be deleted: %#v", accounts)
 	}
 }
+
+func TestApplyCustomerPreviewRuntimePreservesFutureSchedule(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	next := now.Add(45 * time.Minute)
+	last := now.Add(-5 * time.Minute)
+	current := CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", ReplenishLimit: 10, ReplenishMinimum: 1,
+		ProjectedInterruptionEnabled: true, ReplenishOnETA: true,
+		InterruptionLeadMinutes: 10, ForecastLeadMinutes: 10,
+		ReplenishOnSchedule: true, ScheduleIntervalMinutes: 45, ScheduleQuantity: 2,
+		PollIntervalSeconds: 60, ExecutionMode: "live", HubID: "hub_test", LivePush: true,
+		TargetWatermark: 5, CooldownMinutes: 15, MaxBudgetFen: 500, FreshWindowMinutes: 20,
+		TargetHubIDs: []string{"hub_test", "hub_backup"}, NextScheduleAt: &next, LastExecutionAt: &last,
+	}
+	draft, err := normalizeAutoReplenishSettings(current, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if draft.NextScheduleAt != nil || draft.LastExecutionAt != nil {
+		t.Fatal("normalization precondition changed: expected runtime fields to require restoration")
+	}
+	applyCustomerPreviewRuntime(&draft, current, now)
+	if draft.NextScheduleAt == nil || !draft.NextScheduleAt.Equal(next) {
+		t.Fatalf("future schedule slot lost in draft preview: got %v, want %v", draft.NextScheduleAt, next)
+	}
+	if draft.LastExecutionAt == nil || !draft.LastExecutionAt.Equal(last) {
+		t.Fatalf("last execution lost in draft preview: got %v, want %v", draft.LastExecutionAt, last)
+	}
+	if len(draft.TargetHubIDs) != 2 || draft.TargetHubIDs[0] != "hub_test" || draft.TargetHubIDs[1] != "hub_backup" {
+		t.Fatalf("selected Hub targets lost in draft preview: got %#v", draft.TargetHubIDs)
+	}
+}
+
+func TestApplyCustomerPreviewRuntimeResetsChangedScheduleAfterFullInterval(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	oldNext := now.Add(10 * time.Minute)
+	current := CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", HubID: "hub_test",
+		ReplenishOnSchedule: true, ScheduleIntervalMinutes: 30, ScheduleQuantity: 1,
+		NextScheduleAt: &oldNext, ScheduleRemaining: 1,
+	}
+	draft := current
+	draft.ScheduleIntervalMinutes = 90
+	applyCustomerPreviewRuntime(&draft, current, now)
+	want := now.Add(90 * time.Minute)
+	if draft.NextScheduleAt == nil || !draft.NextScheduleAt.Equal(want) || draft.ScheduleRemaining != 0 || draft.ScheduleCycleStartedAt != nil {
+		t.Fatalf("changed draft schedule=%v remaining=%d cycle=%v, want %v/0/nil", draft.NextScheduleAt, draft.ScheduleRemaining, draft.ScheduleCycleStartedAt, want)
+	}
+}

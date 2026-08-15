@@ -257,6 +257,13 @@ paths:
             type: integer
             minimum: 1
             maximum: 100
+        - name: expiry_bucket_start
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+          description: When set, quote only sellable inventory in the selected 10-minute expiry bucket.
       responses:
         "200":
           content:
@@ -1355,17 +1362,27 @@ components:
           format: uri
         api_key_configured:
           type: boolean
-        admin_email:
-          type: string
-        admin_password_configured:
-          type: boolean
         group_ids:
           type: array
           items:
             type: integer
+        monitor_group_id:
+          type: integer
+        monitor_group_name:
+          type: string
         account_concurrency:
           type: integer
         account_priority:
+          type: integer
+        account_load_factor:
+          type: integer
+        import_models:
+          type: array
+          items:
+            type: string
+        openai_passthrough:
+          type: boolean
+        monitor_interval_seconds:
           type: integer
         update_existing:
           type: boolean
@@ -1392,11 +1409,6 @@ components:
         api_key:
           type: string
           writeOnly: true
-        admin_email:
-          type: string
-        admin_password:
-          type: string
-          writeOnly: true
         group_ids:
           type: array
           items:
@@ -1409,7 +1421,23 @@ components:
           type: integer
           minimum: 0
           maximum: 1000
+        account_load_factor:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        import_models:
+          type: array
+          items:
+            type: string
+        openai_passthrough:
+          type: boolean
+        monitor_interval_seconds:
+          type: integer
+          minimum: 5
+          maximum: 3600
         update_existing:
+          type: boolean
+        live_push_enabled:
           type: boolean
     AutoReplenishSettings:
       type: object

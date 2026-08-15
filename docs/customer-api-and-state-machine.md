@@ -112,7 +112,7 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 | `POST` | `/api/customer/redeem` | `200` | `{code}`；CDK 原子兑换入账。平台码仅顶级 1:1 到账。代理码按 `halfUp(票面 × 兑入费率 / 发行快照费率)` 到账，`amount_fen` 是到账、`face_fen` 是票面、`rate_adjusted` 表示是否折算。同一码重复提交 `409`，过期 `410`，缺发行快照 `409`，折算不足 1 分 `422`（码保持 unused） |
 | `GET` | `/api/customer/inventory?product=&quantity=` | `200` | FEFO 现货时效范围、预计单价/总价、完整锁款额；**不锁库存、不冻余额** |
 
-`quantity` 必须是 1–100 的整数；商品不存在或未启用 → `404`。
+`quantity`：API 为 1–3000 的整数，客户网页表单为 1–500；商品不存在或未启用 → `404`。
 
 ### 3.3 提货订单
 
@@ -125,7 +125,7 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 | `POST` | `/api/customer/pickup/orders/{id}/cancel` | `200` | 释放未捕获 hold |
 | `GET` | `/api/customer/pickup/orders/{id}/download?format=sub2` | `200` | 下载标准 Sub2 JSON；省略 `format` 时默认 Sub2 |
 | `GET` | `/api/customer/pickup/orders/{id}/download?format=cpa` | `200` | 下载 CPA ZIP：`manifest.json` + `accounts/item-NNNN.json` |
-| `POST` | `/api/customer/pickup/orders/{id}/push` | `200` | 请求体 `{"hub_id":"…"}`；手动/自动订单均可按指定 Hub 推送 Sub2 或 CPA |
+| `POST` | `/api/customer/pickup/orders/{id}/push` | `202` | 请求体 `{"hub_id":"…"}`；入队后立即返回，后台按 100 座一波导入。轮询 `GET /orders/{id}` 的 `hub_push_summaries` |
 | `GET` | `/api/customer/ledger` | `200` | `{"entries":[...]}` |
 
 **创建请求**

@@ -17,6 +17,8 @@ func TestClassifyHubPushSummary(t *testing.T) {
 		{"not started", CustomerHubPushSummary{Total: 4, Pending: 4}, "not_started"},
 		{"partial", CustomerHubPushSummary{Total: 4, Succeeded: 2, Pending: 2}, "partial"},
 		{"running wins", CustomerHubPushSummary{Total: 4, Succeeded: 2, Running: 1, Uncertain: 1}, "pushing"},
+		{"queued job is pushing before claim", CustomerHubPushSummary{Total: 4, Pending: 4, JobState: "queued"}, "pushing"},
+		{"running job is pushing before claim", CustomerHubPushSummary{Total: 4, Pending: 4, JobState: "running"}, "pushing"},
 		{"uncertain is distinct", CustomerHubPushSummary{Total: 4, Succeeded: 3, Uncertain: 1}, "verifying"},
 		{"retryable", CustomerHubPushSummary{Total: 4, Succeeded: 3, Retryable: 1}, "retryable"},
 		{"success", CustomerHubPushSummary{Total: 4, Succeeded: 4}, "succeeded"},

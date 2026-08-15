@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -21,14 +22,30 @@ import (
 const (
 	sub2ImportPath            = "/api/v1/admin/accounts/import/codex-session"
 	sub2ImportContractVersion = "sub2-codex-session-v4"
-	sub2AdminLoginPath        = "/api/v1/auth/login"
 	sub2GroupsPath            = "/api/v1/admin/groups"
 	sub2HealthPath            = "/api/v1/admin/accounts"
+	sub2ConcurrencyPath       = "/api/v1/admin/ops/concurrency"
 	cpaAuthFilesPath          = "/v0/management/auth-files"
 	cpaAuthFilesStatusPath    = "/v0/management/auth-files/status"
 	cpaAuthNamesCacheTTL      = 15 * time.Second
 	customerHubBodyLimit      = int64(8 << 20)
 )
+
+func hubImportHTTPTimeout() time.Duration {
+	return clampDuration(supplyEnvDurationDefault("CODEXFLOW_HUB_IMPORT_HTTP_TIMEOUT", 60*time.Second), 10*time.Second, 3*time.Minute)
+}
+
+func hubGroupsHTTPTimeout() time.Duration {
+	return clampDuration(supplyEnvDurationDefault("CODEXFLOW_HUB_GROUPS_HTTP_TIMEOUT", 5*time.Second), time.Second, 30*time.Second)
+}
+
+func hubImportHTTPClient() *http.Client {
+	return &http.Client{Timeout: hubImportHTTPTimeout()}
+}
+
+func hubGroupsHTTPClient() *http.Client {
+	return &http.Client{Timeout: hubGroupsHTTPTimeout()}
+}
 
 type CustomerHubResponseTooLargeError struct {
 	Limit         int64
@@ -46,21 +63,23 @@ func (err *CustomerHubResponseTooLargeError) Error() string {
 }
 
 type CustomerHubAdapterConfig struct {
-	InternalID          string
-	HubID               string
-	HubType             string
-	BaseURL             string
-	APIKey              string
-	AdminEmail          string
-	AdminPassword       string
-	GroupIDs            []int
-	MonitorGroupID      int
-	MonitorGroupName    string
-	AccountConcurrency  int
-	AccountPriority     int
-	UpdateExisting      bool
-	LivePushEnabled     bool
-	PersistMonitorGroup func(ctx context.Context, groupID int, name string) error
+	InternalID             string
+	HubID                  string
+	HubType                string
+	BaseURL                string
+	APIKey                 string
+	GroupIDs               []int
+	MonitorGroupID         int
+	MonitorGroupName       string
+	AccountConcurrency     int
+	AccountPriority        int
+	AccountLoadFactor      int
+	ImportModels           []string
+	OpenAIPassthrough      bool
+	MonitorIntervalSeconds int
+	UpdateExisting         bool
+	LivePushEnabled        bool
+	PersistMonitorGroup    func(ctx context.Context, groupID int, name string) error
 }
 
 type CustomerHubCapacitySnapshot struct {
@@ -71,10 +90,22 @@ type CustomerHubCapacitySnapshot struct {
 	Approximate bool      `json:"approximate"`
 }
 
+// CustomerHubConcurrencySnapshot contains a measurement returned by the Hub,
+// not the customer-configured per-account concurrency ceiling. Keeping those
+// concepts separate prevents a static configuration value from being presented
+// as live utilization.
+type CustomerHubConcurrencySnapshot struct {
+	Active             int       `json:"active"`
+	Capacity           int       `json:"capacity"`
+	UtilizationPercent int       `json:"utilization_percent"`
+	ObservedAt         time.Time `json:"observed_at"`
+}
+
 type CustomerHubGroup struct {
 	ID          int    `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	IsExclusive *bool  `json:"is_exclusive,omitempty"`
 }
 
 type CustomerHubProbeResult struct {
@@ -88,12 +119,6 @@ type CustomerHubProbeResult struct {
 type CustomerHubHTTPAdapter struct {
 	config CustomerHubAdapterConfig
 	client *http.Client
-
-	// Sub2's management endpoints use an admin-login JWT rather than the
-	// legacy x-api-key. The token deliberately exists only on this adapter;
-	// it is neither persisted nor included in request/result logging.
-	sub2AuthMu      sync.Mutex
-	sub2AccessToken string
 
 	monitorGroupMu        sync.Mutex
 	monitorGroupAttempted bool
@@ -128,23 +153,27 @@ func NewCustomerHubHTTPAdapter(config CustomerHubAdapterConfig, client *http.Cli
 	config.HubType = strings.ToLower(strings.TrimSpace(config.HubType))
 	config.BaseURL = strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
 	config.APIKey = strings.TrimSpace(config.APIKey)
-	config.AdminEmail = strings.TrimSpace(strings.ToLower(config.AdminEmail))
-	config.AdminPassword = strings.TrimSpace(config.AdminPassword)
 	if config.HubType != "sub2api" && config.HubType != "cpa" {
 		return nil, ErrCustomerHub
 	}
 	if _, err := normalizeHubBaseURL(config.BaseURL); err != nil {
 		return nil, err
 	}
-	if config.APIKey == "" && !(config.HubType == "sub2api" && config.AdminEmail != "" && config.AdminPassword != "") {
-		return nil, errors.New("hub api key or sub2 admin credentials are required for outbound adapter")
+	if config.APIKey == "" {
+		return nil, errors.New("hub admin api key is required for outbound adapter")
 	}
 	if config.AccountConcurrency <= 0 {
 		config.AccountConcurrency = 20
 	}
 	config.AccountPriority = normalizeHubAccountPriority(config.AccountPriority)
+	config.AccountLoadFactor = normalizeCustomerHubAccountLoadFactor(config.AccountLoadFactor)
+	config.MonitorIntervalSeconds = normalizeCustomerHubMonitorInterval(config.MonitorIntervalSeconds)
+	var err error
+	if config.ImportModels, err = normalizeCustomerHubImportModels(config.ImportModels); err != nil {
+		return nil, ErrCustomerHub
+	}
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = hubImportHTTPClient()
 	}
 	// Auth-file requests contain reusable credentials and management keys. Never
 	// allow the standard client to replay them to a redirect target.
@@ -186,8 +215,7 @@ func (adapter *CustomerHubHTTPAdapter) ListGroups(ctx context.Context) (Customer
 	}
 	probe := CustomerHubProbeResult{StatusCode: response.StatusCode, OK: response.StatusCode >= 200 && response.StatusCode < 300}
 	if !probe.OK {
-		probe.Status = "invalid"
-		probe.Note = trimHubBody(body, response.Status)
+		probe.Status, probe.Note = classifyHubManagementFailure(response.StatusCode, trimHubBody(body, response.Status))
 		return probe, nil
 	}
 	groups := extractHubGroups(body)
@@ -215,10 +243,18 @@ func (adapter *CustomerHubHTTPAdapter) Probe(ctx context.Context) (CustomerHubPr
 	}
 	ok := response.StatusCode >= 200 && response.StatusCode < 300
 	status := "valid_live"
+	note := trimHubBody(body, response.Status)
 	if !ok {
-		status = "invalid"
+		status, note = classifyHubManagementFailure(response.StatusCode, note)
 	}
-	return CustomerHubProbeResult{StatusCode: response.StatusCode, OK: ok, Status: status, Note: trimHubBody(body, response.Status)}, nil
+	return CustomerHubProbeResult{StatusCode: response.StatusCode, OK: ok, Status: status, Note: note}, nil
+}
+
+func classifyHubManagementFailure(statusCode int, fallbackNote string) (string, string) {
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return "invalid", "Hub 密钥或账密无效"
+	}
+	return "uncertain", fallbackNote
 }
 
 func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
@@ -254,6 +290,75 @@ func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now
 		Available: available, ObservedAt: now.UTC(), Status: "available",
 		Note: fmt.Sprintf("live %s capacity total=%d (ETA approximation)", adapter.config.HubType, available), Approximate: forecastLead > 0,
 	}, nil
+}
+
+// SnapshotConcurrency reads the optional Sub2 operations-concurrency endpoint.
+// It intentionally accepts only explicit active/capacity field pairs. If a Hub
+// does not implement this API or returns an unknown schema, callers must treat
+// utilization as unavailable instead of deriving it from local configuration.
+func (adapter *CustomerHubHTTPAdapter) SnapshotConcurrency(ctx context.Context, now time.Time) (CustomerHubConcurrencySnapshot, error) {
+	if adapter == nil {
+		return CustomerHubConcurrencySnapshot{}, errors.New("hub adapter is nil")
+	}
+	if adapter.config.HubType != "sub2api" {
+		return CustomerHubConcurrencySnapshot{}, errors.New("hub concurrency is unsupported")
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, sub2ConcurrencyPath, nil)
+	if err != nil {
+		return CustomerHubConcurrencySnapshot{}, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubConcurrencySnapshot{}, err
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return CustomerHubConcurrencySnapshot{}, fmt.Errorf("hub concurrency http_%d", response.StatusCode)
+	}
+	active, capacity, ok := parseSub2ConcurrencySnapshot(body)
+	if !ok {
+		return CustomerHubConcurrencySnapshot{}, errors.New("hub concurrency response did not include an explicit active/capacity pair")
+	}
+	// A total of zero or a count beyond capacity is not a trustworthy live
+	// metric. Reject it rather than clamping and triggering purchases on it.
+	if capacity < 1 || active < 0 || active > capacity {
+		return CustomerHubConcurrencySnapshot{}, errors.New("hub concurrency response is outside valid bounds")
+	}
+	return CustomerHubConcurrencySnapshot{
+		Active:             active,
+		Capacity:           capacity,
+		UtilizationPercent: (active*100 + capacity - 1) / capacity,
+		ObservedAt:         now.UTC(),
+	}, nil
+}
+
+func parseSub2ConcurrencySnapshot(body []byte) (active, capacity int, ok bool) {
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return 0, 0, false
+	}
+	objects := make([]map[string]any, 0, 2)
+	if root, valid := decoded.(map[string]any); valid {
+		objects = append(objects, root)
+		if data, valid := root["data"].(map[string]any); valid {
+			objects = append(objects, data)
+		}
+	}
+	for _, object := range objects {
+		for _, pair := range [][2]string{
+			{"active", "capacity"},
+			{"active_connections", "max_connections"},
+			{"in_use", "capacity"},
+			{"used", "total"},
+			{"current", "limit"},
+		} {
+			candidateActive, activeOK := nonNegativeIntFromAny(object[pair[0]])
+			candidateCapacity, capacityOK := nonNegativeIntFromAny(object[pair[1]])
+			if activeOK && capacityOK {
+				return candidateActive, candidateCapacity, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
@@ -491,20 +596,25 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	}
 	monitorGroup, err := adapter.EnsureMonitorGroup(ctx)
 	if err != nil {
-		// The account POST has not happened yet, so this is retryable instead of
-		// an uncertain import outcome. Sending it without the monitor group would
-		// make watermark accounting silently miss the delivered account.
-		return SupplyImportReceipt{}, retryableSub2MonitorGroupError(err)
-	}
-	if monitorGroup.ID <= 0 || adapter.config.MonitorGroupID != monitorGroup.ID {
-		return SupplyImportReceipt{}, retryableSub2MonitorGroupError(errors.New(errSub2MonitorGroupNotReady))
+		if errors.Is(err, ErrSub2MonitorGroupPrivacyUnconfirmed) {
+			return SupplyImportReceipt{}, retryableSub2MonitorGroupError(err)
+		}
+		if adapter.config.MonitorGroupID > 0 {
+			monitorGroup = CustomerHubGroup{ID: adapter.config.MonitorGroupID, Name: adapter.config.MonitorGroupName}
+		} else {
+			log.Printf("customer hub sub2 import continuing without monitor group hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
+		}
 	}
 	name := sub2ImportName(raw, operation.Item)
 	groupIDs := adapter.effectiveImportGroupIDs()
-	if !containsHubGroupID(groupIDs, monitorGroup.ID) {
-		return SupplyImportReceipt{}, retryableSub2MonitorGroupError(errors.New(errSub2MonitorGroupNotReady))
+	if monitorGroup.ID > 0 && !containsHubGroupID(groupIDs, monitorGroup.ID) {
+		groupIDs = unionHubGroupIDs(groupIDs, monitorGroup.ID)
 	}
-	payload := BuildSub2ImportPayload(content, name, groupIDs, adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting)
+	payload := BuildSub2ImportPayloadWithHubSettings(
+		content, name, groupIDs,
+		adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting,
+		adapter.config.AccountLoadFactor, adapter.config.ImportModels, adapter.config.OpenAIPassthrough,
+	)
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2ImportPath, payload)
 	if err != nil {
 		return SupplyImportReceipt{}, err
@@ -530,21 +640,24 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	if outcome.AccountID <= 0 {
 		matched, matchErr := adapter.ResolveSub2Account(ctx, "", operation.Item.Email, operation.Item.WorkspaceID)
 		if matchErr != nil {
-			return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 import succeeded but numeric account id could not be resolved: %v", ErrSupplyOperationUncertain, matchErr)
+			log.Printf("customer hub sub2 import omitted account_id hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), matchErr)
+		} else {
+			outcome.AccountID = matched.ID
 		}
-		outcome.AccountID = matched.ID
 	}
 	// Sub2API applies the requested name when creating an account, but its
 	// update_existing branch only replaces credentials. Explicitly rename an
 	// updated account so its display name stays aligned with the CPA auth-file
 	// name (without the .json suffix).
-	if outcome.Updated > 0 {
+	if outcome.Updated > 0 && outcome.AccountID > 0 {
 		if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
-			return SupplyImportReceipt{}, err
+			log.Printf("customer hub sub2 rename skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
 		}
 	}
-	if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
-		return SupplyImportReceipt{}, err
+	if outcome.AccountID > 0 {
+		if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
+			log.Printf("customer hub sub2 monitor membership skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
+		}
 	}
 	receipt := SupplyImportReceipt{ExternalReference: name}
 	receipt.AccountID = outcome.AccountID
@@ -1374,125 +1487,14 @@ func (adapter *CustomerHubHTTPAdapter) newJSONRequest(ctx context.Context, metho
 		request.Header.Set("Content-Type", "application/json")
 	}
 	if adapter.config.HubType == "sub2api" {
-		if adapter.usesSub2AdminJWT() {
-			token, err := adapter.sub2AdminAccessToken(ctx, "")
-			if err != nil {
-				return nil, err
-			}
-			request.Header.Set("Authorization", "Bearer "+token)
-		} else {
-			// Older Sub2 deployments accepted an x-api-key for management
-			// endpoints. Preserve that compatibility when no admin credentials
-			// were configured, but prefer the documented JWT flow above.
-			request.Header.Set("x-api-key", adapter.config.APIKey)
-		}
+		// Sub2 management calls use the configured administrator API key.
+		// Never fall back to customer email/password or a login-derived token.
+		request.Header.Set("x-api-key", adapter.config.APIKey)
 	} else {
 		request.Header.Set("Authorization", "Bearer "+adapter.config.APIKey)
 		request.Header.Set("X-Management-Key", adapter.config.APIKey)
 	}
 	return request, nil
-}
-
-func (adapter *CustomerHubHTTPAdapter) usesSub2AdminJWT() bool {
-	return adapter != nil && adapter.config.HubType == "sub2api" &&
-		strings.TrimSpace(adapter.config.AdminEmail) != "" &&
-		strings.TrimSpace(adapter.config.AdminPassword) != ""
-}
-
-// sub2AdminAccessToken returns an adapter-local JWT. rejectedToken is only
-// supplied after a management request returned 401; it prevents concurrent
-// requests from all re-logging-in after one of them has already refreshed the
-// cache. No token is persisted or exposed through adapter configuration.
-func (adapter *CustomerHubHTTPAdapter) sub2AdminAccessToken(ctx context.Context, rejectedToken string) (string, error) {
-	if !adapter.usesSub2AdminJWT() {
-		return "", errors.New("sub2 admin credentials are not configured")
-	}
-	adapter.sub2AuthMu.Lock()
-	defer adapter.sub2AuthMu.Unlock()
-
-	cached := strings.TrimSpace(adapter.sub2AccessToken)
-	if cached != "" && (rejectedToken == "" || cached != rejectedToken) {
-		return cached, nil
-	}
-	// A 401 proves the cached token is no longer accepted. Clear it before
-	// logging in again so a later call cannot reuse it after a failed refresh.
-	adapter.sub2AccessToken = ""
-	token, err := adapter.loginSub2Admin(ctx)
-	if err != nil {
-		return "", err
-	}
-	adapter.sub2AccessToken = token
-	return token, nil
-}
-
-// loginSub2Admin calls the public Sub2 login endpoint directly. It must not
-// use newJSONRequest: that would attach a management token and recurse.
-func (adapter *CustomerHubHTTPAdapter) loginSub2Admin(ctx context.Context) (string, error) {
-	payload, err := json.Marshal(map[string]string{
-		"email":    adapter.config.AdminEmail,
-		"password": adapter.config.AdminPassword,
-	})
-	if err != nil {
-		return "", errors.New("encode sub2 admin login request")
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, adapter.endpoint(sub2AdminLoginPath), bytes.NewReader(payload))
-	if err != nil {
-		return "", err
-	}
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Content-Type", "application/json")
-
-	response, err := adapter.client.Do(request)
-	if err != nil {
-		return "", err
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	if err != nil {
-		return "", err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		// Do not include an arbitrary login response body here: some upstream
-		// deployments echo submitted fields in diagnostics.
-		return "", fmt.Errorf("sub2 admin login http_%d", response.StatusCode)
-	}
-	token, err := extractSub2AdminAccessToken(body)
-	if err != nil {
-		return "", err
-	}
-	return token, nil
-}
-
-func extractSub2AdminAccessToken(body []byte) (string, error) {
-	var decoded any
-	if err := json.Unmarshal(body, &decoded); err != nil {
-		return "", errors.New("sub2 admin login returned invalid json")
-	}
-	if token := findSub2AdminAccessToken(decoded, 0); token != "" {
-		return token, nil
-	}
-	return "", errors.New("sub2 admin login response omitted access token")
-}
-
-func findSub2AdminAccessToken(value any, depth int) string {
-	if depth > 2 {
-		return ""
-	}
-	object, ok := value.(map[string]any)
-	if !ok {
-		return ""
-	}
-	for _, key := range []string{"access_token", "accessToken", "token", "jwt"} {
-		if token, ok := object[key].(string); ok && strings.TrimSpace(token) != "" {
-			return strings.TrimSpace(token)
-		}
-	}
-	for _, key := range []string{"data", "result"} {
-		if token := findSub2AdminAccessToken(object[key], depth+1); token != "" {
-			return token
-		}
-	}
-	return ""
 }
 
 func (adapter *CustomerHubHTTPAdapter) endpoint(pathname string) string {
@@ -1512,20 +1514,6 @@ func (adapter *CustomerHubHTTPAdapter) do(request *http.Request) (*http.Response
 	response, err := adapter.doRaw(request)
 	if err != nil {
 		return nil, nil, err
-	}
-	if adapter.shouldRetrySub2AdminUnauthorized(request, response) {
-		// This is intentionally a single re-login/retry. Closing without reading
-		// the first 401 is safe because its body is discarded and only the final
-		// response is returned to the caller.
-		_ = response.Body.Close()
-		retry, retryErr := adapter.newSub2AdminRetryRequest(request)
-		if retryErr != nil {
-			return nil, nil, retryErr
-		}
-		response, err = adapter.client.Do(retry)
-		if err != nil {
-			return nil, nil, err
-		}
 	}
 	defer response.Body.Close()
 	body, err := readCustomerHubResponseBody(response, customerHubBodyLimit)
@@ -1553,39 +1541,6 @@ func readCustomerHubResponseBody(response *http.Response, limit int64) ([]byte, 
 		}
 	}
 	return body, nil
-}
-
-func (adapter *CustomerHubHTTPAdapter) shouldRetrySub2AdminUnauthorized(request *http.Request, response *http.Response) bool {
-	if !adapter.usesSub2AdminJWT() || request == nil || response == nil || response.StatusCode != http.StatusUnauthorized {
-		return false
-	}
-	authorization := strings.TrimSpace(request.Header.Get("Authorization"))
-	return strings.HasPrefix(strings.ToLower(authorization), "bearer ")
-}
-
-func (adapter *CustomerHubHTTPAdapter) newSub2AdminRetryRequest(request *http.Request) (*http.Request, error) {
-	if request == nil {
-		return nil, errors.New("sub2 retry request is nil")
-	}
-	retry := request.Clone(request.Context())
-	if request.Body != nil {
-		if request.GetBody == nil {
-			return nil, errors.New("sub2 retry request body cannot be replayed")
-		}
-		body, err := request.GetBody()
-		if err != nil {
-			return nil, err
-		}
-		retry.Body = body
-		retry.GetBody = request.GetBody
-	}
-	staleToken := strings.TrimSpace(strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer "))
-	token, err := adapter.sub2AdminAccessToken(request.Context(), staleToken)
-	if err != nil {
-		return nil, err
-	}
-	retry.Header.Set("Authorization", "Bearer "+token)
-	return retry, nil
 }
 
 func extractHubGroups(body []byte) []CustomerHubGroup {
@@ -1638,12 +1593,23 @@ func extractHubGroups(body []byte) []CustomerHubGroup {
 			}
 			description := stringFromAny(object["description"])
 			if id != 0 || name != "" {
-				groups = append(groups, CustomerHubGroup{ID: id, Name: name, Description: description})
+				groups = append(groups, CustomerHubGroup{
+					ID: id, Name: name, Description: description,
+					IsExclusive: optionalBoolFromAny(object["is_exclusive"]),
+				})
 			}
 		}
 		return groups
 	}
 	return nil
+}
+
+func optionalBoolFromAny(value any) *bool {
+	typed, ok := value.(bool)
+	if !ok {
+		return nil
+	}
+	return &typed
 }
 
 func sub2ImportName(raw json.RawMessage, item SupplyDeliveryItem) string {

@@ -174,7 +174,7 @@ func (s *Server) customerValidateHub(w http.ResponseWriter, r *http.Request) {
 	} else if item.LastValidationStatus == "invalid" {
 		status = http.StatusBadRequest
 	} else if item.LastValidationStatus == "uncertain" {
-		status = http.StatusBadGateway
+		status = http.StatusServiceUnavailable
 	}
 	writeJSON(w, item, status)
 }
@@ -201,24 +201,17 @@ func (s *Server) customerHubGroups(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errors.New("无法读取 Hub 分组"), http.StatusServiceUnavailable)
 		return
 	}
-	status := customerHubProbeHTTPStatus(probe)
-	writeJSON(w, probe, status)
+	writeJSON(w, probe, customerHubProbeHTTPStatus(probe))
 }
 
 func customerHubProbeHTTPStatus(probe CustomerHubProbeResult) int {
 	if probe.OK || probe.Status == "not_applicable" {
 		return http.StatusOK
 	}
-	switch {
-	case probe.StatusCode == http.StatusTooManyRequests:
-		return http.StatusTooManyRequests
-	case probe.StatusCode >= http.StatusBadRequest && probe.StatusCode < http.StatusInternalServerError:
-		// The customer session is valid; the upstream Hub credentials or
-		// endpoint are the failing input, so do not mislabel it as a gateway outage.
+	if probe.StatusCode == http.StatusUnauthorized || probe.StatusCode == http.StatusForbidden {
 		return http.StatusBadRequest
-	default:
-		return http.StatusBadGateway
 	}
+	return http.StatusServiceUnavailable
 }
 
 func (s *Server) customerHubStatus(w http.ResponseWriter, r *http.Request) {
@@ -233,10 +226,13 @@ func (s *Server) customerHubStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{
-		"hubs":                    items,
-		"live_read_enabled":       customerHubLiveReadAllowed(),
-		"sample_interval_seconds": int(customerHubStatusPollInterval.Seconds()),
-		"stale_after_seconds":     int(customerHubStatusStaleAfter.Seconds()),
+		"hubs":                          items,
+		"live_read_enabled":             customerHubLiveReadAllowed(),
+		"sample_interval_seconds":       int(customerHubStatusWorkerTick.Seconds()),
+		"stale_after_seconds":           int(customerHubStatusStaleAfter(5).Seconds()),
+		"minimum_stale_after_seconds":   int(customerHubStatusStaleAfter(5).Seconds()),
+		"stale_after_interval_multiple": customerHubStatusStaleMultiplier,
+		"per_hub_interval":              true,
 	}, http.StatusOK)
 }
 

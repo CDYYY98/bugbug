@@ -185,7 +185,7 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 		       warranty.warranty_expires_at, warranty.state, warranty.repair_count,
 		       COALESCE(warranty.current_credential_fingerprint, ''),
 		       pickup.public_id, item.ordinal, identity.id,
-		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher, hub.admin_email, hub.admin_password_cipher,
+		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
 		       hub.account_concurrency, hub.account_priority
 		FROM customer_delivery_warranties warranty
@@ -222,8 +222,7 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 	for rows.Next() {
 		var item deliveryWarrantyRecord
 		var hubPublicID, hubType, baseURL string
-		var apiKeyCipher, adminPasswordCipher, groupRaw []byte
-		var adminEmail string
+		var apiKeyCipher, groupRaw []byte
 		var concurrency, priority int
 		var monitorGroupID int
 		var monitorGroupName string
@@ -231,7 +230,7 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 			&item.ID, &item.DeliveryItemID, &item.HubID, &item.OrganizationID, &item.HubAccountID,
 			&item.Email, &item.WorkspaceID, &item.WarrantyExpiresAt, &item.State, &item.RepairCount,
 			&item.CurrentCredentialFingerprint, &item.PublicOrderID, &item.Ordinal, &item.IdentityID,
-			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &adminEmail, &adminPasswordCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
+			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
 		); err != nil {
 			return nil, fmt.Errorf("scan due delivery warranty: %w", err)
 		}
@@ -241,13 +240,9 @@ func (repository *CustomerRepository) loadDueDeliveryWarrantyBatches(ctx context
 			if err != nil {
 				return nil, fmt.Errorf("decrypt warranty hub key %s: %w", hubPublicID, err)
 			}
-			adminPassword, err := decryptCustomerSecret(adminPasswordCipher)
-			if err != nil {
-				return nil, fmt.Errorf("decrypt warranty hub admin credentials %s: %w", hubPublicID, err)
-			}
 			config := CustomerHubAdapterConfig{
 				InternalID: item.HubID, HubID: hubPublicID, HubType: hubType,
-				BaseURL: baseURL, APIKey: apiKey, AdminEmail: adminEmail, AdminPassword: adminPassword, AccountConcurrency: concurrency,
+				BaseURL: baseURL, APIKey: apiKey, AccountConcurrency: concurrency,
 				MonitorGroupID: monitorGroupID, MonitorGroupName: monitorGroupName,
 				AccountPriority: priority, UpdateExisting: true, LivePushEnabled: true,
 			}

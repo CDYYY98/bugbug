@@ -12,6 +12,7 @@ import (
 const (
 	minSellableRemaining      = 10 * time.Minute
 	shelfBucketWidth          = 10 * time.Minute
+	shelfSoldLookback         = time.Hour
 	pickupPriorityAuto        = 1
 	pickupPriorityManual      = 2
 	pickupSourceManual        = "manual"
@@ -40,8 +41,16 @@ type CustomerShelfBucket struct {
 	BucketStart             time.Time `json:"bucket_start"`
 	DepartureAt             time.Time `json:"departure_at,omitempty"`
 	Available               int       `json:"available"`
+	Sold                    int       `json:"sold"`
 	MinimumRemainingSeconds int       `json:"minimum_remaining_seconds,omitempty"`
 	MaximumRemainingSeconds int       `json:"maximum_remaining_seconds,omitempty"`
+}
+
+func shelfBucketKeep(available, sold int, lastSoldAt time.Time, now time.Time) bool {
+	if available > 0 {
+		return true
+	}
+	return sold > 0 && !lastSoldAt.IsZero() && !lastSoldAt.Before(now.Add(-shelfSoldLookback))
 }
 
 type CustomerShelfSnapshot struct {

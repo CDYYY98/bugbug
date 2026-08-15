@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,46 @@ func TestExpiryBucketStartAlignsToTenMinutes(t *testing.T) {
 	start, end := bucketBounds(got)
 	if !start.Equal(want) || !end.Equal(want.Add(10*time.Minute)) {
 		t.Fatalf("bounds = [%v, %v)", start, end)
+	}
+}
+
+func TestShelfBucketKeepRecentSold(t *testing.T) {
+	now := time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
+	if !shelfBucketKeep(3, 0, time.Time{}, now) {
+		t.Fatal("unsold stock must stay visible")
+	}
+	if !shelfBucketKeep(0, 4, now.Add(-30*time.Minute), now) {
+		t.Fatal("sold-out bucket with a sale in the last hour must stay visible")
+	}
+	if shelfBucketKeep(0, 4, now.Add(-2*time.Hour), now) {
+		t.Fatal("sold-out bucket older than one hour must drop")
+	}
+	if shelfBucketKeep(0, 0, now, now) {
+		t.Fatal("empty unused bucket must not be invented")
+	}
+}
+
+func TestListInventoryShelvesQueryCountsSold(t *testing.T) {
+	shelves, err := os.ReadFile("shelf_commerce_shelves.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := os.ReadFile("shelf_commerce.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(shelves)
+	for _, required := range []string{
+		`unit.status IN ('reserved','delivered')`,
+		`interval '1 hour'`,
+		`count(*) FILTER (WHERE`,
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("shelves query missing %q", required)
+		}
+	}
+	if !strings.Contains(string(model), `json:"sold"`) {
+		t.Fatal("CustomerShelfBucket must expose sold")
 	}
 }
 

@@ -13,9 +13,9 @@ func TestCustomerHubProbeHTTPStatusSeparatesUpstreamConfigErrors(t *testing.T) {
 	}{
 		{name: "ok", probe: CustomerHubProbeResult{OK: true, StatusCode: http.StatusOK}, status: http.StatusOK},
 		{name: "upstream unauthorized", probe: CustomerHubProbeResult{Status: "invalid", StatusCode: http.StatusUnauthorized}, status: http.StatusBadRequest},
-		{name: "upstream rate limited", probe: CustomerHubProbeResult{Status: "invalid", StatusCode: http.StatusTooManyRequests}, status: http.StatusTooManyRequests},
-		{name: "upstream gateway", probe: CustomerHubProbeResult{Status: "invalid", StatusCode: http.StatusBadGateway}, status: http.StatusBadGateway},
-		{name: "transport uncertain", probe: CustomerHubProbeResult{Status: "uncertain"}, status: http.StatusBadGateway},
+		{name: "upstream rate limited", probe: CustomerHubProbeResult{Status: "invalid", StatusCode: http.StatusTooManyRequests}, status: http.StatusServiceUnavailable},
+		{name: "upstream gateway", probe: CustomerHubProbeResult{Status: "invalid", StatusCode: http.StatusBadGateway}, status: http.StatusServiceUnavailable},
+		{name: "transport uncertain", probe: CustomerHubProbeResult{Status: "uncertain"}, status: http.StatusServiceUnavailable},
 		{name: "cpa groups not applicable", probe: CustomerHubProbeResult{Status: "not_applicable"}, status: http.StatusOK},
 	}
 	for _, test := range tests {

@@ -20,6 +20,7 @@ func TestMatrixRSH04ShelvesJSONHasNoSecrets(t *testing.T) {
 			BucketStart:             time.Now(),
 			DepartureAt:             depart,
 			Available:               3,
+			Sold:                    2,
 			MinimumRemainingSeconds: 600,
 			MaximumRemainingSeconds: 3500,
 		}},
@@ -36,6 +37,9 @@ func TestMatrixRSH04ShelvesJSONHasNoSecrets(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "+08:00") {
 		t.Fatalf("departure_at must serialize with Beijing offset +08:00: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"sold":2`) || !strings.Contains(string(raw), `"available":3`) {
+		t.Fatalf("shelves payload must map available/sold: %s", raw)
 	}
 }
 

@@ -25,6 +25,11 @@ const (
 // it is deliberately distinct from ErrSupplyOperationUncertain.
 var ErrSub2MonitorGroupUnavailable = errors.New("sub2 monitor group is unavailable")
 
+// ErrSub2MonitorGroupPrivacyUnconfirmed marks a known monitor group whose
+// exclusive state could not be established. Imports must not fall back to a
+// persisted public group after this error.
+var ErrSub2MonitorGroupPrivacyUnconfirmed = errors.New("sub2 monitor group privacy is unconfirmed")
+
 func unionHubGroupIDs(groupIDs []int, extra ...int) []int {
 	seen := map[int]struct{}{}
 	out := make([]int, 0, len(groupIDs)+len(extra))
@@ -146,20 +151,18 @@ func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) 
 	}
 	if adapter.config.MonitorGroupID > 0 {
 		group, status, err := adapter.getSub2Group(ctx, adapter.config.MonitorGroupID)
-		if err != nil {
-			return CustomerHubGroup{}, err
+		if err == nil && status >= 200 && status < 300 && adapter.persistedMonitorGroupIsUsable(group, targetName) {
+			return adapter.ensureMonitorGroupPrivate(ctx, group)
 		}
-		if status >= 200 && status < 300 && adapter.persistedMonitorGroupIsUsable(group, targetName) {
-			return group, nil
-		}
-		if status != http.StatusNotFound && status != 0 {
-			if status < 200 || status >= 300 {
-				return CustomerHubGroup{}, fmt.Errorf("sub2 monitor group http_%d", status)
-			}
+		if err != nil || (status != http.StatusNotFound && status != 0 && (status < 200 || status >= 300)) {
+			return CustomerHubGroup{ID: adapter.config.MonitorGroupID, Name: adapter.config.MonitorGroupName}, nil
 		}
 	}
 	groups, err := adapter.listAllSub2Groups(ctx)
 	if err != nil {
+		if adapter.config.MonitorGroupID > 0 {
+			return CustomerHubGroup{ID: adapter.config.MonitorGroupID, Name: adapter.config.MonitorGroupName}, nil
+		}
 		return CustomerHubGroup{}, err
 	}
 	// Keep a legacy shared monitor group when this exact Hub connection already
@@ -168,11 +171,11 @@ func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) 
 	// connections (which have no persisted id) never take this path.
 	if adapter.config.MonitorGroupID > 0 {
 		if persisted, ok := findGroupByID(groups, adapter.config.MonitorGroupID); ok && adapter.persistedMonitorGroupIsUsable(persisted, targetName) {
-			return persisted, nil
+			return adapter.ensureMonitorGroupPrivate(ctx, persisted)
 		}
 	}
 	if found, ok := findOwnedMonitorGroup(groups, targetName); ok {
-		return found, nil
+		return adapter.ensureMonitorGroupPrivate(ctx, found)
 	}
 	description, err := adapter.monitorGroupDescription()
 	if err != nil {
@@ -183,6 +186,11 @@ func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) 
 		return CustomerHubGroup{}, err
 	}
 	if status >= 200 && status < 300 && created.ID > 0 && sub2GroupBelongsToConnection(created, targetName) {
+		// Do not treat an omitted response field as proof of privacy. Older
+		// deployments may accept the request but omit or ignore the flag.
+		if created.IsExclusive == nil || !*created.IsExclusive {
+			return adapter.ensureMonitorGroupPrivate(ctx, created)
+		}
 		return created, nil
 	}
 	if status == http.StatusConflict || status == http.StatusBadRequest || status >= http.StatusInternalServerError {
@@ -191,7 +199,7 @@ func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) 
 			return CustomerHubGroup{}, listErr
 		}
 		if found, ok := findOwnedMonitorGroup(groups, targetName); ok {
-			return found, nil
+			return adapter.ensureMonitorGroupPrivate(ctx, found)
 		}
 	}
 	if status < 200 || status >= 300 {
@@ -230,6 +238,52 @@ func (adapter *CustomerHubHTTPAdapter) persistedMonitorGroupIsUsable(group Custo
 	}
 	connectionID, err := adapter.monitorGroupConnectionID()
 	return err == nil && strings.Contains(group.Description, sub2MonitorGroupConnMarker+"="+connectionID)
+}
+
+func (adapter *CustomerHubHTTPAdapter) ensureMonitorGroupPrivate(ctx context.Context, group CustomerHubGroup) (CustomerHubGroup, error) {
+	if group.ID <= 0 {
+		return CustomerHubGroup{}, monitorGroupPrivacyError(errors.New("sub2 monitor group omitted id"))
+	}
+	if group.IsExclusive != nil && *group.IsExclusive {
+		return group, nil
+	}
+	updated, status, body, err := adapter.updateSub2GroupPrivacy(ctx, group.ID)
+	if err != nil {
+		return CustomerHubGroup{}, monitorGroupPrivacyError(err)
+	}
+	if status < 200 || status >= 300 {
+		return CustomerHubGroup{}, monitorGroupPrivacyError(fmt.Errorf("sub2 update monitor group privacy http_%d %s", status, trimHubBody(body, http.StatusText(status))))
+	}
+	if updated.IsExclusive == nil {
+		verified, verifyStatus, verifyErr := adapter.getSub2Group(ctx, group.ID)
+		if verifyErr != nil {
+			return CustomerHubGroup{}, monitorGroupPrivacyError(verifyErr)
+		}
+		if verifyStatus < 200 || verifyStatus >= 300 {
+			return CustomerHubGroup{}, monitorGroupPrivacyError(fmt.Errorf("sub2 verify monitor group privacy http_%d", verifyStatus))
+		}
+		updated = verified
+	}
+	if updated.IsExclusive == nil || !*updated.IsExclusive {
+		return CustomerHubGroup{}, monitorGroupPrivacyError(errors.New("Sub2 did not confirm is_exclusive=true"))
+	}
+	if updated.ID <= 0 {
+		updated.ID = group.ID
+	}
+	if updated.Name == "" {
+		updated.Name = group.Name
+	}
+	if updated.Description == "" {
+		updated.Description = group.Description
+	}
+	return updated, nil
+}
+
+func monitorGroupPrivacyError(cause error) error {
+	if cause == nil {
+		return ErrSub2MonitorGroupPrivacyUnconfirmed
+	}
+	return fmt.Errorf("%w: %v", ErrSub2MonitorGroupPrivacyUnconfirmed, cause)
 }
 
 func findGroupByID(groups []CustomerHubGroup, id int) (CustomerHubGroup, bool) {
@@ -280,7 +334,7 @@ func (adapter *CustomerHubHTTPAdapter) createSub2Group(ctx context.Context, name
 		"name":            name,
 		"description":     description,
 		"platform":        sub2MonitorGroupPlatform,
-		"is_exclusive":    false,
+		"is_exclusive":    true,
 		"rate_multiplier": 1,
 	}
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2GroupsPath, payload)
@@ -299,6 +353,20 @@ func (adapter *CustomerHubHTTPAdapter) createSub2Group(ctx context.Context, name
 		group.Description = description
 	}
 	return group, response.StatusCode, body, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) updateSub2GroupPrivacy(ctx context.Context, groupID int) (CustomerHubGroup, int, []byte, error) {
+	request, err := adapter.newJSONRequest(ctx, http.MethodPut, fmt.Sprintf("%s/%d", sub2GroupsPath, groupID), map[string]any{
+		"is_exclusive": true,
+	})
+	if err != nil {
+		return CustomerHubGroup{}, 0, nil, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubGroup{}, 0, nil, err
+	}
+	return parseSub2Group(body), response.StatusCode, body, nil
 }
 
 func parseSub2Group(body []byte) CustomerHubGroup {
@@ -321,6 +389,7 @@ func parseSub2Group(body []byte) CustomerHubGroup {
 		ID:          intFromAny(object["id"]),
 		Name:        stringFromAny(object["name"]),
 		Description: stringFromAny(object["description"]),
+		IsExclusive: optionalBoolFromAny(object["is_exclusive"]),
 	}
 	if group.ID == 0 {
 		group.ID = intFromAny(object["group_id"])

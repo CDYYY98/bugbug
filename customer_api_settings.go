@@ -39,8 +39,13 @@ type CustomerAutoReplenishSettings struct {
 	ProductCode                  string     `json:"product_code"`
 	LowWatermark                 int        `json:"low_watermark"`
 	ReplenishLimit               int        `json:"replenish_limit"`
+	ReplenishMinimum             int        `json:"replenish_minimum"`
 	ReplenishOnETA               bool       `json:"replenish_on_eta"`
 	ForecastLeadMinutes          int        `json:"forecast_lead_minutes"`
+	ProjectedInterruptionEnabled bool       `json:"projected_interruption_enabled"`
+	InterruptionLeadMinutes      int        `json:"interruption_lead_minutes"`
+	UtilizationTriggerEnabled    bool       `json:"utilization_trigger_enabled"`
+	UtilizationThresholdPercent  int        `json:"utilization_threshold_percent"`
 	ReplenishOnSchedule          bool       `json:"replenish_on_schedule"`
 	ScheduleIntervalMinutes      int        `json:"schedule_interval_minutes"`
 	ScheduleQuantity             int        `json:"schedule_quantity"`
@@ -70,8 +75,8 @@ type CustomerAutoReplenishSettings struct {
 	AutoRepushOnCredentialUpdate bool       `json:"auto_repush_on_credential_update"`
 	DeleteCPAOnTTL               bool       `json:"delete_cpa_on_ttl"`
 	DeleteCPAWsOn402             bool       `json:"delete_cpa_ws_on_402"`
-	// TriggerMode is the exclusive UX mode: "schedule" or "watermark".
-	// Legacy rows that still have both bools enabled report "both".
+	// TriggerMode is retained for legacy clients. New clients configure the
+	// independent projected-interruption, utilization, and schedule triggers.
 	TriggerMode string `json:"trigger_mode"`
 }
 
@@ -83,13 +88,20 @@ const (
 
 func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSettings {
 	return CustomerAutoReplenishSettings{
-		Enabled:                      false,
-		ProductCode:                  "",
-		LowWatermark:                 1,
-		ReplenishLimit:               10,
-		ReplenishOnETA:               false,
+		Enabled:          false,
+		ProductCode:      "",
+		LowWatermark:     1,
+		ReplenishLimit:   10,
+		ReplenishMinimum: 1,
+		// New, unsaved policies default to the projected-interruption trigger.
+		// Persisted rows are always loaded from the database and are unaffected.
+		ReplenishOnETA:               true,
 		ForecastLeadMinutes:          30,
-		ReplenishOnSchedule:          true,
+		ProjectedInterruptionEnabled: true,
+		InterruptionLeadMinutes:      10,
+		UtilizationTriggerEnabled:    false,
+		UtilizationThresholdPercent:  80,
+		ReplenishOnSchedule:          false,
 		ScheduleIntervalMinutes:      50,
 		ScheduleQuantity:             1,
 		PollIntervalSeconds:          60,
@@ -104,7 +116,7 @@ func defaultCustomerAutoReplenishSettings(now time.Time) CustomerAutoReplenishSe
 		AutoRepushOnCredentialUpdate: true,
 		DeleteCPAOnTTL:               true,
 		DeleteCPAWsOn402:             true,
-		TriggerMode:                  autoReplenishTriggerSchedule,
+		TriggerMode:                  autoReplenishTriggerWatermark,
 		ExecutionNote:                "策略可保存并回读；当前不会自动创建订单或访问外部 Hub。",
 	}
 }
@@ -124,7 +136,10 @@ func resolveAutoReplenishTriggerMode(input CustomerAutoReplenishSettings) string
 	if input.ReplenishOnETA {
 		return autoReplenishTriggerWatermark
 	}
-	return autoReplenishTriggerSchedule
+	// A new independent trigger (notably utilization-only) must not be
+	// reinterpreted as the old timed mode. Returning schedule here would make
+	// a later save silently enable a trigger the customer never selected.
+	return ""
 }
 
 func applyAutoReplenishTriggerMode(settings *CustomerAutoReplenishSettings, mode string) {

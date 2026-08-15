@@ -521,7 +521,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 		       revision.secret_ref,
 		       COALESCE(NULLIF(take.product_name_snapshot, ''), NULLIF(product.name, ''), product.code, ''),
 		       COALESCE(delivery_item.effective_seconds, 0),
-		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher, hub.admin_email, hub.admin_password_cipher,
+		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
 		       hub.account_concurrency, hub.account_priority
 		FROM customer_hub_credential_repush job
@@ -578,8 +578,8 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 	jobs := make([]credentialRepushJob, 0, limit)
 	for rows.Next() {
 		var job credentialRepushJob
-		var groupRaw, apiKeyCipher, adminPasswordCipher []byte
-		var hubPublicID, hubType, baseURL, adminEmail string
+		var groupRaw, apiKeyCipher []byte
+		var hubPublicID, hubType, baseURL string
 		var concurrency, priority int
 		var monitorGroupID int
 		var monitorGroupName string
@@ -588,7 +588,7 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 			&job.WarrantyID, &job.Fingerprint, &job.HubAccountID, &job.AttemptCount, &job.NotFoundCount,
 			&job.Email, &job.WorkspaceID, &job.SecretRef,
 			&job.ProductName, &job.EffectiveSeconds,
-			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &adminEmail, &adminPasswordCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
+			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -598,16 +598,11 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 			rows.Close()
 			return nil, err
 		}
-		adminPassword, err := decryptCustomerSecret(adminPasswordCipher)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
 		groups := []int{}
 		_ = json.Unmarshal(groupRaw, &groups)
 		job.Config = CustomerHubAdapterConfig{
 			InternalID: job.HubID, HubID: hubPublicID, HubType: hubType,
-			BaseURL: baseURL, APIKey: apiKey, AdminEmail: adminEmail, AdminPassword: adminPassword, GroupIDs: stripHubGroupID(groups, monitorGroupID),
+			BaseURL: baseURL, APIKey: apiKey, GroupIDs: stripHubGroupID(groups, monitorGroupID),
 			MonitorGroupID: monitorGroupID, MonitorGroupName: monitorGroupName,
 			AccountConcurrency: concurrency, AccountPriority: priority,
 			UpdateExisting: true, LivePushEnabled: true,
@@ -1573,7 +1568,7 @@ func (repository *CustomerRepository) processCredentialRepushVerifies(ctx contex
 		       COALESCE(job.hub_account_id, ''), job.attempt_count,
 		       warranty.email_normalized, warranty.workspace_external_id,
 		       COALESCE(warranty.current_credential_fingerprint, ''),
-		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher, hub.admin_email, hub.admin_password_cipher,
+		       hub.public_id, hub.hub_type, hub.base_url, hub.api_key_cipher,
 		       hub.group_ids_json, COALESCE(hub.monitor_group_id, 0), COALESCE(hub.monitor_group_name, ''),
 		       hub.account_concurrency, hub.account_priority
 		FROM customer_hub_credential_repush job
@@ -1596,8 +1591,8 @@ func (repository *CustomerRepository) processCredentialRepushVerifies(ctx contex
 	pending := make([]verifyJob, 0, credentialRepushVerifyLimit)
 	for rows.Next() {
 		var item verifyJob
-		var groupRaw, apiKeyCipher, adminPasswordCipher []byte
-		var hubPublicID, hubType, baseURL, adminEmail string
+		var groupRaw, apiKeyCipher []byte
+		var hubPublicID, hubType, baseURL string
 		var concurrency, priority int
 		var monitorGroupID int
 		var monitorGroupName string
@@ -1605,7 +1600,7 @@ func (repository *CustomerRepository) processCredentialRepushVerifies(ctx contex
 			&item.job.ID, &item.job.OrganizationID, &item.job.HubID, &item.job.IdentityID,
 			&item.job.DeliveryItemID, &item.job.WarrantyID, &item.job.Fingerprint, &item.job.HubAccountID,
 			&item.job.AttemptCount, &item.job.Email, &item.job.WorkspaceID, &item.currentFinger,
-			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &adminEmail, &adminPasswordCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
+			&hubPublicID, &hubType, &baseURL, &apiKeyCipher, &groupRaw, &monitorGroupID, &monitorGroupName, &concurrency, &priority,
 		); err != nil {
 			rows.Close()
 			return 0, err
@@ -1615,16 +1610,11 @@ func (repository *CustomerRepository) processCredentialRepushVerifies(ctx contex
 			rows.Close()
 			return 0, err
 		}
-		adminPassword, err := decryptCustomerSecret(adminPasswordCipher)
-		if err != nil {
-			rows.Close()
-			return 0, err
-		}
 		groups := []int{}
 		_ = json.Unmarshal(groupRaw, &groups)
 		item.config = CustomerHubAdapterConfig{
 			InternalID: item.job.HubID, HubID: hubPublicID, HubType: hubType,
-			BaseURL: baseURL, APIKey: apiKey, AdminEmail: adminEmail, AdminPassword: adminPassword, GroupIDs: stripHubGroupID(groups, monitorGroupID),
+			BaseURL: baseURL, APIKey: apiKey, GroupIDs: stripHubGroupID(groups, monitorGroupID),
 			MonitorGroupID: monitorGroupID, MonitorGroupName: monitorGroupName,
 			AccountConcurrency: concurrency, AccountPriority: priority,
 			UpdateExisting: true, LivePushEnabled: true,

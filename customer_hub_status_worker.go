@@ -22,7 +22,7 @@ func (s *Server) runCustomerHubStatusWorker() {
 		}
 	}
 	run()
-	ticker := time.NewTicker(customerHubStatusPollInterval)
+	ticker := time.NewTicker(customerHubStatusWorkerTick)
 	defer ticker.Stop()
 	for {
 		select {

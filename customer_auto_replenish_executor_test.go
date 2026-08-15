@@ -164,6 +164,110 @@ func TestCalculateAutoReplenishQuantityWatermarkUsesSchedulableNotTotal(t *testi
 	}
 }
 
+func TestCalculateAutoReplenishQuantityProjectedInterruptionRequiresZero(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishLimit: 20, ReplenishMinimum: 3,
+		ProjectedInterruptionEnabled: true,
+		ReplenishOnSchedule:          false,
+	}
+	quantity, reason := calculateAutoReplenishQuantity(settings, 0, now)
+	if quantity != 3 || reason != "projected_interruption" {
+		t.Fatalf("zero projected capacity = %d/%q, want 3/projected_interruption", quantity, reason)
+	}
+	quantity, reason = calculateAutoReplenishQuantity(settings, 1, now)
+	if quantity != 0 || reason != "projected_capacity_available" {
+		t.Fatalf("nonzero projected capacity = %d/%q, want 0/projected_capacity_available", quantity, reason)
+	}
+}
+
+func TestCalculateAutoReplenishQuantityUsesRealUtilizationOnly(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishLimit: 20, ReplenishMinimum: 4,
+		UtilizationTriggerEnabled:   true,
+		UtilizationThresholdPercent: 80,
+		ReplenishOnSchedule:         false,
+	}
+	quantity, reason := calculateAutoReplenishQuantityWithUtilization(settings, 8, now, nil)
+	if quantity != 0 || reason != "utilization_unavailable" {
+		t.Fatalf("missing utilization = %d/%q, want 0/utilization_unavailable", quantity, reason)
+	}
+	below := 79
+	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, 8, now, &below)
+	if quantity != 0 || reason != "utilization_below_threshold" {
+		t.Fatalf("below threshold = %d/%q, want 0/utilization_below_threshold", quantity, reason)
+	}
+	atThreshold := 80
+	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, 8, now, &atThreshold)
+	if quantity != 4 || reason != "utilization_threshold" {
+		t.Fatalf("threshold utilization = %d/%q, want 4/utilization_threshold", quantity, reason)
+	}
+}
+
+func TestCalculateAutoReplenishQuantityScheduleNotDueUsesNeutralReason(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	next := now.Add(time.Hour)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishLimit: 20, ReplenishOnSchedule: true,
+		ScheduleQuantity: 2, NextScheduleAt: &next,
+	}
+	quantity, reason := calculateAutoReplenishQuantity(settings, 8, now)
+	if quantity != 0 || reason != "schedule_not_due" {
+		t.Fatalf("not-due schedule = %d/%q, want 0/schedule_not_due", quantity, reason)
+	}
+}
+
+func TestNormalizeAutoReplenishSettingsKeepsIndependentTriggersIndependent(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", ReplenishLimit: 10, ReplenishMinimum: 2,
+		ProjectedInterruptionEnabled: true, InterruptionLeadMinutes: 15,
+		UtilizationThresholdPercent: 80, ForecastLeadMinutes: 30,
+		ReplenishOnSchedule: false, ScheduleIntervalMinutes: 60, ScheduleQuantity: 2,
+		PollIntervalSeconds: 60, ExecutionMode: "shadow", TargetWatermark: 5,
+		CooldownMinutes: 15, FreshWindowMinutes: 20,
+	}, now)
+	if err != nil {
+		t.Fatalf("independent projected trigger rejected: %v", err)
+	}
+	if saved.ReplenishOnSchedule {
+		t.Fatal("projected-only policy silently enabled the legacy schedule trigger")
+	}
+	if saved.TriggerMode == autoReplenishTriggerSchedule {
+		t.Fatalf("projected-only policy synthesized legacy schedule mode: %q", saved.TriggerMode)
+	}
+	if !saved.ProjectedInterruptionEnabled || saved.ReplenishMinimum != 2 {
+		t.Fatalf("independent values lost: projected=%v minimum=%d", saved.ProjectedInterruptionEnabled, saved.ReplenishMinimum)
+	}
+}
+
+func TestNormalizeAutoReplenishSettingsUtilizationOnlyDoesNotFallBackToSchedule(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
+		Enabled: true, ProductCode: "team-sub2", ReplenishLimit: 10, ReplenishMinimum: 2,
+		UtilizationTriggerEnabled: true, UtilizationThresholdPercent: 80,
+		ReplenishOnETA: false, ReplenishOnSchedule: false,
+		ForecastLeadMinutes: 30, InterruptionLeadMinutes: 10,
+		ScheduleIntervalMinutes: 60, ScheduleQuantity: 2, PollIntervalSeconds: 60,
+		ExecutionMode: "shadow", TargetWatermark: 5, CooldownMinutes: 15,
+		FreshWindowMinutes: 20,
+	}, now)
+	if err != nil {
+		t.Fatalf("utilization-only trigger rejected: %v", err)
+	}
+	if saved.ReplenishOnSchedule || saved.TriggerMode != "" {
+		t.Fatalf("utilization-only policy schedule=%v mode=%q, want false/empty", saved.ReplenishOnSchedule, saved.TriggerMode)
+	}
+}
+
+func TestDefaultAutoReplenishSettingsUseProjectedInterruption(t *testing.T) {
+	settings := defaultCustomerAutoReplenishSettings(time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC))
+	if !settings.ProjectedInterruptionEnabled || !settings.ReplenishOnETA || settings.ReplenishOnSchedule {
+		t.Fatalf("new default trigger state projected=%v eta=%v schedule=%v, want true/true/false", settings.ProjectedInterruptionEnabled, settings.ReplenishOnETA, settings.ReplenishOnSchedule)
+	}
+}
+
 func TestNormalizeAutoReplenishScheduleModeSkipsWatermarkGap(t *testing.T) {
 	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
 	saved, err := normalizeAutoReplenishSettings(CustomerAutoReplenishSettings{
@@ -185,6 +289,9 @@ func TestNormalizeAutoReplenishScheduleModeSkipsWatermarkGap(t *testing.T) {
 	}
 	if saved.ReplenishLimit != 800 || saved.ScheduleQuantity != 800 {
 		t.Fatalf("quantity = limit=%d schedule=%d, want 800/800", saved.ReplenishLimit, saved.ScheduleQuantity)
+	}
+	if !strings.Contains(saved.ExecutionNote, "硬间隔") || !strings.Contains(saved.ExecutionNote, "到点释放未完成采购") {
+		t.Fatalf("schedule execution note = %q, want hard-clock copy", saved.ExecutionNote)
 	}
 }
 
@@ -282,8 +389,26 @@ func TestAutoReplenishPersistContextSurvivesCancel(t *testing.T) {
 	}
 }
 
+func TestAutoReplenishPushingEnqueuesInsteadOfCallingHub(t *testing.T) {
+	payload, err := os.ReadFile("customer_auto_replenish_executor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(payload)
+	if !strings.Contains(text, `repository.enqueueAutoReplenishPushJobs`) ||
+		!strings.Contains(text, `EnqueuePickupPushJob(ctx, principal, orderPublicID, target.PublicID, "auto_replenish", now)`) {
+		t.Fatal("AR pushing must enqueue one job for every selected Hub")
+	}
+	if strings.Contains(text, "PushPickupOrderToHub(") {
+		t.Fatal("AR tick must not call Hub import inline")
+	}
+	if !strings.Contains(text, "if client != nil") || !strings.Contains(text, "ProcessPickupPushRound") {
+		t.Fatal("production AR worker must leave queue drain to the pickup-push worker")
+	}
+}
+
 func TestAutoReplenishCaughtUpSkipsHeavyPush(t *testing.T) {
-	// Decision matrix used by pushing/retryable/blocked_hub before PushPickupOrderToHub.
+	// Decision matrix used by pushing/retryable/blocked_hub before enqueue.
 	cases := []struct {
 		name    string
 		pending int
@@ -340,6 +465,20 @@ func TestAutoReplenishWorkerLeaseDefaultsAllowLongPush(t *testing.T) {
 	}
 }
 
+func TestHubRunningLeaseTimeoutDefaultAllowsLongSub2AndCPAImport(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_RUNNING_TIMEOUT", "")
+	if got := hubRunningLeaseTimeout(); got != 10*time.Minute {
+		t.Fatalf("hub running timeout = %s, want 10m so Sub2/CPA imports are not swept mid-POST", got)
+	}
+	if got := pickupPushRunningTimeout(); got != 10*time.Minute {
+		t.Fatalf("pickup push running timeout = %s, want the same 10m default", got)
+	}
+	t.Setenv("CODEXFLOW_HUB_RUNNING_TIMEOUT", "5m")
+	if got := hubRunningLeaseTimeout(); got != 5*time.Minute {
+		t.Fatalf("hub running timeout override = %s, want 5m", got)
+	}
+}
+
 func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
 	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "partial", DeliveredQuantity: 10, OutstandingQuantity: 90}); finish || state != "" {
 		t.Fatalf("partial after push = finish=%v state=%q, want keep open", finish, state)
@@ -392,85 +531,34 @@ func TestAutoReplenishPipelineMigrationSeparatesProcurementAndPush(t *testing.T)
 	}
 }
 
-func TestAutoReplenishWaveLimitLeavesPendingWorkRetryable(t *testing.T) {
-	result := CustomerPickupPushResult{
-		State:     "succeeded",
-		Succeeded: autoReplenishMaxPushWavesPerClaim * 40,
-		Message:   "本波已推送，仍有待推送账号",
+func TestEnqueueAutoReplenishTargetsDoesNotBlockLaterHubs(t *testing.T) {
+	targets := []autoReplenishHubTarget{
+		{InternalID: "internal-a", PublicID: "hub_a"},
+		{InternalID: "internal-b", PublicID: "hub_b"},
+		{InternalID: "internal-c", PublicID: "hub_c"},
 	}
-	got := autoReplenishPushResultAfterWaveLimit(result, 1)
-	if got.State != "retryable" {
-		t.Fatalf("wave-limited result state = %q, want retryable", got.State)
-	}
-	if got.Succeeded != result.Succeeded {
-		t.Fatalf("wave-limited result lost successful count: got %d want %d", got.Succeeded, result.Succeeded)
-	}
-	if got.Message == result.Message {
-		t.Fatal("wave-limited result did not explain scheduled continuation")
-	}
-	if complete := autoReplenishPushResultAfterWaveLimit(result, 0); complete != result {
-		t.Fatalf("fully pushed result changed: got %#v want %#v", complete, result)
-	}
-}
-
-func TestPushAutoReplenishTargetsDoesNotBlockLaterHubs(t *testing.T) {
-	tests := []struct {
-		name           string
-		firstResult    CustomerPickupPushResult
-		firstErr       error
-		wantError      bool
-		wantFinalState string
-	}{
-		{
-			name:           "first Hub returns error",
-			firstErr:       errors.New("first Hub unavailable"),
-			wantError:      true,
-			wantFinalState: "retryable",
+	calls := make([]string, 0, len(targets))
+	err := enqueueAutoReplenishTargets(
+		targets,
+		func(target autoReplenishHubTarget) (int, error) {
+			if target.PublicID == "hub_a" {
+				return 0, errors.New("first Hub count unavailable")
+			}
+			return 1, nil
 		},
-		{
-			name: "first Hub remains retryable",
-			firstResult: CustomerPickupPushResult{
-				OrderID: "order-1", State: "retryable", Total: 1, Retryable: 1,
-			},
-			wantFinalState: "retryable",
+		func(target autoReplenishHubTarget) error {
+			calls = append(calls, target.PublicID)
+			if target.PublicID == "hub_b" {
+				return errors.New("second Hub enqueue unavailable")
+			}
+			return nil
 		},
+	)
+	if err == nil {
+		t.Fatal("per-Hub failures must be reported after all targets are visited")
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			targets := []autoReplenishHubTarget{
-				{InternalID: "internal-a", PublicID: "hub_a"},
-				{InternalID: "internal-b", PublicID: "hub_b"},
-			}
-			pending := map[string]int{"hub_a": 1, "hub_b": 1}
-			calls := make([]string, 0, len(targets))
-			result, err := pushAutoReplenishTargets(
-				"order-1",
-				targets,
-				func(target autoReplenishHubTarget) (int, error) {
-					return pending[target.PublicID], nil
-				},
-				func(target autoReplenishHubTarget) (CustomerPickupPushResult, error) {
-					calls = append(calls, target.PublicID)
-					if target.PublicID == "hub_a" {
-						return test.firstResult, test.firstErr
-					}
-					pending[target.PublicID] = 0
-					return CustomerPickupPushResult{
-						OrderID: "order-1", HubID: target.PublicID,
-						State: "succeeded", Total: 1, Succeeded: 1,
-					}, nil
-				},
-			)
-			if (err != nil) != test.wantError {
-				t.Fatalf("error = %v, wantError=%v", err, test.wantError)
-			}
-			if len(calls) != 2 || calls[0] != "hub_a" || calls[1] != "hub_b" {
-				t.Fatalf("push calls = %#v, want both Hubs in order", calls)
-			}
-			if result.State != test.wantFinalState || result.Succeeded != 1 {
-				t.Fatalf("result = %#v, want state=%s and second Hub success", result, test.wantFinalState)
-			}
-		})
+	if len(calls) != 2 || calls[0] != "hub_b" || calls[1] != "hub_c" {
+		t.Fatalf("enqueue calls = %#v, want later Hubs visited after earlier failures", calls)
 	}
 }
 
@@ -536,6 +624,36 @@ func TestCancelledPushRestoresScheduleDeficit(t *testing.T) {
 				!strings.Contains(text, "AND NOT EXISTS (")) {
 			t.Fatal("workspace kill must keep mixed-order push runs alive")
 		}
+	}
+}
+
+func TestScheduleDeadlineReleaseUsesShortTransactionsAndProcurementCAS(t *testing.T) {
+	source, err := os.ReadFile("customer_auto_replenish_executor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	for _, required := range []string{
+		"func (repository *CustomerRepository) releaseDueAutoReplenishScheduleCycles",
+		"FOR UPDATE OF settings SKIP LOCKED",
+		"schedule_cycle_released",
+		"last_execution_at=statement_timestamp()",
+		"procurement_completed_at IS NULL",
+		"Never settings→run",
+		"Adopt the locked generation",
+		"closeUnstartedAutoReplenishRunAtDeadline",
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("deadline release missing %q", required)
+		}
+	}
+	if !strings.Contains(text, "CancelPickupOrder") {
+		t.Fatal("deadline release must cancel outstanding pickup without holding settings")
+	}
+	releaseAt := strings.Index(text, "releaseDueAutoReplenishScheduleCycles(ctx, now, limit)")
+	claimAt := strings.Index(text, "claimDueAutoReplenishPolicies(ctx, now, limit)")
+	if releaseAt < 0 || claimAt < 0 || releaseAt > claimAt {
+		t.Fatal("deadline release must run before claiming due policies")
 	}
 }
 

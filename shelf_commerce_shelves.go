@@ -4,8 +4,39 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
+
+const shelfSnapshotCacheFor = time.Second
+
+var (
+	shelfSnapshotFlight singleflight.Group
+	shelfSnapshotMemo   sync.Map
+)
+
+type shelfSnapshotCached struct {
+	snapshot CustomerShelfSnapshot
+	until    time.Time
+}
+
+func loadCachedShelfSnapshot(product string, now time.Time) (CustomerShelfSnapshot, bool) {
+	value, ok := shelfSnapshotMemo.Load(product)
+	if !ok {
+		return CustomerShelfSnapshot{}, false
+	}
+	cached, ok := value.(shelfSnapshotCached)
+	if !ok || !now.Before(cached.until) {
+		return CustomerShelfSnapshot{}, false
+	}
+	return cached.snapshot, true
+}
+
+func rememberShelfSnapshot(product string, snapshot CustomerShelfSnapshot, now time.Time) {
+	shelfSnapshotMemo.Store(product, shelfSnapshotCached{snapshot: snapshot, until: now.Add(shelfSnapshotCacheFor)})
+}
 
 func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, productCode string, now time.Time) (CustomerShelfSnapshot, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
@@ -38,14 +69,14 @@ func (repository *CustomerRepository) ListInventoryShelves(ctx context.Context, 
 		WHERE unit.capability_code = $1
 			AND (
 				(`+pred+`)
-				OR unit.status IN ('reserved','delivered')
+				OR (
+					unit.status IN ('reserved','delivered')
+					AND unit.updated_at >= $3::timestamptz - interval '1 hour'
+				)
 			)
 		GROUP BY 1
 		HAVING count(*) FILTER (WHERE `+pred+`) > 0
-			OR (
-				count(*) FILTER (WHERE unit.status IN ('reserved','delivered')) > 0
-				AND max(unit.updated_at) FILTER (WHERE unit.status IN ('reserved','delivered')) >= $3::timestamptz - interval '1 hour'
-			)
+			OR count(*) FILTER (WHERE unit.status IN ('reserved','delivered')) > 0
 		ORDER BY 1`, productCode, deadline, now.UTC())
 	if err != nil {
 		return CustomerShelfSnapshot{}, fmt.Errorf("list shelf buckets: %w", err)

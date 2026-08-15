@@ -49,7 +49,7 @@ func TestListInventoryShelvesQueryCountsSold(t *testing.T) {
 	text := string(shelves)
 	for _, required := range []string{
 		`unit.status IN ('reserved','delivered')`,
-		`interval '1 hour'`,
+		`unit.updated_at >= $3::timestamptz - interval '1 hour'`,
 		`count(*) FILTER (WHERE`,
 	} {
 		if !strings.Contains(text, required) {

@@ -186,12 +186,27 @@ func (s *Server) customerInventoryShelves(w http.ResponseWriter, r *http.Request
 	if _, ok := s.requireCustomerSession(w, r); !ok {
 		return
 	}
-	snapshot, err := s.customers.ListInventoryShelves(r.Context(), r.URL.Query().Get("product"), time.Now())
+	product := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("product")))
+	if snapshot, ok := loadCachedShelfSnapshot(product, time.Now()); ok {
+		writeJSON(w, snapshot, http.StatusOK)
+		return
+	}
+	result, err, _ := shelfSnapshotFlight.Do(product, func() (any, error) {
+		if snapshot, ok := loadCachedShelfSnapshot(product, time.Now()); ok {
+			return snapshot, nil
+		}
+		snapshot, err := s.customers.ListInventoryShelves(r.Context(), product, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		rememberShelfSnapshot(product, snapshot, time.Now())
+		return snapshot, nil
+	})
 	if err != nil {
 		writeError(w, errors.New("商品不可用"), http.StatusNotFound)
 		return
 	}
-	writeJSON(w, snapshot, http.StatusOK)
+	writeJSON(w, result.(CustomerShelfSnapshot), http.StatusOK)
 }
 
 func (s *Server) customerCreatePickupOrder(w http.ResponseWriter, r *http.Request) {

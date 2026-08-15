@@ -730,7 +730,7 @@ func assertScheduleClockUnchanged(t *testing.T, beforeCycle time.Time, beforeRem
 
 func assertAutoSlotIgnoresManualOrder(t *testing.T, database *SupplyPostgres, repository *CustomerRepository, principal CustomerPrincipal, hub *autoReplenishTestHub, manualID string) {
 	t.Helper()
-	due := time.Now().UTC().Add(-time.Second)
+	due := time.Now().UTC().Add(-time.Second).Truncate(time.Microsecond)
 	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, due)
 	if _, err := repository.ProcessAutoReplenishRound(context.Background(), due.Add(time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)

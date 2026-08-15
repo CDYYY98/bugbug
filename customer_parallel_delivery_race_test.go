@@ -1007,6 +1007,13 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 				t.Fatalf("download %d SHA changed", index)
 			}
 		}
+		var firstDocument Sub2Document
+		if err := json.Unmarshal(payloads[0], &firstDocument); err != nil {
+			t.Fatalf("decode first stable download: %v", err)
+		}
+		if want := fixture.now.Add(time.Second).UTC().Format(time.RFC3339); firstDocument.ExportedAt != want {
+			t.Fatalf("stable download exported_at=%q want delivery time %q", firstDocument.ExportedAt, want)
+		}
 	})
 
 	t.Run("R-DELIV-17_concurrent_hub_push_is_idempotent", func(t *testing.T) {

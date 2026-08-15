@@ -80,6 +80,7 @@ type centralAccountProbeResult struct {
 	StatusCode int
 	Healthy    bool
 	Message    string
+	RetryAfter time.Duration
 }
 
 type manualSupplyAccountClock func() time.Time
@@ -665,6 +666,9 @@ func probeCentralSupplyAccount(ctx context.Context, client *http.Client, baseURL
 		return result
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if response.StatusCode == http.StatusTooManyRequests {
+			result.RetryAfter = parseCodexRetryAfter(response.Header.Get("Retry-After"), time.Now())
+		}
 		result.Message = fmt.Sprintf("central account probe http_%d", response.StatusCode)
 		return result
 	}

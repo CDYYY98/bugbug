@@ -90,7 +90,10 @@ type CustomerHubCapacitySnapshot struct {
 	// replenishment decisions. NormalAvailable is the customer-facing, more
 	// conservative view: it excludes every account whose explicit expiry has
 	// passed, even if the Hub was manually configured to keep it schedulable.
-	Available              int        `json:"available"`
+	Available int `json:"available"`
+	// CurrentAvailable is the current normal, schedulable count. Available is
+	// retained for the native Hub projection used by older callers.
+	CurrentAvailable       *int       `json:"current_available,omitempty"`
 	NormalAvailable        int        `json:"normal_available"`
 	ExpiredAccounts        int        `json:"expired_accounts"`
 	ExpiryOverrideAccounts int        `json:"expiry_override_accounts"`
@@ -104,12 +107,14 @@ type CustomerHubCapacitySnapshot struct {
 	SupplyHorizonUnknown   bool       `json:"supply_horizon_unknown"`
 	// These fields only exist while a sanitized aggregate is being assembled.
 	// They are never serialized, persisted, or exposed to a customer.
-	NormalExpiryTimes         []time.Time `json:"-"`
-	NonExpiringNormalAccounts int         `json:"-"`
-	ObservedAt                time.Time   `json:"observed_at"`
-	Status                    string      `json:"status"`
-	Note                      string      `json:"note"`
-	Approximate               bool        `json:"approximate"`
+	NormalExpiryTimes         []time.Time                `json:"-"`
+	NonExpiringNormalAccounts int                        `json:"-"`
+	ObservedAt                time.Time                  `json:"observed_at"`
+	Status                    string                     `json:"status"`
+	Note                      string                     `json:"note"`
+	Approximate               bool                       `json:"approximate"`
+	UsageTrend                *CustomerHubTokenTrend     `json:"usage_trend,omitempty"`
+	SupplyForecast            *CustomerHubSupplyForecast `json:"supply_forecast,omitempty"`
 }
 
 // CustomerHubUsageSnapshot is a sanitized aggregate for one saved Sub2
@@ -315,8 +320,14 @@ func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now
 		return CustomerHubCapacitySnapshot{}, errors.New("hub adapter is nil")
 	}
 	if adapter.config.HubType == "sub2api" {
-		if _, err := adapter.EnsureMonitorGroup(ctx); err != nil {
-			return CustomerHubCapacitySnapshot{}, err
+		// A persisted monitor group is already the read scope. Avoid re-running
+		// the bootstrap/ownership path on every sampler tick; it can write Hub
+		// metadata and requires a stable connection id. Only legacy connections
+		// without a saved group use the bootstrap path.
+		if adapter.config.MonitorGroupID <= 0 {
+			if _, err := adapter.EnsureMonitorGroup(ctx); err != nil {
+				return CustomerHubCapacitySnapshot{}, err
+			}
 		}
 		return adapter.snapshotSub2Capacity(ctx, now, forecastLead)
 	}
@@ -344,8 +355,11 @@ func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now
 		// CPA exposes a count but no account-expiry contract. Keep its capacity
 		// usable while refusing to invent a continuous-supply horizon from it.
 		SupplyHorizonUnknown: true,
+		CurrentAvailable:     &available,
 		ObservedAt:           now.UTC(), Status: "available",
 		Note: fmt.Sprintf("live %s capacity total=%d (ETA approximation)", adapter.config.HubType, available), Approximate: forecastLead > 0,
+		UsageTrend:     customerHubUnsupportedUsageTrend(now.UTC(), "cpa_usage_endpoint_unsupported"),
+		SupplyForecast: customerHubUnsupportedSupplyForecast(now.UTC(), "cpa_supply_forecast_unsupported"),
 	}, nil
 }
 
@@ -491,7 +505,7 @@ func parseSub2UsageOverview(body []byte, observedAt time.Time) (CustomerHubUsage
 	}, nil
 }
 
-func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
+func (adapter *CustomerHubHTTPAdapter) snapshotSub2CapacityLegacy(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
 	const pageSize = 100
 	monitorGroupID := adapter.config.MonitorGroupID
 	if monitorGroupID <= 0 {
@@ -501,7 +515,8 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 	cutoff := now.Add(max(forecastLead, 0))
 	total := 0
 	pages := 1
-	breakdown := sub2CapacityBreakdown{Exact: true}
+	currentBreakdown := sub2CapacityBreakdown{Exact: true}
+	projectedBreakdown := sub2CapacityBreakdown{Exact: true}
 	// Watermark math must count schedulable accounts only. `data.total` includes
 	// 401 / unschedulable seats; substituting it for available prevents refill.
 	for page := 1; page <= pages; page++ {
@@ -517,7 +532,11 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			return CustomerHubCapacitySnapshot{}, fmt.Errorf("hub capacity http_%d", response.StatusCode)
 		}
-		pageBreakdown, err := parseSub2CapacityBreakdown(body, now, cutoff)
+		pageBreakdown, err := parseSub2CapacityBreakdown(body, now, now)
+		if err != nil {
+			return CustomerHubCapacitySnapshot{}, err
+		}
+		projectedPage, err := parseSub2CapacityBreakdown(body, now, cutoff)
 		if err != nil {
 			return CustomerHubCapacitySnapshot{}, err
 		}
@@ -531,24 +550,34 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 				return CustomerHubCapacitySnapshot{}, errors.New("hub capacity pagination exceeds safety limit")
 			}
 		}
-		mergeSub2CapacityBreakdown(&breakdown, pageBreakdown)
+		mergeSub2CapacityBreakdown(&currentBreakdown, pageBreakdown)
+		mergeSub2CapacityBreakdown(&projectedBreakdown, projectedPage)
 	}
-	note := fmt.Sprintf("live sub2 monitor_group=%d schedulable=%d normal=%d total=%d", monitorGroupID, breakdown.Available, breakdown.NormalAvailable, total)
+	currentNormal := currentBreakdown.NormalAvailable
+	exactForecast := currentBreakdown.Exact && !currentBreakdown.SupplyHorizonUnknown
+	supply := buildCustomerHubSupplyForecast(now, forecastLead, currentNormal, currentBreakdown.NormalExpiryTimes, exactForecast)
+	nativeAvailable := currentBreakdown.Available
+	if forecastLead > 0 {
+		nativeAvailable = projectedBreakdown.Available
+	}
+	note := fmt.Sprintf("live sub2 monitor_group=%d schedulable=%d normal=%d total=%d", monitorGroupID, nativeAvailable, currentNormal, total)
 	if forecastLead > 0 {
 		note += fmt.Sprintf(" expires_after=%s", cutoff.Format(time.RFC3339))
 	}
-	if !breakdown.Exact {
+	if !currentBreakdown.Exact {
 		note += " (approximate: account schema fields were skipped)"
 	}
+	current := currentNormal
 	return CustomerHubCapacitySnapshot{
-		Available: breakdown.Available, NormalAvailable: breakdown.NormalAvailable,
-		ExpiredAccounts: breakdown.ExpiredAccounts, ExpiryOverrideAccounts: breakdown.ExpiryOverrideAccounts,
-		NonNormalAccounts: breakdown.NonNormalAccounts, TemporarilyUnavailable: breakdown.TemporarilyUnavailable,
-		UnknownExpiryAccounts: breakdown.UnknownExpiryAccounts, ExpiringWithin24Hours: breakdown.ExpiringWithin24Hours,
-		NextExpiryAt: breakdown.NextExpiryAt, SupplyUntilAt: breakdown.SupplyUntilAt,
-		SupplyHorizonOpenEnded: breakdown.SupplyHorizonOpenEnded, SupplyHorizonUnknown: breakdown.SupplyHorizonUnknown,
-		NormalExpiryTimes: breakdown.NormalExpiryTimes, NonExpiringNormalAccounts: breakdown.NonExpiringNormalAccounts,
-		ObservedAt: now, Status: "available", Note: note, Approximate: !breakdown.Exact,
+		Available: nativeAvailable, CurrentAvailable: &current, NormalAvailable: currentNormal,
+		ExpiredAccounts: currentBreakdown.ExpiredAccounts, ExpiryOverrideAccounts: currentBreakdown.ExpiryOverrideAccounts,
+		NonNormalAccounts: currentBreakdown.NonNormalAccounts, TemporarilyUnavailable: currentBreakdown.TemporarilyUnavailable,
+		UnknownExpiryAccounts: currentBreakdown.UnknownExpiryAccounts, ExpiringWithin24Hours: currentBreakdown.ExpiringWithin24Hours,
+		NextExpiryAt: currentBreakdown.NextExpiryAt, SupplyUntilAt: currentBreakdown.SupplyUntilAt,
+		SupplyHorizonOpenEnded: currentBreakdown.SupplyHorizonOpenEnded, SupplyHorizonUnknown: currentBreakdown.SupplyHorizonUnknown,
+		NormalExpiryTimes: currentBreakdown.NormalExpiryTimes, NonExpiringNormalAccounts: currentBreakdown.NonExpiringNormalAccounts,
+		ObservedAt: now, Status: "available", Note: note, Approximate: !currentBreakdown.Exact,
+		SupplyForecast: &supply,
 	}, nil
 }
 

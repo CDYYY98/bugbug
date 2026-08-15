@@ -57,6 +57,7 @@ var requiredSupplyMigrations = []string{
 	"053_retail_401_recovery_probe.sql",
 	"054_customer_hub_capacity_insights.sql",
 	"055_runtime_leases.sql",
+	"056_customer_hub_forecast.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -175,12 +176,12 @@ func (database *SupplyPostgres) ForWorker() *SupplyPostgres {
 
 func (database *SupplyPostgres) PoolMetrics() map[string]any {
 	metrics := map[string]any{
-		"oltp_acquired":  0,
-		"oltp_idle":      0,
-		"oltp_max":       0,
+		"oltp_acquired":   0,
+		"oltp_idle":       0,
+		"oltp_max":        0,
 		"worker_acquired": 0,
-		"worker_idle":    0,
-		"worker_max":     0,
+		"worker_idle":     0,
+		"worker_max":      0,
 	}
 	if database == nil {
 		return metrics
@@ -453,6 +454,15 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				    'customer_hub_status_latest_coverage_horizon_check',
 				    'customer_hub_status_latest_usage_window_check'
 				  )`,
+		},
+		{
+			label: "customer_hub_status_latest forecast JSON",
+			query: `SELECT count(*)=2
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_hub_status_latest'
+				  AND column_name IN ('usage_json', 'supply_json')
+				  AND data_type='jsonb'`,
 		},
 		{
 			label: "hub_workspace_push_leases",

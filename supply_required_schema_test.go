@@ -228,6 +228,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"053_retail_401_recovery_probe.sql",
 		"054_customer_hub_capacity_insights.sql",
 		"055_runtime_leases.sql",
+		"056_customer_hub_forecast.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -235,6 +236,32 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	for index := range want {
 		if requiredSupplyMigrations[index] != want[index] {
 			t.Fatalf("required migration[%d]=%q want %q", index, requiredSupplyMigrations[index], want[index])
+		}
+	}
+}
+
+func TestCustomerHubForecastMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/056_customer_hub_forecast.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"customer_hub_status_latest",
+		"usage_json JSONB",
+		"supply_json JSONB",
+		"ADD COLUMN IF NOT EXISTS",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 056 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{
+		"base_url", "api_key", "api_key_cipher", "admin_password",
+		"workspace_id", "refresh_token", "raw_response", "email",
+	} {
+		if strings.Contains(strings.ToLower(source), forbidden) {
+			t.Fatalf("migration 056 must not persist %q", forbidden)
 		}
 	}
 }

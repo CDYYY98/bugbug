@@ -38,6 +38,7 @@ type Server struct {
 	cancelWorkers           context.CancelFunc
 	workerWait              sync.WaitGroup
 	closeOnce               sync.Once
+	localHubPreview         *LocalHubPreviewSnapshot
 	arrivalMailMu           sync.Mutex
 	arrivalMailBackoffUntil time.Time
 	arrivalMailBackoffLevel int
@@ -58,10 +59,17 @@ type requestConfigPatch struct {
 }
 
 func NewServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error) {
-	return newServer(store, supplyDatabases...)
+	return newServer(store, nil, supplyDatabases...)
 }
 
-func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error) {
+// NewLocalHubPreviewServer builds the intentionally narrow, read-only server
+// used by the local Hub snapshot viewer. It does not initialize a database or
+// any background worker.
+func NewLocalHubPreviewServer(snapshot LocalHubPreviewSnapshot) (*Server, error) {
+	return newServer(nil, &snapshot)
+}
+
+func newServer(store *Store, localHubPreview *LocalHubPreviewSnapshot, supplyDatabases ...*SupplyPostgres) (*Server, error) {
 	auth, err := loadServerBasicAuth()
 	if err != nil {
 		return nil, err
@@ -93,6 +101,7 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server := &Server{
 		store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers,
 		workerCustomers:     workerCustomers,
+		localHubPreview:     localHubPreview,
 		registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), hubStatusLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv(),
 		workerContext: workerContext, cancelWorkers: cancelWorkers,
 	}
@@ -195,6 +204,7 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("GET /api/customer/ledger", server.customerListLedger)
 	server.mux.HandleFunc("POST /api/customer/logout", server.customerLogout)
 	server.mux.HandleFunc("GET /api/customer/me", server.customerMe)
+	server.mux.HandleFunc("GET /api/customer/local-hub-preview", server.customerLocalHubPreview)
 	server.mux.HandleFunc("GET /api/customer/dashboard", server.customerDashboard)
 	server.mux.HandleFunc("GET /api/customer/products", server.customerProducts)
 	server.mux.HandleFunc("GET /api/customer/balance", server.customerBalance)
@@ -220,7 +230,7 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("GET /api/supplier/v1/uploads/{id}/items", server.supplierListSupplyUploadItems)
 	server.mux.HandleFunc("GET /api/supplier/v1/stats", server.supplierSupplyStats)
 	server.mux.HandleFunc("GET /{$}", server.customerIndex)
-	if customerDatabase != nil {
+	if customerDatabase != nil && localHubPreview == nil {
 		server.startWorker(server.runCommerceOutboxWorker)
 		server.startWorker(server.runShadowAutoReplenishWorker)
 		server.startWorker(server.runPickupFulfillmentWorker)
@@ -293,6 +303,16 @@ func (s *Server) Handler() http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Vary", "Authorization, X-Admin-Token")
 		}
+		if s.localHubPreview != nil {
+			if unsafeMethod(r.Method) {
+				writeError(w, errors.New("本机 Hub 预览为只读模式"), http.StatusMethodNotAllowed)
+				return
+			}
+			if r.URL.Path != "/" && r.URL.Path != "/api/customer/local-hub-preview" {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		if unsafeMethod(r.Method) && !sameOriginWrite(r) && customerAPITokenFromRequest(r) == "" && adminAPITokenFromRequest(r) == "" {
 			writeError(w, errors.New("跨站写请求被拒绝"), http.StatusForbidden)
 			return
@@ -351,7 +371,63 @@ func isAdminRoute(path string) bool {
 }
 
 func (s *Server) customerIndex(w http.ResponseWriter, _ *http.Request) {
+	if s != nil && s.localHubPreview != nil {
+		data, err := webAssets.ReadFile("templates/customer.html")
+		if err != nil {
+			http.Error(w, "customer preview template unavailable", http.StatusInternalServerError)
+			return
+		}
+		data = injectLocalHubPreviewBootstrap(data)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(data)
+		return
+	}
 	s.writeTemplate(w, "templates/customer.html")
+}
+
+func injectLocalHubPreviewBootstrap(data []byte) []byte {
+	const marker = "<script>"
+	const bootstrap = `<script>(function(){
+const nativeFetch=window.fetch.bind(window);
+const localPreviewPromise=nativeFetch('/api/customer/local-hub-preview',{credentials:'omit'}).then(function(response){if(!response.ok)throw new Error('local preview snapshot unavailable');return response.json()});
+window.fetch=function(input,init){
+  const raw=typeof input==='string'?input:(input&&input.url)||'';
+  const url=new URL(raw,window.location.href);
+  if(!url.pathname.startsWith('/api/customer/')||url.pathname==='/api/customer/local-hub-preview')return nativeFetch(input,init);
+  return localPreviewPromise.then(function(payload){
+    let body={};
+    if(url.pathname==='/api/customer/dashboard'){
+      const defaults={enabled:false,execution_mode:'preview',hub_id:'',target_hub_ids:[],product_code:'',low_watermark:1,target_watermark:4,replenish_limit:10,replenish_minimum:1,replenish_on_eta:true,forecast_lead_minutes:30,projected_interruption_enabled:false,interruption_lead_minutes:10,replenish_on_schedule:false,schedule_interval_minutes:50,schedule_quantity:1};
+      const dashboard=payload.dashboard||{};
+      body={customer:dashboard.customer||{role:'customer_owner'},wallet:dashboard.wallet||{currency:'CNY',balance_fen:0,held_fen:0,available_fen:0},products:Array.isArray(dashboard.products)?dashboard.products:[],orders:Array.isArray(dashboard.orders)?dashboard.orders:[],ledger:Array.isArray(dashboard.ledger)?dashboard.ledger:[],auto_replenish:Object.assign(defaults, dashboard.auto_replenish||{})};
+    }else if(url.pathname==='/api/customer/hubs'){
+      const selected=payload.hub_status&&payload.hub_status.selected_hub_id;
+      body={hubs:(Array.isArray(payload.hubs)?payload.hubs:[]).map(function(item){return Object.assign({},item,{live_push_enabled:item.hub_id===selected})}),live_push_allowed:false};
+    }else if(url.pathname==='/api/customer/hub-status'){
+      body=payload.hub_status||{hubs:[],live_read_enabled:false};
+    }else if(url.pathname==='/api/customer/api-credentials'){
+      body={credentials:[]};
+    }else if(url.pathname==='/api/customer/auto-replenish/runs'){
+      body={runs:[]};
+    }else if(url.pathname==='/api/customer/settings'){
+      body=(payload.dashboard&&payload.dashboard.auto_replenish)||{};
+    }
+    return new Response(JSON.stringify(body),{status:200,headers:{'Content-Type':'application/json'}});
+  });
+};
+window.setInterval(function(){
+  document.querySelectorAll('#hub-list input,#hub-add,#hub-select-all,#hub-clear-selection,#refresh-hub-status,.buy-code-action,.redeem-action').forEach(function(node){node.disabled=true;node.hidden=true});
+},250);
+})();</script>`
+	return bytes.Replace(data, []byte(marker), []byte(bootstrap+marker), 1)
+}
+
+func (s *Server) customerLocalHubPreview(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.localHubPreview == nil || !localHubPreviewRequestAllowed(r) {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, newLocalHubPreviewPayloadV2(*s.localHubPreview), http.StatusOK)
 }
 
 func (s *Server) adminIndex(w http.ResponseWriter, _ *http.Request) {

@@ -910,6 +910,9 @@ func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
 		if serveSub2MonitorGroupAPI(w, r) {
 			return
 		}
+		if serveSub2UsageSnapshotAPIForUsageTests(w, r) {
+			return
+		}
 		if r.Method != http.MethodGet || r.URL.Path != sub2HealthPath {
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
 		}

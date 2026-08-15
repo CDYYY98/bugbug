@@ -68,12 +68,15 @@ func TestWorkerPoolSaturationLeavesOLTPAlive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
 	if err := database.ApplyMigrations(ctx); err != nil {
+		database.Close()
 		t.Fatal(err)
 	}
 	resetCustomerTestData(t, database)
-	t.Cleanup(func() { resetCustomerTestData(t, database) })
+	t.Cleanup(func() {
+		resetCustomerTestData(t, database)
+		database.Close()
+	})
 
 	holder, err := database.Worker().Acquire(ctx)
 	if err != nil {
@@ -155,12 +158,15 @@ func TestWorkspaceLeaseMutexAndShortIDCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
 	if err := database.ApplyMigrations(ctx); err != nil {
+		database.Close()
 		t.Fatal(err)
 	}
 	resetCustomerTestData(t, database)
-	t.Cleanup(func() { resetCustomerTestData(t, database) })
+	t.Cleanup(func() {
+		resetCustomerTestData(t, database)
+		database.Close()
+	})
 	repository := NewCustomerRepository(database)
 	now := time.Now().UTC()
 	principal, err := repository.CreateCustomer(ctx, CreateCustomerInput{
@@ -275,6 +281,63 @@ func TestClaimPickupPushJobsSkipsSiblingRunningOnSameHub(t *testing.T) {
 		!strings.Contains(source, "running.hub_id = job.hub_id") ||
 		!strings.Contains(source, `running.state = 'running'`) {
 		t.Fatal("claim must skip an order+hub that already has a running job")
+	}
+}
+
+func TestMutationLeaseWaitFollowsCallerDeadline(t *testing.T) {
+	payload, err := os.ReadFile("runtime_lease.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	if !strings.Contains(source, "func mutationLeaseWaitDeadline") ||
+		!strings.Contains(source, "ctx.Deadline()") ||
+		strings.Contains(source, "defaultMutationLeaseWait = 30 * time.Second") {
+		t.Fatal("mutation lease wait must follow the caller deadline instead of a 30s cap")
+	}
+	if !strings.Contains(source, "cancelLease()") ||
+		!strings.Contains(source, "mutationLeaseHeld(") ||
+		!strings.Contains(source, "ErrRuntimeLeaseLost") {
+		t.Fatal("mutation lease heartbeat loss must cancel the callback and re-check the row")
+	}
+}
+
+func TestPublicStatusUsesRequestContext(t *testing.T) {
+	payload, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	start := strings.Index(source, "func (s *Server) publicStatus")
+	if start < 0 {
+		t.Fatal("missing publicStatus")
+	}
+	window := source[start:]
+	if end := strings.Index(window, "\nfunc (s *Server) overview"); end > 0 {
+		window = window[:end]
+	}
+	if strings.Contains(window, "context.Background()") && !strings.Contains(window, "r.Context()") {
+		t.Fatal("publicStatus must bound worker queries with the request context")
+	}
+	if !strings.Contains(window, "r.Context()") || !strings.Contains(window, "context.WithTimeout") {
+		t.Fatal("publicStatus must use a request-scoped timeout")
+	}
+}
+
+func TestWorkerBreakersRecordSuccessAndFailure(t *testing.T) {
+	files := []string{"commerce_outbox.go", "customer_hub_credential_repush.go", "customer_hub_workspace_probe.go"}
+	needles := []string{"Breaker.success()", "Breaker.failure()"}
+	for _, name := range files {
+		payload, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := string(payload)
+		for _, needle := range needles {
+			if !strings.Contains(source, needle) {
+				t.Fatalf("%s must call %s", name, needle)
+			}
+		}
 	}
 }
 

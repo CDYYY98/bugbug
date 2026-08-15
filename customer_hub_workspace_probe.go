@@ -132,20 +132,25 @@ func (repository *CustomerRepository) processHubWorkspaceProbeRound(ctx context.
 		now = time.Now().UTC()
 	}
 	if err := repository.upsertChatGPTWorkspaceProbeInventory(ctx, now); err != nil {
+		hubWorkspaceProbeBreaker.failure()
 		return 0, err
 	}
 	if err := repository.followChatGPTWorkspaceKills(ctx, now); err != nil {
+		hubWorkspaceProbeBreaker.failure()
 		return 0, err
 	}
 	workspaces, err := repository.claimChatGPTWorkspaceProbes(ctx, now, hubWorkspaceProbeRoundLimit())
 	if err != nil {
+		hubWorkspaceProbeBreaker.failure()
 		return 0, err
 	}
 	if len(workspaces) == 0 {
+		hubWorkspaceProbeBreaker.success()
 		return 0, nil
 	}
 	accounts, err := repository.loadRootWorkspaceProbeAccounts(ctx, workspaces)
 	if err != nil {
+		hubWorkspaceProbeBreaker.failure()
 		return 0, err
 	}
 	results := make([]hubWorkspaceProbeResult, len(workspaces))
@@ -168,9 +173,11 @@ func (repository *CustomerRepository) processHubWorkspaceProbeRound(ctx context.
 		}
 	}
 	if err := repository.persistChatGPTWorkspaceProbeRound(ctx, results, now); err != nil {
+		hubWorkspaceProbeBreaker.failure()
 		return 0, err
 	}
 	repository.applyRootWorkspaceKills(ctx, results, now)
+	hubWorkspaceProbeBreaker.success()
 	_ = newAdapter
 	return len(results), nil
 }

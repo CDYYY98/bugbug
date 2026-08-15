@@ -302,17 +302,25 @@ func (repository *CustomerRepository) ProcessCredentialRepushRound(ctx context.C
 		client = &http.Client{Timeout: credentialRepushHTTPClientTO}
 	}
 	if err := repository.deferIneligibleCredentialRepushJobs(ctx, now); err != nil {
+		credentialRepushBreaker.failure()
 		return 0, err
 	}
 	if err := repository.skipStaleCredentialRepushJobs(ctx, now); err != nil {
+		credentialRepushBreaker.failure()
 		return 0, err
 	}
 	applied, err := repository.processCredentialRepushApplies(ctx, now, client)
 	if err != nil {
+		credentialRepushBreaker.failure()
 		return applied, err
 	}
 	verified, err := repository.processCredentialRepushVerifies(ctx, now, client)
-	return applied + verified, err
+	if err != nil {
+		credentialRepushBreaker.failure()
+		return applied + verified, err
+	}
+	credentialRepushBreaker.success()
+	return applied + verified, nil
 }
 
 func (repository *CustomerRepository) processCredentialRepushApplies(ctx context.Context, now time.Time, client *http.Client) (int, error) {

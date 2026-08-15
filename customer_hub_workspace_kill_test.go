@@ -364,12 +364,15 @@ func TestHubWorkspaceThenOrderLockL1L5(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
 	if err := database.ApplyMigrations(ctx); err != nil {
+		database.Close()
 		t.Fatal(err)
 	}
 	resetCustomerTestData(t, database)
-	t.Cleanup(func() { resetCustomerTestData(t, database) })
+	t.Cleanup(func() {
+		resetCustomerTestData(t, database)
+		database.Close()
+	})
 	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
 	t.Setenv("CODEXFLOW_MASTER_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 	now := time.Now().UTC()

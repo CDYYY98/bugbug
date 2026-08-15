@@ -403,6 +403,44 @@ func (s *Server) customerPushPickupOrder(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, result, http.StatusAccepted)
 }
 
+func (s *Server) customerRefreshPickupOrderAftercare(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	if !retail401RecoveryEnabled() {
+		writeErrorContract(w, errors.New("散户 401 自动补授权未开启"), http.StatusConflict, "retail_401_recovery_disabled", "", nil)
+		return
+	}
+	if ok, retry := s.apiLimiter.allowRetail401Refresh(principal.OrganizationID, time.Now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		writeErrorContract(w, errors.New("检查 401 过于频繁，请稍后再试"), http.StatusTooManyRequests, "rate_limited", "", nil)
+		return
+	}
+	order, err := s.customers.RefreshPickupOrderAftercare(r.Context(), principal, r.PathValue("id"), time.Now().UTC(), nil, nil)
+	if errors.Is(err, ErrPickupNotFound) {
+		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrRetail401RecoveryDisabled) {
+		writeErrorContract(w, errors.New("散户 401 自动补授权未开启"), http.StatusConflict, "retail_401_recovery_disabled", "", nil)
+		return
+	}
+	if errors.Is(err, ErrRetail401RepairInProgress) {
+		writeErrorContract(w, errors.New("该账号正在补授权，请稍后再试"), http.StatusConflict, "retail_401_repair_in_progress", "", nil)
+		return
+	}
+	if errors.Is(err, ErrRetail401OrderExpired) {
+		writeErrorContract(w, errors.New("订单交付已过期，不再补授权"), http.StatusConflict, "retail_401_order_expired", "", nil)
+		return
+	}
+	if err != nil {
+		writeError(w, errors.New("检查 401 暂时失败"), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, order, http.StatusOK)
+}
+
 func (s *Server) customerListOrders(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireCustomerSession(w, r)
 	if !ok {

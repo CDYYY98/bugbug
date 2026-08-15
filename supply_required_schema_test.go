@@ -122,6 +122,36 @@ func TestAgentAnnouncementMigrationContract(t *testing.T) {
 	}
 }
 
+func TestRetail401RecoveryProbeMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/053_retail_401_recovery_probe.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"CREATE TABLE IF NOT EXISTS customer_retail_401_probes",
+		"'idle', 'suspected_401', 'repairing', 'healthy', 'manual_review'",
+		"consecutive_unauthorized",
+		"repair_count",
+		"next_probe_at",
+		"lease_until",
+		"lease_token",
+		"last_http_status",
+		"last_error",
+		"customer_retail_401_probes_due_idx",
+		"customer_retail_401_probes_lease_idx",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 053 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"access_token", "refresh_token", "id_token"} {
+		if strings.Contains(source, forbidden) {
+			t.Fatalf("migration 053 must not persist %q", forbidden)
+		}
+	}
+}
+
 func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	want := []string{
 		"028_strict_agent_rate_ladder.sql",
@@ -149,6 +179,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"050_customer_auto_replenish_triggers.sql",
 		"051_agent_contact_info.sql",
 		"052_agent_announcement.sql",
+		"053_retail_401_recovery_probe.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

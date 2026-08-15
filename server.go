@@ -178,6 +178,7 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	server.mux.HandleFunc("POST /api/customer/pickup/orders/{id}/cancel", server.customerCancelPickupOrder)
 	server.mux.HandleFunc("GET /api/customer/pickup/orders/{id}/download", server.customerDownloadPickupOrder)
 	server.mux.HandleFunc("POST /api/customer/pickup/orders/{id}/push", server.customerPushPickupOrder)
+	server.mux.HandleFunc("POST /api/customer/pickup/orders/{id}/aftercare/refresh", server.customerRefreshPickupOrderAftercare)
 	server.mux.HandleFunc("GET /api/customer/recoveries", server.customerListCredentialRecoveries)
 	server.mux.HandleFunc("POST /api/customer/recoveries/{id}/claim", server.customerClaimCredentialRecovery)
 	server.mux.HandleFunc("GET /api/customer/orders", server.customerListOrders)
@@ -216,6 +217,9 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 		server.startWorker(server.runArrivalMailWorker)
 		if deliveryWarrantyEnabled() {
 			server.startWorker(server.runDeliveryWarrantyWorker)
+		}
+		if retail401RecoveryEnabled() {
+			server.startWorker(server.runRetail401RecoveryWorker)
 		}
 		server.startWorker(server.runCredentialRepushWorker)
 		server.startWorker(server.runPickupPushWorker)

@@ -536,7 +536,7 @@ func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context
 		return pickupSub2Delivery{}, ErrPickupArtifact
 	}
 	delivery.TakenAt = latestTaken.UTC()
-	merged.ExportedAt = delivery.TakenAt.Format(time.RFC3339)
+	merged.ExportedAt = time.Now().UTC().Format(time.RFC3339)
 	delivery.Document = merged
 
 	secretRows, err := tx.Query(ctx, `

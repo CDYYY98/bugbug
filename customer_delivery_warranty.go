@@ -44,6 +44,7 @@ type credentialRepairResult struct {
 	IdentityID        string
 	SourceFingerprint string
 	TargetFingerprint string
+	TargetRevisionID  string
 	Account           json.RawMessage
 	ExpiresAt         *time.Time
 }
@@ -362,8 +363,92 @@ func (repository *CustomerRepository) incrementDeliveryWarrantyUnauthorized(ctx 
 }
 
 func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx context.Context, warranty deliveryWarrantyRecord, refresher *CodexRefreshClient, now time.Time) (result credentialRepairResult, err error) {
+	identityID := strings.TrimSpace(warranty.IdentityID)
+	if identityID == "" {
+		if repository == nil || repository.database == nil || repository.database.pool == nil {
+			return result, errors.New("delivery warranty credential stores are not initialized")
+		}
+		if err := repository.database.pool.QueryRow(ctx, `
+			SELECT identity.id::text
+			FROM supply_identities identity
+			JOIN supply_units unit ON unit.identity_id = identity.id
+			JOIN supply_delivery_items item ON item.supply_unit_id = unit.id
+			WHERE item.id = $1
+			LIMIT 1`, warranty.DeliveryItemID).Scan(&identityID); err != nil {
+			return result, fmt.Errorf("load warranty credential revision: %w", err)
+		}
+	}
+	if validWarrantyFingerprint(warranty.CurrentCredentialFingerprint) {
+		var activeFingerprint string
+		if err := repository.database.pool.QueryRow(ctx, `
+			SELECT revision.fingerprint
+			FROM supply_credential_revisions revision
+			WHERE revision.identity_id=$1::uuid
+			  AND revision.kind='session'
+			  AND revision.revoked_at IS NULL
+			ORDER BY revision.observed_at DESC, revision.created_at DESC
+			LIMIT 1`, identityID).Scan(&activeFingerprint); err == nil {
+			if !deliveryWarrantyCredentialNeedsRefresh(warranty.CurrentCredentialFingerprint, activeFingerprint) {
+				secrets, loadErr := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{sub2PersonSecretRef(warranty.WorkspaceID, warranty.Email)})
+				if loadErr == nil && len(secrets) == 1 {
+					account, parsedFingerprint, expiresAt, parseErr := parseManualSub2Credential(secrets[0].Account, warranty.Email, warranty.WorkspaceID)
+					if parseErr == nil && strings.EqualFold(parsedFingerprint, activeFingerprint) {
+						result.IdentityID = identityID
+						result.SourceFingerprint = strings.ToLower(strings.TrimSpace(warranty.CurrentCredentialFingerprint))
+						if !validWarrantyFingerprint(result.SourceFingerprint) {
+							result.SourceFingerprint = activeFingerprint
+						}
+						result.TargetFingerprint = activeFingerprint
+						result.Account = account
+						result.ExpiresAt = expiresAt
+						return result, nil
+					}
+				}
+			}
+		}
+	}
+	result, err = repository.refreshIdentitySessionCredential(ctx, identityID, warranty.Email, warranty.WorkspaceID, refresher, now)
+	if err != nil {
+		return result, err
+	}
+	tx, err := repository.database.pool.Begin(ctx)
+	if err != nil {
+		return result, nil
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := upsertCredentialRecoveryForDeliveryItemTx(
+		ctx, tx, warranty.DeliveryItemID, result.SourceFingerprint, now,
+	); err != nil {
+		return result, nil
+	}
+	if result.TargetRevisionID != "" && !strings.EqualFold(result.SourceFingerprint, result.TargetFingerprint) {
+		if err := attachCredentialRecoveryTargetForDeliveryItemTx(
+			ctx, tx, warranty.DeliveryItemID, result.SourceFingerprint,
+			result.TargetRevisionID, result.TargetFingerprint, now,
+		); err != nil {
+			return result, nil
+		}
+	}
+	if err := verifyCredentialRecoveryForDeliveryItemTx(
+		ctx, tx, warranty.DeliveryItemID, result.TargetFingerprint, now,
+	); err != nil {
+		return result, nil
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return result, nil
+	}
+	return result, nil
+}
+
+func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx context.Context, identityID, expectedEmail, expectedWorkspace string, refresher *CodexRefreshClient, now time.Time) (result credentialRepairResult, err error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || repository.store == nil {
 		return result, errors.New("delivery warranty credential stores are not initialized")
+	}
+	identityID = strings.TrimSpace(identityID)
+	expectedEmail = normalizedEmail(expectedEmail)
+	expectedWorkspace = strings.TrimSpace(expectedWorkspace)
+	if identityID == "" || expectedEmail == "" || expectedWorkspace == "" {
+		return result, errors.New("identity refresh target is incomplete")
 	}
 	if refresher == nil {
 		refresher = NewCodexRefreshClient(nil)
@@ -373,7 +458,7 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 		return result, fmt.Errorf("acquire workspace repair connection: %w", err)
 	}
 	defer connection.Release()
-	mutationKey := supplyAccountMutationLockKey(warranty.WorkspaceID, warranty.Email)
+	mutationKey := supplyAccountMutationLockKey(expectedWorkspace, expectedEmail)
 	if _, err := connection.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, mutationKey); err != nil {
 		return result, fmt.Errorf("lock warranty workspace: %w", err)
 	}
@@ -383,26 +468,26 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 		_, _ = connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, mutationKey)
 	}()
 
-	var identityID, email, workspaceID, secretRef, activeFingerprint string
+	var email, workspaceID, secretRef, activeFingerprint string
 	err = connection.QueryRow(ctx, `
-		SELECT identity.id, identity.canonical_email_normalized,
+		SELECT identity.id::text, identity.canonical_email_normalized,
 		       identity.workspace_external_id, revision.secret_ref, revision.fingerprint
 		FROM supply_identities identity
-		JOIN supply_units unit ON unit.identity_id = identity.id
-		JOIN supply_delivery_items item ON item.supply_unit_id = unit.id
-		JOIN supply_credential_revisions revision
-		  ON revision.identity_id = identity.id
-		 AND revision.kind = 'session'
-		 AND revision.revoked_at IS NULL
-		WHERE item.id = $1
-		ORDER BY revision.observed_at DESC, revision.created_at DESC
-		LIMIT 1`, warranty.DeliveryItemID).Scan(&identityID, &email, &workspaceID, &secretRef, &activeFingerprint)
+		JOIN LATERAL (
+			SELECT credential.secret_ref, credential.fingerprint
+			FROM supply_credential_revisions credential
+			WHERE credential.identity_id = identity.id
+			  AND credential.kind = 'session'
+			  AND credential.revoked_at IS NULL
+			ORDER BY credential.observed_at DESC, credential.created_at DESC
+			LIMIT 1
+		) revision ON TRUE
+		WHERE identity.id = $1::uuid`, identityID).Scan(&result.IdentityID, &email, &workspaceID, &secretRef, &activeFingerprint)
 	if err != nil {
 		return result, fmt.Errorf("load warranty credential revision: %w", err)
 	}
-	result.IdentityID = identityID
 	result.SourceFingerprint = activeFingerprint
-	if normalizedEmail(email) != normalizedEmail(warranty.Email) || workspaceID != warranty.WorkspaceID {
+	if normalizedEmail(email) != expectedEmail || workspaceID != expectedWorkspace {
 		return result, errors.New("stored identity does not match warranty email and workspace")
 	}
 	secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{secretRef})
@@ -413,23 +498,6 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 		return result, err
 	}
 	oldAccount := append(json.RawMessage(nil), secrets[0].Account...)
-	activeAccount, parsedFingerprint, activeExpiresAt, err := parseManualSub2Credential(oldAccount, warranty.Email, warranty.WorkspaceID)
-	if err != nil {
-		return result, err
-	}
-	if !strings.EqualFold(parsedFingerprint, activeFingerprint) {
-		return result, errors.New("stored credential fingerprint does not match the active revision")
-	}
-	if !deliveryWarrantyCredentialNeedsRefresh(warranty.CurrentCredentialFingerprint, activeFingerprint) {
-		result.SourceFingerprint = strings.ToLower(strings.TrimSpace(warranty.CurrentCredentialFingerprint))
-		if !validWarrantyFingerprint(result.SourceFingerprint) {
-			result.SourceFingerprint = activeFingerprint
-		}
-		result.TargetFingerprint = activeFingerprint
-		result.Account = activeAccount
-		result.ExpiresAt = activeExpiresAt
-		return result, nil
-	}
 	refreshToken, err := sub2AccountCredentialString(oldAccount, "refresh_token")
 	if err != nil {
 		return result, err
@@ -437,7 +505,14 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 	if strings.TrimSpace(refreshToken) == "" {
 		return result, errors.New("account has no refresh_token")
 	}
-	tokens, err := refresher.Refresh(ctx, refreshToken)
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	// Once OAuth starts, parent worker timeouts must not cancel the commit:
+	// a consumed refresh_token plus a rolled-back store becomes invalid_grant.
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultCodexRefreshTimeout+20*time.Second)
+	defer cancel()
+	tokens, err := refresher.Refresh(commitCtx, refreshToken)
 	if err != nil {
 		return result, err
 	}
@@ -446,7 +521,7 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 			tokens.IDToken = previousIDToken
 		}
 	}
-	newAccount, expiresAt, err := replaceSub2AccountTokens(oldAccount, warranty.Email, warranty.WorkspaceID, tokens, now)
+	newAccount, expiresAt, err := replaceSub2AccountTokens(oldAccount, expectedEmail, expectedWorkspace, tokens, now)
 	if err != nil {
 		return result, err
 	}
@@ -454,29 +529,24 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 	result.Account = newAccount
 	result.ExpiresAt = expiresAt
 
-	tx, err := connection.Begin(ctx)
+	tx, err := connection.Begin(commitCtx)
 	if err != nil {
 		return result, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	var currentFingerprint string
-	if err := tx.QueryRow(ctx, `
+	if err := tx.QueryRow(commitCtx, `
 		SELECT fingerprint FROM supply_credential_revisions
 		WHERE identity_id=$1 AND kind='session' AND revoked_at IS NULL
 		ORDER BY observed_at DESC, created_at DESC LIMIT 1
-		FOR UPDATE`, identityID).Scan(&currentFingerprint); err != nil {
+		FOR UPDATE`, result.IdentityID).Scan(&currentFingerprint); err != nil {
 		return result, err
 	}
 	if currentFingerprint != activeFingerprint {
 		return result, errors.New("credential changed while repair was running")
 	}
-	if err := upsertCredentialRecoveryForDeliveryItemTx(
-		ctx, tx, warranty.DeliveryItemID, activeFingerprint, now,
-	); err != nil {
-		return result, err
-	}
-	nextSecretRef := sub2PersonSecretRef(warranty.WorkspaceID, warranty.Email)
-	if err := repository.store.UpsertAuthorizedSub2Account(ctx, warranty.WorkspaceID, warranty.Email, newAccount, now.UTC().Format(time.RFC3339Nano)); err != nil {
+	nextSecretRef := sub2PersonSecretRef(expectedWorkspace, expectedEmail)
+	if err := repository.store.UpsertAuthorizedSub2Account(commitCtx, expectedWorkspace, expectedEmail, newAccount, now.UTC().Format(time.RFC3339Nano)); err != nil {
 		return result, fmt.Errorf("store repaired credential: %w", err)
 	}
 	rollbackRedis := true
@@ -484,21 +554,20 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 		if rollbackRedis {
 			rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = repository.store.UpsertAuthorizedSub2Account(rollbackCtx, warranty.WorkspaceID, warranty.Email, oldAccount, time.Now().UTC().Format(time.RFC3339Nano))
+			_ = repository.store.UpsertAuthorizedSub2Account(rollbackCtx, expectedWorkspace, expectedEmail, oldAccount, time.Now().UTC().Format(time.RFC3339Nano))
 		}
 	}()
-	if _, err := tx.Exec(ctx, `
+	if _, err := tx.Exec(commitCtx, `
 		UPDATE supply_credential_revisions
 		SET revoked_at=$2
-		WHERE identity_id=$1 AND kind='session' AND revoked_at IS NULL`, identityID, now.UTC()); err != nil {
+		WHERE identity_id=$1 AND kind='session' AND revoked_at IS NULL`, result.IdentityID, now.UTC()); err != nil {
 		return result, err
 	}
 	revisionID, err := newSupplyID()
 	if err != nil {
 		return result, err
 	}
-	var targetRevisionID string
-	if err := tx.QueryRow(ctx, `
+	if err := tx.QueryRow(commitCtx, `
 		INSERT INTO supply_credential_revisions(
 			id, identity_id, kind, secret_ref, fingerprint, expires_at,
 			observed_at, revoked_at, created_at)
@@ -507,36 +576,20 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 		SET secret_ref=EXCLUDED.secret_ref, expires_at=EXCLUDED.expires_at,
 		    observed_at=EXCLUDED.observed_at, revoked_at=NULL
 		RETURNING id::text`,
-		revisionID, identityID, nextSecretRef, result.TargetFingerprint, result.ExpiresAt, now.UTC()).Scan(&targetRevisionID); err != nil {
+		revisionID, result.IdentityID, nextSecretRef, result.TargetFingerprint, result.ExpiresAt, now.UTC()).Scan(&result.TargetRevisionID); err != nil {
 		return result, err
 	}
-	if _, err := tx.Exec(ctx, `
+	if _, err := tx.Exec(commitCtx, `
 		UPDATE supply_identities
 		SET current_fingerprint=$2,
 		    current_secret_ref=$3,
 		    updated_at=$4,
 		    version=version+1
 		WHERE id=$1`,
-		identityID, result.TargetFingerprint, nextSecretRef, now.UTC()); err != nil {
+		result.IdentityID, result.TargetFingerprint, nextSecretRef, now.UTC()); err != nil {
 		return result, err
 	}
-	if !strings.EqualFold(activeFingerprint, result.TargetFingerprint) {
-		if err := attachCredentialRecoveryTargetForDeliveryItemTx(
-			ctx, tx, warranty.DeliveryItemID, activeFingerprint,
-			targetRevisionID, result.TargetFingerprint, now,
-		); err != nil {
-			return result, err
-		}
-	}
-	// Customer download readiness is independent from the later Hub apply.
-	// Once the replacement revision is durable, expose it to the customer even
-	// if the Hub is temporarily unavailable and must be retried separately.
-	if err := verifyCredentialRecoveryForDeliveryItemTx(
-		ctx, tx, warranty.DeliveryItemID, result.TargetFingerprint, now,
-	); err != nil {
-		return result, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx.Commit(commitCtx); err != nil {
 		return result, err
 	}
 	rollbackRedis = false

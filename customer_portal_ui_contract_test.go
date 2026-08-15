@@ -196,6 +196,9 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 		`已跳过`,
 		`暂无已配置密钥的 Sub2/CPA Hub`,
 		`/api/customer/pickup/orders/${encodeURIComponent(id)}`,
+		`/api/customer/pickup/orders/${encodeURIComponent(orderID)}/aftercare/refresh`,
+		`检查 401`,
+		`可重新下载`,
 		`已接受推送，后台导入中`,
 		`function sanitizeGatewayError`,
 	} {

@@ -186,10 +186,9 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 	for _, fragment := range []string{
 		`function renderAftercareSummary`,
 		`function renderHubPushSummaries`,
-		`function ensurePushStatusPolling`,
-		`function cancelPushPollTimer`,
-		`function pushPollCanRetry`,
-		`pushPollGeneration`,
+		`function loadAttentionOrders`,
+		`function refreshVisibleOrderStatuses`,
+		`function runOrderRefresh`,
 		`body:JSON.stringify({hub_id:hubID})`,
 		`识别 401`,
 		`重授权成功`,
@@ -201,7 +200,7 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 		`推送成功`,
 		`已跳过`,
 		`暂无已配置密钥的 Sub2/CPA Hub`,
-		`/api/customer/pickup/orders/${encodeURIComponent(id)}`,
+		`/api/customer/orders/statuses?ids=`,
 		`/api/customer/pickup/orders/${encodeURIComponent(orderID)}/aftercare/refresh`,
 		`检查 401`,
 		`可重新下载`,
@@ -220,10 +219,214 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 		`compatibleHub()`,
 		`pushPickupOrder(orderID,button)`,
 		`/api/customer/orders?limit=100`,
+		`function ensurePushStatusPolling`,
+		`pushPollGeneration`,
 	} {
 		if strings.Contains(page, stale) {
 			t.Fatalf("customer order status UI still contains legacy push gate %q", stale)
 		}
+	}
+}
+
+func TestCustomerPortalStableOrderPaginationAndRefreshCoordinator(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`const attentionOrders={items:[],page:1,pageSize:5`,
+		`const orderHistory={items:[],page:1,pageSize:20`,
+		`/api/customer/orders/history?`,
+		`/api/customer/orders/attention?`,
+		`/api/customer/orders/statuses?ids=`,
+		`function orderPageWindow`,
+		`function renderOrderPager`,
+		`id="attention-jump-form"`,
+		`id="order-jump-form"`,
+		`id="order-page-size"`,
+		`if(token.snapshot)query.set('snapshot',token.snapshot)`,
+		`function orderListRequestCurrent`,
+		`function orderStatusRequestCurrent`,
+		`function orderAttentionStatusMergeCurrent`,
+		`function settleOrderListRequest`,
+		`const current=()=>orderListRequestWritable(attentionOrders,token,hasOrderActions())`,
+		`if(!orderListRequestCurrent(orderHistory,token))return null`,
+		`const orderActionTokens=new Map()`,
+		`signal:token.read.controller.signal`,
+		`const ORDER_READ_TIMEOUT_MS=15000`,
+		`if(!ids.length)return null`,
+		`mode:'mutation'`,
+		`const delays=[3000,6000,12000,24000,30000]`,
+		`document.hidden`,
+		`orderRefreshRequest`,
+		`order_page_out_of_range`,
+		`refreshAfterOrderMutation()`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer stable order pagination missing %q", fragment)
+		}
+	}
+	for _, stale := range []string{
+		`id="orders-more"`,
+		`ordersAcc`,
+		`ordersCursor`,
+		`pushPollGeneration`,
+		`function ensurePushStatusPolling`,
+		`setInterval(refreshDashboardSummary`,
+		`/api/customer/pickup/orders/${encodeURIComponent(id)}`,
+		`orderActionIDs`,
+		`background:true`,
+		`resetHistory`,
+		`.generation`,
+	} {
+		if strings.Contains(page, stale) {
+			t.Fatalf("customer stable order pagination contains stale behavior %q", stale)
+		}
+	}
+}
+
+func TestCustomerPortalOrderCoordinatorRejectsStaleViews(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	page := customerPortalPage(t)
+	const startMarker = "// ORDER_COORDINATOR_TEST_START"
+	const endMarker = "// ORDER_COORDINATOR_TEST_END"
+	start := strings.Index(page, startMarker)
+	end := strings.Index(page, endMarker)
+	if start < 0 || end <= start {
+		t.Fatal("order coordinator test block not found")
+	}
+	helpers := page[start+len(startMarker) : end]
+	script := helpers + `
+function assert(condition,message){if(!condition)throw new Error(message)}
+const state={items:[{order_id:'cus_a'}],page:1,pageSize:5,snapshot:'',viewRevision:1,requestSequence:1,statusSequence:1,navigationLoading:false,requestedPage:null,requestedPageSize:null,requestedSnapshot:null,loadingOwner:0,loading:false};
+const oldRefresh={kind:'poll',viewRevision:1,requestSequence:1,navigation:false,page:1,pageSize:5,snapshot:''};
+assert(orderListRequestCurrent(state,oldRefresh),'initial refresh token must be current');
+assert(!orderListRequestWritable(state,oldRefresh,true),'poll remained writable during an order action');
+state.viewRevision=2;state.requestSequence=2;state.navigationLoading=true;state.requestedPage=2;state.requestedPageSize=5;state.requestedSnapshot='';state.loadingOwner=2;state.loading=true;
+const pageTwo={kind:'navigation',viewRevision:2,requestSequence:2,navigation:true,page:2,pageSize:5,snapshot:''};
+assert(!orderListRequestCurrent(state,oldRefresh),'old refresh survived navigation');
+assert(orderListRequestCurrent(state,pageTwo),'latest navigation token was rejected');
+state.viewRevision=4;state.requestSequence=4;state.requestedPage=4;state.loadingOwner=4;
+const pageThree={kind:'navigation',viewRevision:3,requestSequence:3,navigation:true,page:3,pageSize:5,snapshot:''};
+const pageFour={kind:'navigation',viewRevision:4,requestSequence:4,navigation:true,page:4,pageSize:5,snapshot:''};
+assert(!orderListRequestCurrent(state,pageThree),'superseded navigation survived');
+assert(orderListRequestCurrent(state,pageFour),'last navigation did not win');
+assert(!settleOrderListRequest(state,pageThree),'stale finally settled the active navigation');
+assert(state.navigationLoading&&state.loading&&state.loadingOwner===4,'stale finally cleared current loading state');
+assert(settleOrderListRequest(state,pageFour),'current navigation did not settle');
+assert(!state.navigationLoading&&!state.loading&&state.loadingOwner===0,'current navigation left loading state behind');
+state.page=4;state.items=[{order_id:'cus_b'}];
+const status={statusSequence:1,viewSignature:orderViewSignature(state),idsKey:orderVisibleIDKey(state)};
+assert(orderStatusRequestCurrent(state,status),'status token for current view was rejected');
+state.page=5;
+assert(!orderStatusRequestCurrent(state,status),'status token crossed a page change');
+state.page=4;
+const attentionStatus={attentionViewSignature:orderViewSignature(state),attentionRequestSequence:state.requestSequence,attentionIDsKey:orderVisibleIDKey(state)};
+assert(orderAttentionStatusMergeCurrent(state,attentionStatus),'current attention status merge was rejected');
+state.requestSequence+=1;
+assert(!orderAttentionStatusMergeCurrent(state,attentionStatus),'old status response overwrote a newer attention list request');
+const registry=new Map(),first={},second={};
+addOrderActionToken(registry,'cus_order',first);addOrderActionToken(registry,'cus_order',second);
+assert(registry.get('cus_order').size===2,'parallel actions were not counted');
+assert(removeOrderActionToken(registry,'cus_order',first),'first action did not end');
+assert(registry.get('cus_order').size===1,'first action released the second action');
+assert(removeOrderActionToken(registry,'cus_order',second),'second action did not end');
+assert(registry.size===0,'final action did not release the order');
+assert(!removeOrderActionToken(registry,'cus_order',second),'duplicate action completion was accepted');
+`
+	if output, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("customer order coordinator behavior: %v\n%s", err, output)
+	}
+}
+
+func TestCustomerPortalAttentionLoaderRejectsOutOfOrderResponses(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	page := customerPortalPage(t)
+	const helperStart = "// ORDER_COORDINATOR_TEST_START"
+	const helperEnd = "// ORDER_COORDINATOR_TEST_END"
+	helperStartIndex := strings.Index(page, helperStart)
+	helperEndIndex := strings.Index(page, helperEnd)
+	runtimeStart := strings.Index(page, "function hasOrderActions")
+	runtimeEnd := strings.Index(page, "async function loadOrderHistory")
+	if helperStartIndex < 0 || helperEndIndex <= helperStartIndex || runtimeStart < 0 || runtimeEnd <= runtimeStart {
+		t.Fatal("attention loader test blocks not found")
+	}
+	helpers := page[helperStartIndex+len(helperStart) : helperEndIndex]
+	runtime := page[runtimeStart:runtimeEnd]
+	script := helpers + `
+function assert(condition,message){if(!condition)throw new Error(message)}
+function deferred(){let resolve,reject;const promise=new Promise((ok,fail)=>{resolve=ok;reject=fail});return{promise,resolve,reject}}
+function flush(){return new Promise(resolve=>setImmediate(resolve))}
+function listPayload(page,orderID,totalPages=4){return{orders:[{order_id:orderID}],page,page_size:5,total_items:totalPages*5,total_pages:totalPages,latest_order_sequence:String(totalPages*5)}}
+const attentionOrders={items:[{order_id:'initial'}],page:1,pageSize:5,totalItems:20,totalPages:4,summaryTotal:20,latestOrderSequence:'20',viewRevision:0,requestSequence:0,requestedPage:null,requestedPageSize:null,requestedSnapshot:null,loadingOwner:0,navigationLoading:false,controller:null,loading:false,loaded:true,renderPending:false};
+const orderHistory={snapshot:'',newerCount:0};
+const orderActionTokens=new Map(),requests=[],visibleErrors=[];
+let orderSummaryRequestSequence=0,orderSummaryAppliedSequence=0,renderCount=0;
+const ORDER_READ_TIMEOUT_MS=5000;
+function api(path,options={}){const request={path,signal:options.signal,...deferred()};requests.push(request);return request.promise}
+function clearOrderRefreshTimer(){}
+function scheduleOrderRefresh(){}
+function renderAttentionOrders(){renderCount+=1}
+function setInlineError(_target,error){if(error)visibleErrors.push(error)}
+function sequenceDelta(){return 0}
+function validOrderListPayload(payload){return payload}
+` + runtime + `
+async function scenario(){
+  const pollPromise=loadAttentionOrders({page:1,mode:'poll'}),pollRequest=requests.shift();
+  const pageTwoPromise=loadAttentionOrders({page:2}),pageTwoRequest=requests.shift();
+  pageTwoRequest.resolve(listPayload(2,'page-two'));
+  assert((await pageTwoPromise)?.page===2,'foreground page two did not commit');
+  pollRequest.resolve(listPayload(1,'stale-page-one'));
+  assert(await pollPromise===null,'old poll returned a writable payload');
+  assert(attentionOrders.page===2&&attentionOrders.items[0].order_id==='page-two','old poll overwrote foreground navigation');
+
+  const navTwo=loadAttentionOrders({page:2}),requestTwo=requests.shift();
+  const navThree=loadAttentionOrders({page:3}),requestThree=requests.shift();
+  const navFour=loadAttentionOrders({page:4}),requestFour=requests.shift();
+  requestThree.resolve(listPayload(3,'page-three'));
+  assert(await navThree===null,'superseded page three committed');
+  assert(attentionOrders.navigationLoading&&attentionOrders.loading,'stale page three cleared page four loading');
+  requestTwo.resolve(listPayload(2,'late-page-two'));
+  assert(await navTwo===null,'superseded page two committed');
+  requestFour.resolve(listPayload(4,'page-four'));
+  assert((await navFour)?.page===4,'last navigation did not commit');
+  assert(attentionOrders.page===4&&!attentionOrders.navigationLoading&&!attentionOrders.loading,'last navigation did not settle loading');
+
+  const oldErrorPromise=loadAttentionOrders({page:4,mode:'poll'}),oldErrorRequest=requests.shift();
+  const pageThreePromise=loadAttentionOrders({page:3}),pageThreeRequest=requests.shift();
+  pageThreeRequest.resolve(listPayload(3,'new-page-three'));
+  await pageThreePromise;
+  const staleError=new Error('stale server error');staleError.status=500;oldErrorRequest.reject(staleError);
+  assert(await oldErrorPromise===null,'stale error escaped to the active view');
+  assert(visibleErrors.length===0,'stale error became visible');
+
+  const actionPollPromise=loadAttentionOrders({page:3,mode:'poll'}),actionPollRequest=requests.shift(),actionToken={};
+  addOrderActionToken(orderActionTokens,'order-in-flight',actionToken);
+  actionPollRequest.resolve(listPayload(3,'pre-action-state'));
+  assert(await actionPollPromise===null,'poll remained writable after an order action started');
+  assert(attentionOrders.items[0].order_id==='new-page-three','pre-action poll overwrote current state');
+  removeOrderActionToken(orderActionTokens,'order-in-flight',actionToken);
+
+  const shrinkingPromise=loadAttentionOrders({page:3,mode:'poll'}),shrinkingRequest=requests.shift();
+  const outOfRange=new Error('page out of range');outOfRange.code='order_page_out_of_range';outOfRange.payload={total_pages:2};shrinkingRequest.reject(outOfRange);
+  await flush();
+  const fallbackRequest=requests.shift();
+  assert(fallbackRequest&&fallbackRequest.path.includes('page=2'),'attention fallback did not request the last valid page');
+  const userNavigation=loadAttentionOrders({page:1}),userRequest=requests.shift();
+  fallbackRequest.resolve(listPayload(2,'automatic-fallback',2));
+  assert(await shrinkingPromise===null,'automatic fallback survived newer user navigation');
+  userRequest.resolve(listPayload(1,'user-page-one',2));
+  assert((await userNavigation)?.page===1,'newer user navigation did not commit');
+  assert(attentionOrders.page===1&&attentionOrders.items[0].order_id==='user-page-one','automatic fallback overwrote user navigation');
+  assert(visibleErrors.length===0,'race scenarios exposed a stale error');
+}
+scenario().catch(error=>{console.error(error);process.exitCode=1});
+`
+	if output, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("customer attention loader behavior: %v\n%s", err, output)
 	}
 }
 

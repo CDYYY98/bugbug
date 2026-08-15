@@ -50,11 +50,7 @@ func (repository *CustomerRepository) ListPickupOrders(ctx context.Context, prin
 	cursorTime, cursorID, hasCursor := parseCreatedCursor(cursor)
 	args := []any{principal.OrganizationID, limit + 1}
 	query := `
-		SELECT pickup.id::text, pickup.public_id, product.code, product.name, pickup.quantity, pickup.quoted_total_fen, pickup.state,
-			pickup.requested_by_user_id, pickup.created_at, pickup.reservation_expires_at,
-			pickup.charged_fen, pickup.released_fen, pickup.completed_at,
-			COALESCE(pickup.source, 'manual'), COALESCE(pickup.delivered_quantity, 0),
-			COALESCE(pickup.outstanding_quantity, pickup.quantity), pickup.expiry_bucket_start
+		SELECT ` + customerPickupOrderSelectColumns + `
 		FROM customer_pickup_orders pickup
 		JOIN customer_products product ON product.id = pickup.product_id
 		WHERE pickup.organization_id = $1`
@@ -72,15 +68,10 @@ func (repository *CustomerRepository) ListPickupOrders(ctx context.Context, prin
 	defer rows.Close()
 	orders := make([]CustomerPickupOrder, 0)
 	for rows.Next() {
-		var order CustomerPickupOrder
-		var charged, released int64
-		if err := rows.Scan(&order.InternalID, &order.PublicID, &order.ProductCode, &order.ProductName, &order.Quantity, &order.QuotedTotalFen, &order.State,
-			&order.RequestedBy, &order.CreatedAt, &order.ReservationExpiresAt, &charged, &released, &order.CompletedAt,
-			&order.Source, &order.DeliveredQuantity, &order.OutstandingQuantity, &order.ExpiryBucketStart); err != nil {
+		order, err := scanCustomerPickupOrder(rows)
+		if err != nil {
 			return CustomerPage[CustomerPickupOrder]{}, fmt.Errorf("scan pickup order: %w", err)
 		}
-		order.ChargedFen = charged
-		order.ReleasedFen = released
 		orders = append(orders, order)
 	}
 	if err := rows.Err(); err != nil {

@@ -53,7 +53,7 @@ func classifyHubPushSummary(summary CustomerHubPushSummary) string {
 		return "pushing"
 	case summary.Uncertain > 0:
 		return "verifying"
-	case summary.Retryable > 0:
+	case summary.JobState == "retryable" || summary.Retryable > 0:
 		return "retryable"
 	case summary.Succeeded+summary.Cancelled >= summary.Total:
 		if summary.Cancelled > 0 {

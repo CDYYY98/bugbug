@@ -562,7 +562,7 @@ func (repository *CustomerRepository) repairRetail401Identity(ctx context.Contex
 	if err := repository.recordRetail401Detected(ctx, probe.IdentityID, probe.Fingerprint, now); err != nil {
 		return err
 	}
-	result, err := repository.refreshIdentitySessionCredential(ctx, probe.IdentityID, probe.Email, probe.WorkspaceID, refresher, now)
+	result, err := repository.refreshIdentitySessionCredential(ctx, probe.IdentityID, probe.Email, probe.WorkspaceID, refresher, now, "")
 	if err != nil {
 		if retail401RefreshFailureIsManual(err) {
 			_ = repository.markRetail401RecoveriesManualReview(ctx, probe.IdentityID, err.Error(), now)

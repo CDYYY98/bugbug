@@ -397,7 +397,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		wait.Add(2)
 		go func() {
 			defer wait.Done()
-			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(time.Second)); err != nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(time.Second), ""); err != nil {
 				t.Error(err)
 				failed.Add(1)
 			}
@@ -409,7 +409,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 			defer serverB.Close()
 			clientB := serverB.Client()
 			clientB.Timeout = 5 * time.Second
-			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idB, "race-b@example.test", "workspace-retail-c04b", NewCodexRefreshClient(clientB, serverB.URL+"/oauth/token"), now.Add(time.Second)); err != nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idB, "race-b@example.test", "workspace-retail-c04b", NewCodexRefreshClient(clientB, serverB.URL+"/oauth/token"), now.Add(time.Second), ""); err != nil {
 				t.Error(err)
 				failed.Add(1)
 			}
@@ -422,6 +422,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	})
 
 	t.Run("C12_refresh_and_worker_different_identities", func(t *testing.T) {
+		log.Printf("retail401 C12 start")
 		if _, err := repository.syncRetail401Probes(ctx, now.Add(2*time.Second)); err != nil {
 			t.Fatal(err)
 		}
@@ -447,6 +448,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	})
 
 	t.Run("C20_serial_advisory_lock", func(t *testing.T) {
+		log.Printf("retail401 C20 start")
 		refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		var wait sync.WaitGroup
@@ -454,7 +456,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		wait.Add(2)
 		run := func() {
 			defer wait.Done()
-			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(3*time.Second)); err == nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(3*time.Second), ""); err == nil {
 				wins.Add(1)
 			}
 		}
@@ -474,6 +476,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	})
 
 	t.Run("C22_claim_during_repairing", func(t *testing.T) {
+		log.Printf("retail401 C22 start")
 		if err := repository.database.pool.QueryRow(ctx, `SELECT 1`).Scan(new(int)); err != nil {
 			t.Fatal(err)
 		}
@@ -503,6 +506,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	})
 
 	t.Run("C23_download_not_mixed", func(t *testing.T) {
+		log.Printf("retail401 C23 start")
 		filename, payload, err := repository.DownloadPickupSub2(ctx, principalA, orderA.PublicID)
 		if err != nil || filename == "" {
 			t.Fatalf("C23 err=%v", err)
@@ -515,6 +519,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	})
 
 	t.Run("C24_shared_identity_two_recoveries", func(t *testing.T) {
+		log.Printf("retail401 C24 start")
 		addRetail401Unit(t, ctx, database, idA, "retail-c24", now)
 		order2 := seedRetail401OrderForPrincipal(t, ctx, repository, principalA, "retail-c24", "workspace-retail-c04a", now.Add(5*time.Second))
 		tx, err := database.pool.Begin(ctx)

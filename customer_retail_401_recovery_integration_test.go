@@ -101,6 +101,12 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 	resetCustomerTestData(t, database)
 	resetSupplyTestData(t, database)
 	t.Cleanup(func() {
+		_, _ = database.pool.Exec(context.Background(), `
+			SELECT pg_terminate_backend(pid)
+			FROM pg_stat_activity
+			WHERE datname = current_database()
+			  AND pid <> pg_backend_pid()
+			  AND backend_type = 'client backend'`)
 		resetCustomerTestData(t, database)
 		resetSupplyTestData(t, database)
 	})

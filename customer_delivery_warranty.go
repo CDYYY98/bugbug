@@ -407,14 +407,14 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 			}
 		}
 	}
-	result, err = repository.refreshIdentitySessionCredential(ctx, identityID, warranty.Email, warranty.WorkspaceID, refresher, now)
+	result, err = repository.refreshIdentitySessionCredential(ctx, identityID, warranty.Email, warranty.WorkspaceID, refresher, now, warranty.CurrentCredentialFingerprint)
 	if err != nil {
 		return result, err
 	}
 	return result, nil
 }
 
-func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx context.Context, identityID, expectedEmail, expectedWorkspace string, refresher *CodexRefreshClient, now time.Time) (result credentialRepairResult, err error) {
+func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx context.Context, identityID, expectedEmail, expectedWorkspace string, refresher *CodexRefreshClient, now time.Time, knownFingerprint string) (result credentialRepairResult, err error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || repository.store == nil {
 		return result, errors.New("delivery warranty credential stores are not initialized")
 	}
@@ -451,7 +451,7 @@ func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx conte
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, unlockErr := connection.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, mutationKey); unlockErr == nil {
+		if _, unlockErr := connection.Exec(unlockCtx, `SELECT pg_advisory_unlock_all()`); unlockErr == nil {
 			unlocked = true
 		}
 	}()
@@ -477,6 +477,19 @@ func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx conte
 	result.SourceFingerprint = activeFingerprint
 	if normalizedEmail(email) != expectedEmail || workspaceID != expectedWorkspace {
 		return result, errors.New("stored identity does not match warranty email and workspace")
+	}
+	knownFingerprint = strings.ToLower(strings.TrimSpace(knownFingerprint))
+	if validWarrantyFingerprint(knownFingerprint) && !strings.EqualFold(knownFingerprint, activeFingerprint) {
+		secrets, loadErr := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{secretRef})
+		if loadErr == nil && len(secrets) == 1 {
+			account, parsedFingerprint, expiresAt, parseErr := parseManualSub2Credential(secrets[0].Account, expectedEmail, expectedWorkspace)
+			if parseErr == nil && strings.EqualFold(parsedFingerprint, activeFingerprint) {
+				result.TargetFingerprint = activeFingerprint
+				result.Account = account
+				result.ExpiresAt = expiresAt
+				return result, nil
+			}
+		}
 	}
 	secrets, err := repository.store.AuthorizedSub2AccountsBySecretRefs(ctx, []string{secretRef})
 	if err != nil || len(secrets) != 1 {

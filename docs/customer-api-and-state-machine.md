@@ -1,7 +1,7 @@
 # 客户 API 与订单状态机（已部署契约）
 
-> 日期：2026-08-14
-> 状态：**货架分桶 + 新鲜预定制**；详见 `docs/shelf-bucket-fresh-reserve.md`；机器可读草案见 `docs/openapi-customer-v0.yaml`。  
+> 日期：2026-08-16
+> 状态：**货架分桶 + 新鲜预定制 + 稳定订单分页**；详见 `docs/shelf-bucket-fresh-reserve.md` 与 `docs/customer-order-history-pagination-plan-2026-08-16.md`；机器可读草案见 `docs/openapi-customer-v0.yaml`。
 > 证据：`server.go` 路由、`customer_*.go` / `shelf_commerce.go` 实现。  
 > 相关：`docs/customer-401-recovery-api.md`、`docs/customer-portal-gap-audit.md`、`docs/openapi-customer-v0.yaml`、`docs/state-machine-test-vectors.md`、`docs/glossary.md`、`docs/authorization-scope-register.md`、`docs/platform-boundary-and-decision-register.md`、`docs/operations-deployment-boundaries.md`、`docs/postgresql-schema-and-migrations.md`、`docs/environment-and-configuration.md`、`docs/admin-operations-api.md`、`docs/README.md`。
 
@@ -42,7 +42,7 @@
 | 客户响应缓存 | `/api/customer/*` 强制 `Cache-Control: no-store` |
 | 错误体 | 最小契约 `{"error":"...","code":"not_found|…","status":404,"fields":[]}`；可选 `field` 与秒数 `retry_after`；保留 `error` 兼容旧消费者，不回显密码、Token 原文、内部 SQL |
 | 客户可见标识 | 普通订单 DTO 只含组织 `organization_id`、订单 `order_id`，不返回内部 UUID/`unit_id`/`secret_ref`；成功 take 的敏感 `artifact.accounts` 会按订单 scope 返回客户实际购买的 Sub2 凭据 |
-| 列表分页 | 订单/账本使用 `limit=&cursor=` → `next_cursor`；401 修复列表使用 `state=&before_id=&limit=` → `next_before_id`，`limit ≤ 100` |
+| 列表分页 | 门户订单历史使用 `page=&page_size=&snapshot=`；实时待处理使用 `page=&page_size=`；可见订单状态使用最多 50 个 `ids` 批量刷新。旧订单接口与账本继续使用 `limit=&cursor=` → `next_cursor`；401 修复列表使用 `state=&before_id=&limit=` → `next_before_id` |
 | 客户 API 限流 | 约 120 次/分钟/组织（注册另有 5/15min） |
 
 ### 公开只读面（无需客户会话）
@@ -120,7 +120,10 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 |---|---|---|---|
 | `POST` | `/api/customer/pickup/orders` | `201` | 必须带 `Idempotency-Key`（8–256 字符）；返回 `reservation_expires_at`，订单创建后由 worker 自动履约 |
 | `GET` | `/api/customer/pickup/orders/{id}` | `200` | 仅本组织订单 |
-| `GET` | `/api/customer/orders` | `200` | `{"orders":[...]}`，默认最多 50 |
+| `GET` | `/api/customer/orders` | `200` | 兼容接口：cursor 分页，默认最多 50；非法 `limit/cursor` 明确返回 `400` |
+| `GET` | `/api/customer/orders/history` | `200` | 全部历史的稳定页码分页；首次省略 `snapshot`，后续翻页原样回传 |
+| `GET` | `/api/customer/orders/attention` | `200` | 实时待处理队列；覆盖订单、Hub 推送与 401 售后状态 |
+| `GET` | `/api/customer/orders/statuses` | `200` | 批量刷新最多 50 个可见订单；任一跨租户/不存在 ID 整体 `404` |
 | `POST` | `/api/customer/pickup/orders/{id}/take` | `200` / `202` | 兼容保留的幂等手动触发接口；网页端和普通 API 客户无需调用 |
 | `POST` | `/api/customer/pickup/orders/{id}/cancel` | `200` | 释放未捕获 hold |
 | `GET` | `/api/customer/pickup/orders/{id}/download?format=sub2` | `200` | 下载标准 Sub2 JSON；省略 `format` 时默认 Sub2 |
@@ -175,6 +178,18 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 分别表示 401 识别、重授权成功和重推成功，不能互相替代。当前 workspace
 kill 后的补货缺口是组织级排程，尚无可靠的原订单归属，因此订单 API 不伪造
 “补号完成”计数。
+
+**订单列表与实时刷新**
+
+- `history` 默认 `page=1&page_size=20`，`page_size` 范围 1–100；响应包含 `total_items/total_pages/snapshot/newer_count`。
+- `snapshot` 是组织内 `order_sequence` 的十进制字符串。首次读取时固定列表成员；新订单只增加 `newer_count`，不会挤动当前页。订单状态仍显示最新值。
+- `attention` 默认每页 5 笔，不使用 snapshot。主状态 `waiting_inventory/ready/partial/uncertain`，Hub 状态 `pushing/verifying/retryable/partial`，或售后状态 `pending/manual` 时进入队列。
+- `statuses?ids=...` 对 ID 去重并保持请求顺序；任一订单不属于当前组织时不返回部分结果，统一 `404 order_not_found`。
+- 页码超过最后一页返回 `400 order_page_out_of_range` 并携带 `total_pages`；空集合只允许请求第 1 页。
+- `page/page_size/snapshot/limit/cursor` 均严格校验，非法输入不会静默回到默认值。
+- 客户页只有一个订单刷新协调器：预定提货刷新当前 attention 页；订单历史用一次 statuses 请求刷新当前页。页面隐藏时暂停，失败按 3/6/12/24/30 秒退避，不再每 3 秒刷新完整 dashboard，也不逐订单发 N+1 请求。
+
+`order_sequence` 仅是数据库内部组织序号，不进入客户 JSON，不替代 `order_id`。migration `056_customer_order_history_pagination.sql` 负责历史回填、组织唯一索引和 `BEFORE INSERT` 自动分配；建单事务回滚时钱包序号同时回滚。
 
 **创建副作用（同一事务）**
 

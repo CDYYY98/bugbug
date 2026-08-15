@@ -198,8 +198,49 @@ func TestCustomerHubCapacityInsightsMigrationContract(t *testing.T) {
 	}
 }
 
+func TestCustomerOrderHistoryPaginationMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/056_customer_order_history_pagination.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"last_order_sequence",
+		"order_sequence",
+		"ROW_NUMBER() OVER",
+		"PARTITION BY organization_id",
+		"customer_pickup_orders_org_sequence_uq",
+		"customer_pickup_orders_sequence_positive",
+		"customer_pickup_orders_assign_sequence",
+		"BEFORE INSERT ON customer_pickup_orders",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 056 missing %q", required)
+		}
+	}
+	if strings.Contains(strings.ToUpper(source), "CREATE INDEX CONCURRENTLY") {
+		t.Fatal("migration 056 runs in a transaction and must not use CREATE INDEX CONCURRENTLY")
+	}
+
+	validatorPayload, err := os.ReadFile("supply_postgres.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := string(validatorPayload)
+	for _, required := range []string{
+		"AND convalidated",
+		"AND index_row.indisvalid",
+		"AND index_row.indisready",
+		"AND tgenabled IN ('O','A')",
+	} {
+		if !strings.Contains(validator, required) {
+			t.Fatalf("required schema gate missing %q", required)
+		}
+	}
+}
+
 func TestSub2AutoReplenishProxyMigrationContract(t *testing.T) {
-	payload, err := os.ReadFile("migrations/056_sub2_auto_replenish_proxy.sql")
+	payload, err := os.ReadFile("migrations/057_sub2_auto_replenish_proxy.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,13 +254,13 @@ func TestSub2AutoReplenishProxyMigrationContract(t *testing.T) {
 		"CHECK (sub2_proxy_id IS NULL OR sub2_proxy_id > 0)",
 	} {
 		if !strings.Contains(source, required) {
-			t.Fatalf("migration 056 missing %q", required)
+			t.Fatalf("migration 057 missing %q", required)
 		}
 	}
 }
 
 func TestSub2ProxyFailoverMigrationContract(t *testing.T) {
-	payload, err := os.ReadFile("migrations/057_sub2_proxy_failover.sql")
+	payload, err := os.ReadFile("migrations/058_sub2_proxy_failover.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,12 +275,12 @@ func TestSub2ProxyFailoverMigrationContract(t *testing.T) {
 		"customer_sub2_proxy_failovers_due_idx",
 	} {
 		if !strings.Contains(source, required) {
-			t.Fatalf("migration 057 missing %q", required)
+			t.Fatalf("migration 058 missing %q", required)
 		}
 	}
 	for _, forbidden := range []string{"access_token", "refresh_token", "proxy_password", "api_key_cipher"} {
 		if strings.Contains(strings.ToLower(source), forbidden) {
-			t.Fatalf("migration 057 must not persist %q", forbidden)
+			t.Fatalf("migration 058 must not persist %q", forbidden)
 		}
 	}
 }
@@ -274,8 +315,9 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"053_retail_401_recovery_probe.sql",
 		"054_customer_hub_capacity_insights.sql",
 		"055_runtime_leases.sql",
-		"056_sub2_auto_replenish_proxy.sql",
-		"057_sub2_proxy_failover.sql",
+		"056_customer_order_history_pagination.sql",
+		"057_sub2_auto_replenish_proxy.sql",
+		"058_sub2_proxy_failover.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

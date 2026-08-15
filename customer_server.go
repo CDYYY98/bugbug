@@ -520,13 +520,17 @@ func (s *Server) customerListOrders(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit := 50
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil {
-			limit = parsed
-		}
+	limit, queryErr := parseCustomerOrderIntQuery(r.URL.Query(), "limit", 50, 1, 100, "invalid_order_limit")
+	if queryErr != nil {
+		writeCustomerOrderQueryError(w, queryErr)
+		return
 	}
-	page, err := s.customers.ListPickupOrders(r.Context(), principal, limit, r.URL.Query().Get("cursor"))
+	cursor, queryErr := parseCustomerOrderCursor(r.URL.Query())
+	if queryErr != nil {
+		writeCustomerOrderQueryError(w, queryErr)
+		return
+	}
+	page, err := s.customers.ListPickupOrders(r.Context(), principal, limit, cursor)
 	if err != nil {
 		writeError(w, errors.New("订单列表暂不可用"), http.StatusServiceUnavailable)
 		return

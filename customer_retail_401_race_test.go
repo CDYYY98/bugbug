@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -381,6 +382,8 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		"email": "race-b@example.test", "exp": now.Add(2 * time.Hour).Unix(),
 		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "workspace-retail-c04b"},
 	})
+	newFpA := supplyCredentialFingerprint(newA, "nr", "ni")
+	newFpB := supplyCredentialFingerprint(newB, "nr", "ni")
 	up := newRetail401Upstream(http.StatusOK, newA, "nr", "ni")
 	server := httptest.NewServer(http.HandlerFunc(up.serveHTTP))
 	t.Cleanup(server.Close)
@@ -484,7 +487,8 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := upsertCredentialRecoveriesForIdentityTx(ctx, tx, idB, fpB, now.Add(4*time.Second)); err != nil {
+		defer tx.Rollback(ctx)
+		if err := upsertCredentialRecoveriesForIdentityTx(ctx, tx, idB, newFpB, now.Add(4*time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -499,9 +503,13 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		}
 		claimCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
+		acquiredBefore := database.pool.Stat().AcquiredConns()
 		_, err = repository.ClaimCredentialRecovery(claimCtx, principalB, page.Recoveries[0].RecoveryID, "rct_not-a-real-ticket-value-xxxxxxxx", "idem-c22-xxxx", now.Add(4*time.Second))
-		if err == nil {
-			t.Fatal("C22 claim of repairing recovery should fail")
+		if !errors.Is(err, ErrCustomerRecoveryNotClaimable) {
+			t.Fatalf("C22 claim err=%v", err)
+		}
+		if acquired := database.pool.Stat().AcquiredConns(); acquired != acquiredBefore {
+			t.Fatalf("C22 acquired connections=%d want %d", acquired, acquiredBefore)
 		}
 	})
 
@@ -527,7 +535,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx)
-		if err := upsertCredentialRecoveriesForIdentityTx(ctx, tx, idA, fpA, now.Add(6*time.Second)); err != nil {
+		if err := upsertCredentialRecoveriesForIdentityTx(ctx, tx, idA, newFpA, now.Add(6*time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {

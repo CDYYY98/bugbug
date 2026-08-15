@@ -105,7 +105,6 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 	resetSupplyTestData(t, database)
 	store := openTestStore(t)
 	t.Cleanup(func() { store.Close() })
-	t.Cleanup(stop)
 	return database, store, NewCustomerRepository(database).WithStore(store), ctx
 }
 
@@ -143,7 +142,11 @@ func seedRetail401DeliveredOrder(t *testing.T, ctx context.Context, database *Su
 	if taken.Status != "completed" {
 		t.Fatalf("deliver = %#v", taken)
 	}
-	return principal, taken.Order
+	delivered, err := repository.PickupOrder(ctx, principal, order.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return principal, delivered
 }
 
 func retail401IdentityID(t *testing.T, ctx context.Context, database *SupplyPostgres, workspaceID string) string {
@@ -181,13 +184,27 @@ func retail401ProbeFields(t *testing.T, ctx context.Context, database *SupplyPos
 
 func addRetail401Unit(t *testing.T, ctx context.Context, database *SupplyPostgres, identityID, productCode string, now time.Time) {
 	t.Helper()
+	tx, err := database.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `
+		UPDATE supply_units
+		SET status='retired', updated_at=$2
+		WHERE identity_id=$1::uuid AND status<>'retired'`, identityID, now.UTC()); err != nil {
+		t.Fatal(err)
+	}
 	unitID, err := newSupplyID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO supply_units(id, identity_id, capability_code, status, effective_from, expires_at, created_at, updated_at)
 		VALUES ($1,$2,$3,'ready',$4,$5,$4,$4)`, unitID, identityID, productCode, now.UTC(), now.Add(time.Hour).UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -211,7 +228,11 @@ func seedRetail401OrderForPrincipal(t *testing.T, ctx context.Context, repositor
 	if taken.Status != "completed" {
 		t.Fatalf("deliver = %#v", taken)
 	}
-	return taken.Order
+	delivered, err := repository.PickupOrder(ctx, principal, order.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return delivered
 }
 
 func newRetail401APIServer(repository *CustomerRepository) *Server {
@@ -538,8 +559,9 @@ func TestRetail401EnrollmentExclusionsA03A04A05A06A07(t *testing.T) {
 		fp := supplyCredentialFingerprint(access, "rt", "id")
 		_, _ = seedRetail401DeliveredOrder(t, ctx, database, store, repository, "retail-a03", workspaceID, "a03@example.test", access, "rt", "id", fp, now)
 		if _, err := database.pool.Exec(ctx, `
-			UPDATE supply_units SET expires_at=$2
-			WHERE identity_id=(SELECT id FROM supply_identities WHERE workspace_external_id=$1)`, workspaceID, now.Add(-time.Minute)); err != nil {
+			UPDATE supply_units SET effective_from=$2, expires_at=$3
+			WHERE identity_id=(SELECT id FROM supply_identities WHERE workspace_external_id=$1)`,
+			workspaceID, now.Add(-2*time.Hour), now.Add(-time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := database.pool.Exec(ctx, `
@@ -1110,8 +1132,9 @@ func TestRetail401CustomerExitsA31A32A35A36A37A41A42A44A50A54(t *testing.T) {
 		fp := supplyCredentialFingerprint(access, "rt", "id")
 		expiredPrincipal, expiredOrder := seedRetail401DeliveredOrder(t, ctx, database, store, repository, "retail-a37", expiredWS, expiredEmail, access, "rt", "id", fp, now)
 		if _, err := database.pool.Exec(ctx, `
-			UPDATE supply_units SET expires_at=$2
-			WHERE identity_id=(SELECT id FROM supply_identities WHERE workspace_external_id=$1)`, expiredWS, now.Add(-time.Minute)); err != nil {
+			UPDATE supply_units SET effective_from=$2, expires_at=$3
+			WHERE identity_id=(SELECT id FROM supply_identities WHERE workspace_external_id=$1)`,
+			expiredWS, now.Add(-2*time.Hour), now.Add(-time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := database.pool.Exec(ctx, `

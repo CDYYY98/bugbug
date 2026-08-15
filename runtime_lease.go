@@ -21,6 +21,7 @@ const (
 
 	defaultWorkspaceLeaseTTL = 10 * time.Minute
 	defaultMutationLeaseTTL  = 60 * time.Second
+	defaultMutationLeaseWait = 30 * time.Second
 	defaultStatusLeaseTTL    = 45 * time.Second
 )
 
@@ -326,9 +327,30 @@ func (repository *CustomerRepository) withMutationLease(ctx context.Context, ide
 	if err != nil {
 		return err
 	}
-	ok, err := tryAcquireMutationLease(ctx, repository.workerPool(), identityKey, ownerID, token, time.Now().UTC(), defaultMutationLeaseTTL)
-	if err != nil {
-		return err
+	deadline := time.Now().Add(defaultMutationLeaseWait)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	var ok bool
+	for {
+		acquired, acquireErr := tryAcquireMutationLease(ctx, repository.workerPool(), identityKey, ownerID, token, time.Now().UTC(), defaultMutationLeaseTTL)
+		if acquireErr != nil {
+			return acquireErr
+		}
+		if acquired {
+			ok = true
+			break
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrRuntimeLeaseBusy, identityKey)

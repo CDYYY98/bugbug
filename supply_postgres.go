@@ -23,6 +23,7 @@ type SupplyPostgres struct {
 	oltp         *pgxpool.Pool
 	worker       *pgxpool.Pool
 	pool         *pgxpool.Pool // alias of oltp; HTTP and transitional callers
+	ownsPools    bool
 	deliveryOnce sync.Once
 	delivery     *customerParallelDeliveryRuntime
 }
@@ -125,8 +126,8 @@ func openNamedSupplyPool(ctx context.Context, databaseURL, name string, maxConns
 func OpenSupplyPostgres(ctx context.Context, databaseURL string) (*SupplyPostgres, error) {
 	oltpMax := pgPoolSize("CODEXFLOW_PG_OLTP_MAX_CONNS", "CODEXFLOW_PG_POOL_MAX_CONNS", 16)
 	workerMax := pgPoolSize("CODEXFLOW_PG_WORKER_MAX_CONNS", "CODEXFLOW_PG_POOL_MAX_CONNS", 16)
-	oltpMin := pgPoolSize("CODEXFLOW_PG_OLTP_MIN_CONNS", "CODEXFLOW_PG_POOL_MIN_CONNS", 2)
-	workerMin := pgPoolSize("CODEXFLOW_PG_WORKER_MIN_CONNS", "CODEXFLOW_PG_POOL_MIN_CONNS", 2)
+	oltpMin := pgPoolSize("CODEXFLOW_PG_OLTP_MIN_CONNS", "CODEXFLOW_PG_POOL_MIN_CONNS", 0)
+	workerMin := pgPoolSize("CODEXFLOW_PG_WORKER_MIN_CONNS", "CODEXFLOW_PG_POOL_MIN_CONNS", 0)
 	oltp, err := openNamedSupplyPool(ctx, databaseURL, "oltp", oltpMax, oltpMin)
 	if err != nil {
 		return nil, err
@@ -136,7 +137,7 @@ func OpenSupplyPostgres(ctx context.Context, databaseURL string) (*SupplyPostgre
 		oltp.Close()
 		return nil, err
 	}
-	return &SupplyPostgres{oltp: oltp, worker: worker, pool: oltp}, nil
+	return &SupplyPostgres{oltp: oltp, worker: worker, pool: oltp, ownsPools: true}, nil
 }
 
 func (database *SupplyPostgres) OLTP() *pgxpool.Pool {
@@ -164,10 +165,11 @@ func (database *SupplyPostgres) ForWorker() *SupplyPostgres {
 		return nil
 	}
 	return &SupplyPostgres{
-		oltp:     database.oltp,
-		worker:   database.worker,
-		pool:     database.Worker(),
-		delivery: database.delivery,
+		oltp:      database.oltp,
+		worker:    database.worker,
+		pool:      database.Worker(),
+		ownsPools: false,
+		delivery:  database.delivery,
 	}
 }
 
@@ -199,10 +201,10 @@ func (database *SupplyPostgres) PoolMetrics() map[string]any {
 }
 
 func (database *SupplyPostgres) Close() {
-	if database == nil {
+	if database == nil || !database.ownsPools {
 		return
 	}
-	if database.worker != nil && database.worker != database.oltp && database.worker != database.pool {
+	if database.worker != nil && database.worker != database.oltp {
 		database.worker.Close()
 	}
 	if database.oltp != nil {

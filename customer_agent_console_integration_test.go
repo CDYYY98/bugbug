@@ -84,7 +84,11 @@ func TestAgentConsoleDownlinePaginationAndTotalTopup(t *testing.T) {
 	if page1.Page != 1 || page1.PageSize != 10 || page1.LastPage < 1 {
 		t.Fatalf("page1 meta=%+v", page1)
 	}
-	if _, err := repo.ListAgentDownline(ctx, root, AgentChildListQuery{Page: 1, PageSize: 15}, now); err != ErrAgentListQueryInvalid {
+	single, err := repo.ListAgentDownline(ctx, root, AgentChildListQuery{Page: 1, PageSize: 1}, now)
+	if err != nil || single.PageSize != 1 {
+		t.Fatalf("page_size=1 want ok, got %+v err=%v", single, err)
+	}
+	if _, err := repo.ListAgentDownline(ctx, root, AgentChildListQuery{Page: 1, PageSize: 1000}, now); err != ErrAgentListQueryInvalid {
 		t.Fatalf("illegal page_size want invalid, got %v", err)
 	}
 
@@ -133,7 +137,15 @@ func TestAgentConsoleDownlinePaginationAndTotalTopup(t *testing.T) {
 		t.Fatalf("http list=%+v", body)
 	}
 
-	bad := httptest.NewRequest(http.MethodGet, "/api/customer/agent/children?page_size=15", nil)
+	okOne := httptest.NewRequest(http.MethodGet, "/api/customer/agent/children?page=1&page_size=1", nil)
+	okOne.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: token})
+	okRec := httptest.NewRecorder()
+	(&Server{customers: repo}).customerAgentChildren(okRec, okOne)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("page_size=1 status=%d body=%s", okRec.Code, okRec.Body.String())
+	}
+
+	bad := httptest.NewRequest(http.MethodGet, "/api/customer/agent/children?page_size=1000", nil)
 	bad.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: token})
 	badRec := httptest.NewRecorder()
 	(&Server{customers: repo}).customerAgentChildren(badRec, bad)

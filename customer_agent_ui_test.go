@@ -59,6 +59,7 @@ func TestCustomerAgentUIDConsoleContracts(t *testing.T) {
 		`function agentTargetPayload`,
 		`function sameAgentTarget`,
 		`function renderAgentPager`,
+		`function normalizeAgentPageSize`,
 		`page_size`,
 		`agentPage=1`,
 	} {

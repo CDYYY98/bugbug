@@ -40,6 +40,11 @@ func TestAgentStrictRateMigrationsEmbedded(t *testing.T) {
 			"customer_organizations_site_admin_shape",
 			"parent_organization_id = anchor_id",
 		},
+		"051_agent_contact_info.sql": {
+			"ADD COLUMN IF NOT EXISTS contact_info TEXT NOT NULL DEFAULT ''",
+			"customer_organizations_contact_info_len",
+			"char_length(contact_info) <= 2000",
+		},
 	}
 	seen := make(map[string]bool, len(required))
 	for _, migration := range migrations {

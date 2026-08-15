@@ -102,9 +102,21 @@ func TestCustomerAgentMoneyAndInviteUIContracts(t *testing.T) {
 		`data.invite_default_rate`,
 		`$('#agent-invite-copy').disabled=!currentInviteCode`,
 		`copyText(currentInviteCode,'邀请码已复制')`,
+		`上游联系方式 <b id="agent-upstream-contact" class="agent-contact-value">—</b>`,
+		`id="agent-contact-modal-btn"`,
+		`配置联系方式`,
+		`id="agent-contact-input"`,
+		`function setAgentUpstreamContact(value){const node=$('#agent-upstream-contact');if(!node)return;`,
+		`node.textContent=compact||'—'`,
+		`/api/customer/agent/contact`,
+		`contact_info:String($('#agent-contact-input')?.value||'')`,
+		`setAgentUpstreamContact(data.parent_uid?data.parent_contact_info:currentContactInfo)`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("agent customer UI missing %q", fragment)
 		}
+	}
+	if strings.Contains(page, `$('#agent-upstream-contact').innerHTML`) {
+		t.Fatal("upstream contact must use textContent, not innerHTML")
 	}
 }

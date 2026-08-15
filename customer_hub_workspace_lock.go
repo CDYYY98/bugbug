@@ -18,7 +18,7 @@ const (
 
 var (
 	ErrHubWorkspaceLockOrder = errors.New("lock_order")
-	ErrHubWorkspaceLockBusy  = errors.New("hub workspace lock busy")
+	ErrHubWorkspaceLockBusy  = ErrRuntimeLeaseBusy
 )
 
 type hubLockStack struct {
@@ -28,11 +28,9 @@ type hubLockStack struct {
 type hubLockStackKey struct{}
 
 func hubWorkspaceLockName(hubPublicID, workspaceID string) string {
-	hubShort := strings.TrimSpace(hubPublicID)
-	if len(hubShort) > 8 {
-		hubShort = hubShort[:8]
-	}
-	return hubWorkspaceLockKind + ":" + hubShort + ":" + hubWorkspaceShortID(workspaceID)
+	// Diagnostic/test helper only. Runtime mutual exclusion uses full hub UUID
+	// + full workspace_id in hub_workspace_push_leases.
+	return hubWorkspaceLockKind + ":" + strings.TrimSpace(hubPublicID) + ":" + normalizeHubWorkspaceID(workspaceID)
 }
 
 func pickupPushLockName(orderPublicID string) string {
@@ -123,7 +121,7 @@ func sortHubWorkspaceLockKeys(hubPublicID string, workspaceIDs []string) []strin
 	seen := map[string]string{}
 	for _, workspaceID := range workspaceIDs {
 		workspaceID = normalizeHubWorkspaceID(workspaceID)
-		if workspaceID == "" || hubWorkspaceShortID(workspaceID) == "" {
+		if workspaceID == "" {
 			continue
 		}
 		name := hubWorkspaceLockName(hubPublicID, workspaceID)
@@ -137,85 +135,128 @@ func sortHubWorkspaceLockKeys(hubPublicID string, workspaceIDs []string) []strin
 	return names
 }
 
-func (repository *CustomerRepository) withHubWorkspaceLocks(ctx context.Context, hubPublicID string, workspaceIDs []string, fn func(context.Context) error) error {
-	if repository == nil || repository.database == nil || repository.database.pool == nil {
+func (repository *CustomerRepository) lookupHubInternalID(ctx context.Context, hubPublicID string) (string, error) {
+	if repository == nil || repository.workerPool() == nil {
+		return "", errors.New("customer repository is not initialized")
+	}
+	hubPublicID = strings.TrimSpace(hubPublicID)
+	if hubPublicID == "" {
+		return "", errors.New("hub public id is required")
+	}
+	var hubID string
+	err := repository.workerPool().QueryRow(ctx, `
+		SELECT id::text FROM customer_hub_connections WHERE public_id=$1`, hubPublicID).Scan(&hubID)
+	if err != nil {
+		return "", fmt.Errorf("lookup hub id: %w", err)
+	}
+	return strings.TrimSpace(hubID), nil
+}
+
+func (repository *CustomerRepository) withHubWorkspaceLeases(ctx context.Context, hubID string, workspaceIDs []string, ownerKind, ownerID string, fn func(context.Context) error) error {
+	if repository == nil || repository.workerPool() == nil {
 		return errors.New("customer repository is not initialized")
 	}
 	if fn == nil {
-		return errors.New("hub workspace lock callback is required")
+		return errors.New("hub workspace lease callback is required")
 	}
-	ctx = withHubLockStack(ctx)
-	names := sortHubWorkspaceLockKeys(hubPublicID, workspaceIDs)
-	if len(names) == 0 {
-		return fn(ctx)
+	hubID = strings.TrimSpace(hubID)
+	ownerKind = strings.TrimSpace(ownerKind)
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerKind == "" {
+		ownerKind = workspaceLeaseOwnerPush
 	}
-	conn, err := repository.database.pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire hub workspace lock connection: %w", err)
-	}
-	unlocked := make([]bool, len(names))
-	defer func() {
-		dirty := false
-		for _, ok := range unlocked {
-			if !ok {
-				dirty = true
-				break
-			}
-		}
-		if dirty {
-			_ = conn.Conn().Close(context.Background())
-		}
-		conn.Release()
-	}()
-	for index, name := range names {
-		if err := recordHubLockAcquire(ctx, name); err != nil {
+	if ownerID == "" {
+		generated, err := newSupplyID()
+		if err != nil {
 			return err
 		}
-		got := false
-		deadline := time.Now().Add(hubWorkspaceLockTry)
-		for {
-			tryCtx, cancel := context.WithTimeout(ctx, hubWorkspaceLockTry)
-			err := conn.QueryRow(tryCtx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, name).Scan(&got)
-			cancel()
-			if err != nil {
-				recordHubLockRelease(ctx, name)
-				return fmt.Errorf("hub workspace try_lock: %w", err)
-			}
-			if got {
-				break
-			}
-			if !time.Now().Before(deadline) {
-				recordHubLockRelease(ctx, name)
-				return fmt.Errorf("%w: %s", ErrHubWorkspaceLockBusy, name)
-			}
-			select {
-			case <-ctx.Done():
-				recordHubLockRelease(ctx, name)
-				return ctx.Err()
-			case <-time.After(50 * time.Millisecond):
-			}
+		ownerID = generated
+	}
+	workspaces := sortWorkspaceLeaseIDs(workspaceIDs)
+	ctx = withWorkspaceLeaseStack(ctx)
+	if hubID == "" || len(workspaces) == 0 {
+		return fn(ctx)
+	}
+	alreadyHeld := true
+	for _, workspaceID := range workspaces {
+		if !workspaceLeaseHeld(ctx, hubID, workspaceID) {
+			alreadyHeld = false
+			break
 		}
-		unlocked[index] = false
+	}
+	if alreadyHeld {
+		return fn(ctx)
+	}
+
+	token, err := newSupplyID()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	ttl := workspaceLeaseTTL()
+	tx, err := repository.workerPool().Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin workspace lease transaction: %w", err)
+	}
+	acquired := make([]workspaceLease, 0, len(workspaces))
+	rollback := true
+	defer func() {
+		if rollback {
+			_ = tx.Rollback(context.Background())
+		}
+	}()
+	for _, workspaceID := range workspaces {
+		if workspaceLeaseHeld(ctx, hubID, workspaceID) {
+			continue
+		}
+		ok, acquireErr := tryAcquireWorkspaceLease(ctx, tx, hubID, workspaceID, ownerKind, ownerID, token, now, ttl)
+		if acquireErr != nil {
+			return fmt.Errorf("acquire workspace lease: %w", acquireErr)
+		}
+		if !ok {
+			return fmt.Errorf("%w: %s %s", ErrHubWorkspaceLockBusy, hubID, workspaceID)
+		}
+		acquired = append(acquired, workspaceLease{
+			HubID: hubID, WorkspaceID: workspaceID, OwnerKind: ownerKind, OwnerID: ownerID, Token: token,
+		})
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit workspace leases: %w", err)
+	}
+	rollback = false
+	for _, lease := range acquired {
+		recordWorkspaceLease(ctx, lease)
 	}
 	defer func() {
-		for i := len(names) - 1; i >= 0; i-- {
-			if unlocked[i] {
-				continue
-			}
-			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, unlockErr := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, names[i])
-			cancel()
-			if unlockErr == nil {
-				unlocked[i] = true
-			}
-			recordHubLockRelease(ctx, names[i])
-		}
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		releaseWorkspaceLeases(releaseCtx, repository.workerPool(), acquired)
+		cancel()
+		clearWorkspaceLeaseStack(ctx)
 	}()
 	return fn(ctx)
 }
 
+func (repository *CustomerRepository) withHubWorkspaceLocks(ctx context.Context, hubPublicID string, workspaceIDs []string, fn func(context.Context) error) error {
+	hubID, err := repository.lookupHubInternalID(ctx, hubPublicID)
+	if err != nil {
+		return err
+	}
+	ownerID, err := newSupplyID()
+	if err != nil {
+		return err
+	}
+	return repository.withHubWorkspaceLeases(ctx, hubID, workspaceIDs, workspaceLeaseOwnerPush, ownerID, fn)
+}
+
 func (repository *CustomerRepository) withHubWorkspaceThenOrderLock(ctx context.Context, hubPublicID string, workspaceIDs []string, orderPublicID string, fn func(context.Context) error) error {
-	return repository.withHubWorkspaceLocks(ctx, hubPublicID, workspaceIDs, func(lockCtx context.Context) error {
-		return repository.withPickupPushOrderLock(lockCtx, orderPublicID, fn)
-	})
+	hubID, err := repository.lookupHubInternalID(ctx, hubPublicID)
+	if err != nil {
+		return err
+	}
+	ownerID, err := newSupplyID()
+	if err != nil {
+		return err
+	}
+	_ = orderPublicID
+	return repository.withHubWorkspaceLeases(ctx, hubID, workspaceIDs, workspaceLeaseOwnerPush, ownerID, fn)
 }

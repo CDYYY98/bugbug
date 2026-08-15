@@ -1,0 +1,44 @@
+---
+description: 前台池、工人短事务、Hub I/O 三本账；禁止 session advisory lock 跨 I/O
+alwaysApply: true
+---
+
+# 运行时隔离：锁、池、Hub I/O
+
+三条铁律：
+
+1. **连接寿命 = 事务寿命**。禁止跨 Hub / CPA / S3 / OAuth / 大 body 上传握着 PG 连接。
+2. **互斥用租约行，不用 session advisory lock。** 进程被杀靠 TTL 回收。允许 `pg_advisory_xact_lock`（短事务内）。生产 `*.go` 禁止 `pg_advisory_lock(` / `pg_try_advisory_lock(`。
+3. **前台池永不借给工人。** HTTP 走 `OLTP()`；`startWorker` / `ForWorker()` 走 `Worker()`。工人把自己堵死时，登录和货架仍须 200。
+
+## 三本并发账
+
+- **oltp 池**：登录 / 货架 / 下单。Acquire 失败立刻 503。
+- **worker 池**：claim / finalize / heartbeat 短事务。
+- **Hub 门闩**：每仓 32 / 全局 160。这才是吞吐旋钮。禁止把 PG 池当吞吐旋钮。
+
+## 租约键
+
+- workspace 互斥：`hub_workspace_push_leases` 用 **完整 hub UUID + 完整 workspace_id**。禁止 8 字符短号。
+- 身份变更：`supply_account_mutation_leases` 用完整 workspace + email。
+- Hub status：`hub_status_sampler_lease` 单行，HTTP 期间 0 连接。
+- 订单互斥：一个 `pickup_order_id` 同时最多一条 `running` job，不靠第二条 session 连接。
+
+## 推送时序
+
+短事务 acquire 全部 workspace 租约（全得或全不得，禁止自旋）→ COMMIT → Hub HTTP（0 连接，30s 心跳）→ 短事务 finalize / release。忙则立刻 retryable。
+
+402 kill：已持有同一完整 key 则重入；未持有则短事务 try 租约 `owner_kind=workspace_kill`。禁止再 `Acquire` 一条连接去 `pg_advisory_lock`。
+
+## 现网验收（上线后 15 分钟）
+
+- `pg_locks` 中 session advisory `granted` = 0（xact 锁只在短事务里闪现）
+- `hub_workspace_push_leases` 行数 ≈ running push 所用 workspace 数
+- 登录 / 货架 / dashboard 持续 200
+- journal 无每文件 `cpa ttl delete … deadline` 刷屏
+- worker 池 acquired 呈脉冲，不是平台期
+- 自动车间隔字段无手单写入
+
+回滚：回二进制。租约表留下无害。A 上线窗口禁止新旧混跑多实例。
+
+自动间隔账本写入权见 `auto-interval-isolation.mdc`，本规则不改那些字段。

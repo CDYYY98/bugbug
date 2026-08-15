@@ -112,15 +112,17 @@ func (repository *CustomerRepository) KillHubWorkspace(ctx context.Context, inpu
 		input.Reason = hubWorkspaceKilledReason(input.HubType)
 	}
 	// A push can discover a dead CPA workspace while it already owns this exact
-	// workspace advisory lock. Re-enter the locked implementation directly so
-	// the 402 persistence path neither self-deadlocks nor violates lock order.
-	// Only the identical lock name is re-entrant; a different workspace still
-	// goes through the globally sorted workspace lock acquisition below.
-	if hubLockHeld(ctx, hubWorkspaceLockName(input.HubPublicID, input.WorkspaceID)) {
+	// workspace lease. Re-enter the locked implementation directly so the 402
+	// persistence path neither self-deadlocks nor tries to acquire a second
+	// connection. Only the identical full hub+workspace key is re-entrant.
+	if workspaceLeaseHeld(ctx, input.HubID, input.WorkspaceID) {
 		return repository.killHubWorkspaceLocked(ctx, input)
 	}
-	workspaces := []string{input.WorkspaceID}
-	return repository.withHubWorkspaceLocks(ctx, input.HubPublicID, workspaces, func(lockCtx context.Context) error {
+	ownerID, err := newSupplyID()
+	if err != nil {
+		return err
+	}
+	return repository.withHubWorkspaceLeases(ctx, input.HubID, []string{input.WorkspaceID}, workspaceLeaseOwnerKill, ownerID, func(lockCtx context.Context) error {
 		return repository.killHubWorkspaceLocked(lockCtx, input)
 	})
 }

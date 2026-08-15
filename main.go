@@ -142,7 +142,14 @@ func main() {
 	address := fmt.Sprintf("%s:%d", *host, *port)
 	log.Printf("build_markers team_1h_ttl_clamp sub2_fp_lockstep_upsert ar_finish_on_completed_push_fail ar_schedule_soft_capacity ar_idempotency_last_exec hub_push_ignore_shelf_ttl ar_running_settle ar_settle_harden sweep_interval_fix ar_pipeline_decoupled ar_fixed_schedule_catchup")
 	log.Printf("Codex Flow Go 已启动: http://%s", address)
-	if err := http.ListenAndServe(address, server.Handler()); err != nil {
+	httpServer := &http.Server{
+		Addr:              address,
+		Handler:           server.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := httpServer.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

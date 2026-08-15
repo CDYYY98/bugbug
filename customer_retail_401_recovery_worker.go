@@ -7,13 +7,13 @@ import (
 )
 
 func (s *Server) runRetail401RecoveryWorker() {
-	if s == nil || s.customers == nil || !retail401RecoveryEnabled() {
+	if s == nil || s.workers() == nil || !retail401RecoveryEnabled() {
 		return
 	}
 	run := func() {
 		ctx, cancel := context.WithTimeout(s.workerContext, retail401RoundTimeout)
 		defer cancel()
-		processed, err := s.customers.ProcessRetail401Round(ctx, time.Now().UTC(), nil, nil)
+		processed, err := s.workers().ProcessRetail401Round(ctx, time.Now().UTC(), nil, nil)
 		if err != nil {
 			log.Printf("retail 401 recovery worker: %v", err)
 			return

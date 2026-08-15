@@ -580,13 +580,13 @@ func (repository *CustomerRepository) markHubManagementUnauthorized(ctx context.
 }
 
 func (s *Server) runDeliveryWarrantyWorker() {
-	if s == nil || s.customers == nil || !deliveryWarrantyEnabled() {
+	if s == nil || s.workers() == nil || !deliveryWarrantyEnabled() {
 		return
 	}
 	run := func() {
 		ctx, cancel := context.WithTimeout(s.workerContext, defaultCredentialRepushRoundTO)
 		defer cancel()
-		processed, err := s.customers.ProcessDeliveryWarrantyRound(ctx, time.Now().UTC(), nil, nil)
+		processed, err := s.workers().ProcessDeliveryWarrantyRound(ctx, time.Now().UTC(), nil, nil)
 		if err != nil {
 			log.Printf("delivery warranty worker: %v", err)
 			return

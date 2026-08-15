@@ -7,7 +7,7 @@ import (
 )
 
 func (s *Server) runShadowAutoReplenishWorker() {
-	if s == nil || s.customers == nil {
+	if s == nil || s.workers() == nil {
 		return
 	}
 	// The worker name is kept for compatibility with existing startup wiring;
@@ -23,11 +23,11 @@ func (s *Server) runShadowAutoReplenishWorker() {
 		}
 		ctx, cancel := context.WithTimeout(s.workerContext, autoReplenishWorkerTick())
 		now := time.Now().UTC()
-		if _, err := s.customers.ProcessAutoReplenishRound(ctx, now, 50, nil); err != nil {
+		if _, err := s.workers().ProcessAutoReplenishRound(ctx, now, 50, nil); err != nil {
 			log.Printf("live auto-replenish execute: %v", err)
 		}
 		if lastShadow.IsZero() || now.Sub(lastShadow) >= time.Minute {
-			items, err := s.customers.EvaluateAllAutoReplenishShadow(ctx, now, 50)
+			items, err := s.workers().EvaluateAllAutoReplenishShadow(ctx, now, 50)
 			if err != nil {
 				log.Printf("shadow auto-replenish evaluate: %v", err)
 			} else {

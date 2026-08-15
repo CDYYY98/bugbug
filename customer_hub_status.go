@@ -26,7 +26,6 @@ const (
 	customerHubStatusRoundTimeout          = 45 * time.Second
 	customerHubStatusRoundLimit            = 50
 	customerHubStatusMaxConcurrent         = 4
-	customerHubStatusAdvisoryLock    int64 = 746314903
 	customerHubUsageSampleInterval         = time.Minute
 	customerHubUsageStaleAfter             = 3 * customerHubUsageSampleInterval
 )
@@ -484,29 +483,27 @@ func (repository *CustomerRepository) saveCustomerHubStatus(ctx context.Context,
 }
 
 func (repository *CustomerRepository) ProcessCustomerHubStatusRound(ctx context.Context, now time.Time, limit int, client *http.Client) (int, error) {
+	if !hubStatusBreaker.allow() {
+		return 0, nil
+	}
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return 0, errors.New("customer repository is not initialized")
 	}
 	if !customerHubLiveReadAllowed() {
 		return 0, nil
 	}
-	connection, err := repository.database.pool.Acquire(ctx)
+	token, err := newSupplyID()
 	if err != nil {
-		return 0, fmt.Errorf("acquire Hub status lease connection: %w", err)
+		return 0, err
 	}
-	defer connection.Release()
-	var locked bool
-	if err := connection.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, customerHubStatusAdvisoryLock).Scan(&locked); err != nil {
+	locked, err := tryAcquireStatusSamplerLease(ctx, repository.workerPool(), token, now.UTC(), customerHubStatusRoundTimeout)
+	if err != nil {
 		return 0, fmt.Errorf("acquire Hub status lease: %w", err)
 	}
 	if !locked {
 		return 0, nil
 	}
-	defer func() {
-		unlockContext, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_, _ = connection.Exec(unlockContext, `SELECT pg_advisory_unlock($1)`, customerHubStatusAdvisoryLock)
-	}()
+	defer releaseStatusSamplerLease(context.Background(), repository.workerPool(), token)
 
 	targets, err := repository.listCustomerHubStatusTargets(ctx, now, limit)
 	if err != nil {
@@ -556,11 +553,14 @@ enqueue:
 	resultProcessed, resultFailed := processed, failed
 	resultMu.Unlock()
 	if ctx.Err() != nil {
+		hubStatusBreaker.failure()
 		return resultProcessed, ctx.Err()
 	}
 	if resultFailed {
+		hubStatusBreaker.failure()
 		return resultProcessed, errors.New("one or more Hub status samples could not be stored")
 	}
+	hubStatusBreaker.success()
 	return resultProcessed, nil
 }
 

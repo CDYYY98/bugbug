@@ -536,7 +536,7 @@ func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context
 		return pickupSub2Delivery{}, ErrPickupArtifact
 	}
 	delivery.TakenAt = latestTaken.UTC()
-	merged.ExportedAt = delivery.TakenAt.Format(time.RFC3339)
+	merged.ExportedAt = time.Now().UTC().Format(time.RFC3339)
 	delivery.Document = merged
 
 	secretRows, err := tx.Query(ctx, `
@@ -665,80 +665,31 @@ func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, 
 		}
 	}
 	var result CustomerPickupPushResult
-	executeUnderOrderLock := func(lockCtx context.Context) error {
-		session, prepErr := repository.preparePickupPushSession(lockCtx, principal, publicID, config, adapter, now)
+	runPush := func(pushCtx context.Context) error {
+		session, prepErr := repository.preparePickupPushSession(pushCtx, principal, publicID, config, adapter, now)
 		if prepErr != nil || session == nil {
 			return prepErr
 		}
-		result, prepErr = repository.executePickupPushSession(lockCtx, principal, config, adapter, now, session)
-		return prepErr
+		var executeErr error
+		result, executeErr = repository.executePickupPushSession(pushCtx, principal, config, adapter, now, session)
+		return executeErr
 	}
-	if len(sortHubWorkspaceLockKeys(config.HubID, workspaces)) == 0 {
-		// A malformed/empty delivery has no workspace fence. Keep the order lock
-		// for the complete operation so concurrent retries cannot overlap.
-		err = repository.withPickupPushOrderLock(ctx, publicID, executeUnderOrderLock)
+	// Workspace mutual exclusion is a lease row, not a pooled connection.
+	// Prepare, Hub HTTP and finalize run after the acquire transaction commits
+	// so in-flight import holds zero idle PostgreSQL connections.
+	if len(sortWorkspaceLeaseIDs(workspaces)) == 0 {
+		err = runPush(withWorkspaceLeaseStack(ctx))
 	} else {
-		// Hold one workspace-lock connection across prepare, remote POST and local
-		// finalize. The order lock only protects prepare/claim; retaining both
-		// advisory-lock connections during slow Hub I/O can exhaust the default
-		// PostgreSQL pool under ordinary multi-order concurrency.
-		err = repository.withHubWorkspaceLocks(ctx, config.HubID, workspaces, func(workspaceCtx context.Context) error {
-			var session *pickupPushSession
-			if lockErr := repository.withPickupPushOrderLock(workspaceCtx, publicID, func(orderCtx context.Context) error {
-				var prepErr error
-				session, prepErr = repository.preparePickupPushSession(orderCtx, principal, publicID, config, adapter, now)
-				return prepErr
-			}); lockErr != nil || session == nil {
-				return lockErr
-			}
-			var executeErr error
-			result, executeErr = repository.executePickupPushSession(workspaceCtx, principal, config, adapter, now, session)
-			return executeErr
-		})
+		ownerID, ownerErr := newSupplyID()
+		if ownerErr != nil {
+			return CustomerPickupPushResult{}, ownerErr
+		}
+		err = repository.withHubWorkspaceLeases(ctx, config.InternalID, workspaces, workspaceLeaseOwnerPush, ownerID, runPush)
 	}
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}
 	return result, nil
-}
-
-func (repository *CustomerRepository) withPickupPushOrderLock(ctx context.Context, orderPublicID string, fn func(context.Context) error) error {
-	if repository == nil || repository.database == nil || repository.database.pool == nil {
-		return errors.New("customer repository is not initialized")
-	}
-	if fn == nil {
-		return errors.New("pickup push lock callback is required")
-	}
-	conn, err := repository.database.pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire pickup push lock connection: %w", err)
-	}
-	lockKey := pickupPushLockName(orderPublicID)
-	if err := recordHubLockAcquire(ctx, lockKey); err != nil {
-		conn.Release()
-		return err
-	}
-	unlocked := false
-	defer func() {
-		if !unlocked {
-			// Do not return a session that still holds the advisory lock to the pool.
-			_ = conn.Conn().Close(context.Background())
-		}
-		conn.Release()
-	}()
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, lockKey); err != nil {
-		recordHubLockRelease(ctx, lockKey)
-		return fmt.Errorf("pickup push advisory lock: %w", err)
-	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, unlockErr := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockKey); unlockErr == nil {
-			unlocked = true
-		}
-		recordHubLockRelease(ctx, lockKey)
-	}()
-	return fn(ctx)
 }
 
 type pickupPushClaim struct {
@@ -1192,9 +1143,11 @@ func (repository *CustomerRepository) executePickupPushSession(ctx context.Conte
 		if workers > session.concurrency {
 			workers = session.concurrency
 		}
-		stopHeartbeat := repository.startPickupPushRunningHeartbeat(claimedIDs)
+		pushCtx, cancelPush := context.WithCancel(ctx)
+		defer cancelPush()
+		stopHeartbeat := repository.startPickupPushRunningHeartbeat(pushCtx, cancelPush, claimedIDs)
 		defer stopHeartbeat()
-		results, err := RunSupplyImportBatch(ctx, adapter, delivery.PublicOrderID, items, workers, func() time.Time { return now.UTC() }, func(orderID, itemID string) string {
+		results, err := RunSupplyImportBatch(pushCtx, adapter, delivery.PublicOrderID, items, workers, func() time.Time { return now.UTC() }, func(orderID, itemID string) string {
 			return pickupPushIdempotencyKey(config, orderID, itemID)
 		})
 		if err != nil {
@@ -1202,7 +1155,7 @@ func (repository *CustomerRepository) executePickupPushSession(ctx context.Conte
 			return CustomerPickupPushResult{}, err
 		}
 		finishReason := "finish_partial_failure"
-		if ctx.Err() != nil {
+		if pushCtx.Err() != nil {
 			finishReason = "ctx_done"
 		}
 		for _, result := range results {
@@ -1265,8 +1218,12 @@ func (repository *CustomerRepository) executePickupPushSession(ctx context.Conte
 // production paths free of injected errors. Nil in normal operation.
 var finishPickupPushOperationTestHook func(operationID string) error
 
-func (repository *CustomerRepository) startPickupPushRunningHeartbeat(operationIDs []string) func() {
-	if repository == nil || repository.database == nil || repository.database.pool == nil || len(operationIDs) == 0 {
+func (repository *CustomerRepository) startPickupPushRunningHeartbeat(ctx context.Context, cancelPush context.CancelFunc, operationIDs []string) func() {
+	if repository == nil || repository.workerPool() == nil {
+		return func() {}
+	}
+	leases := workspaceLeasesFrom(ctx)
+	if len(operationIDs) == 0 && len(leases) == 0 {
 		return func() {}
 	}
 	done := make(chan struct{})
@@ -1280,11 +1237,21 @@ func (repository *CustomerRepository) startPickupPushRunningHeartbeat(operationI
 				return
 			case <-ticker.C:
 				bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, _ = repository.database.pool.Exec(bg, `
-					UPDATE supply_adapter_operations
-					SET updated_at = clock_timestamp()
-					WHERE id = ANY($1::text[])
-					  AND state = 'running'`, operationIDs)
+				if len(operationIDs) > 0 {
+					_, _ = repository.workerPool().Exec(bg, `
+						UPDATE supply_adapter_operations
+						SET updated_at = clock_timestamp()
+						WHERE id = ANY($1::text[])
+						  AND state = 'running'`, operationIDs)
+				}
+				if err := heartbeatWorkspaceLeases(bg, repository.workerPool(), leases, time.Now().UTC(), workspaceLeaseTTL()); err != nil {
+					cancel()
+					if errors.Is(err, ErrRuntimeLeaseLost) && cancelPush != nil {
+						cancelPush()
+						return
+					}
+					continue
+				}
 				cancel()
 			}
 		}

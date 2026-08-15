@@ -146,6 +146,9 @@ func outboxBackoff(attempts int) time.Duration {
 }
 
 func (repository *CustomerRepository) ProcessCommerceOutboxOnce(ctx context.Context, now time.Time) (bool, error) {
+	if !commerceOutboxBreaker.allow() {
+		return false, nil
+	}
 	if err := repository.reclaimStaleOutbox(ctx, now); err != nil {
 		return false, err
 	}

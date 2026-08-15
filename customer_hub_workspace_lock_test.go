@@ -22,12 +22,11 @@ func TestHubWorkspaceLockOrderSourceL0(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(payload)
-	if !strings.Contains(source, "withHubWorkspaceLocks(ctx, config.HubID, workspaces") ||
-		!strings.Contains(source, "withPickupPushOrderLock(workspaceCtx, publicID") {
-		t.Fatal("L0: Push must take hub_ws before order lock")
+	if !strings.Contains(source, "withHubWorkspaceLeases(ctx, config.InternalID, workspaces") {
+		t.Fatal("L0: Push must take workspace leases by full hub UUID")
 	}
-	if strings.Contains(source, "withPickupPushOrderLock(ctx, publicID, func(lockCtx context.Context) error {\n\t\tvar pushErr error\n\t\tresult, pushErr = repository.pushPickupOrderWithAdapter") {
-		t.Fatal("L0: Push must not take order lock before workspace lock")
+	if strings.Contains(source, "withPickupPushOrderLock") {
+		t.Fatal("L0: Push must not take a session order lock")
 	}
 }
 
@@ -37,8 +36,11 @@ func TestHubWorkspaceTryLockWaitsL5(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(payload)
-	if !strings.Contains(source, "50 * time.Millisecond") || !strings.Contains(source, "hubWorkspaceLockTry") {
-		t.Fatal("L5: try_lock must wait up to 2s before busy")
+	if strings.Contains(source, "50 * time.Millisecond") {
+		t.Fatal("L5: workspace leases must return busy immediately, not spin")
+	}
+	if !strings.Contains(source, "ErrHubWorkspaceLockBusy") {
+		t.Fatal("L5: busy lease must surface ErrHubWorkspaceLockBusy")
 	}
 }
 
@@ -68,10 +70,18 @@ func TestPushKeepsWorkspaceLockAcrossHTTPL7(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(payload)
-	if !strings.Contains(source, "withHubWorkspaceLocks") ||
-		!strings.Contains(source, "withPickupPushOrderLock(workspaceCtx") ||
-		!strings.Contains(source, "executePickupPushSession(workspaceCtx") {
-		t.Fatal("L7: Push must hold hub_ws across remote import/finalize while limiting the order lock to prepare/claim")
+	if strings.Contains(source, "withPickupPushOrderLock") {
+		t.Fatal("L7: order session lock must be gone")
+	}
+	if !strings.Contains(source, "withHubWorkspaceLeases") || !strings.Contains(source, "executePickupPushSession") {
+		t.Fatal("L7: Push must acquire workspace leases then run import after the lease transaction commits")
+	}
+	if strings.Contains(source, "pool.Acquire") && strings.Contains(source, "RunSupplyImportBatch") {
+		acquire := strings.Index(source, "pool.Acquire")
+		importAt := strings.Index(source, "RunSupplyImportBatch")
+		if acquire >= 0 && importAt > acquire && !strings.Contains(source[acquire:importAt], "Release") {
+			t.Fatal("L7: RunSupplyImportBatch must not run while a pool.Acquire connection is unreleased")
+		}
 	}
 }
 

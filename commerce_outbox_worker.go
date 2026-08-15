@@ -7,7 +7,7 @@ import (
 )
 
 func (s *Server) runCommerceOutboxWorker() {
-	if s == nil || s.customers == nil {
+	if s == nil || s.workers() == nil {
 		return
 	}
 	ticker := time.NewTicker(2 * time.Second)
@@ -20,7 +20,7 @@ func (s *Server) runCommerceOutboxWorker() {
 		}
 		ctx, cancel := context.WithTimeout(s.workerContext, 20*time.Second)
 		for i := 0; i < 10; i++ {
-			ok, err := s.customers.ProcessCommerceOutboxOnce(ctx, time.Now())
+			ok, err := s.workers().ProcessCommerceOutboxOnce(ctx, time.Now())
 			if err != nil {
 				log.Printf("commerce outbox: %v", err)
 				break

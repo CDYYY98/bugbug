@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -19,7 +20,9 @@ import (
 var supplyMigrationFiles embed.FS
 
 type SupplyPostgres struct {
-	pool         *pgxpool.Pool
+	oltp         *pgxpool.Pool
+	worker       *pgxpool.Pool
+	pool         *pgxpool.Pool // alias of oltp; HTTP and transitional callers
 	deliveryOnce sync.Once
 	delivery     *customerParallelDeliveryRuntime
 }
@@ -52,6 +55,7 @@ var requiredSupplyMigrations = []string{
 	"052_agent_announcement.sql",
 	"053_retail_401_recovery_probe.sql",
 	"054_customer_hub_capacity_insights.sql",
+	"055_runtime_leases.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -70,30 +74,142 @@ func (err *RequiredSupplySchemaError) Error() string {
 	return "required PostgreSQL schema is incomplete (missing " + strings.Join(err.Missing, ", ") + "); " + action
 }
 
-func OpenSupplyPostgres(ctx context.Context, databaseURL string) (*SupplyPostgres, error) {
+func pgPoolSize(name, fallbackName string, fallback int) int32 {
+	if strings.TrimSpace(os.Getenv(name)) != "" {
+		return int32(supplyEnvIntDefault(name, fallback))
+	}
+	if strings.TrimSpace(os.Getenv(fallbackName)) != "" {
+		return int32(supplyEnvIntDefault(fallbackName, fallback))
+	}
+	return int32(fallback)
+}
+
+func oltpAcquireTimeout() time.Duration {
+	return clampDuration(supplyEnvDurationDefault("CODEXFLOW_PG_OLTP_ACQUIRE_TIMEOUT", 200*time.Millisecond), 50*time.Millisecond, 2*time.Second)
+}
+
+func workerAcquireTimeout() time.Duration {
+	return clampDuration(supplyEnvDurationDefault("CODEXFLOW_PG_WORKER_ACQUIRE_TIMEOUT", 2*time.Second), 200*time.Millisecond, 10*time.Second)
+}
+
+func openNamedSupplyPool(ctx context.Context, databaseURL, name string, maxConns, minConns int32) (*pgxpool.Pool, error) {
 	config, err := pgxpool.ParseConfig(strings.TrimSpace(databaseURL))
 	if err != nil {
-		return nil, fmt.Errorf("parse supply database URL: %w", err)
+		return nil, fmt.Errorf("parse %s database URL: %w", name, err)
 	}
-	config.MaxConns = int32(supplyEnvIntDefault("CODEXFLOW_PG_POOL_MAX_CONNS", 16))
-	config.MinConns = int32(supplyEnvIntDefault("CODEXFLOW_PG_POOL_MIN_CONNS", 4))
+	if maxConns < 1 {
+		maxConns = 1
+	}
+	if minConns < 0 {
+		minConns = 0
+	}
+	if minConns > maxConns {
+		minConns = maxConns
+	}
+	config.MaxConns = maxConns
+	config.MinConns = minConns
 	config.MaxConnLifetime = 30 * time.Minute
 	config.MaxConnIdleTime = 5 * time.Minute
 	config.HealthCheckPeriod = time.Minute
-
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
-		return nil, fmt.Errorf("open supply database pool: %w", err)
+		return nil, fmt.Errorf("open %s database pool: %w", name, err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("ping supply database: %w", err)
+		return nil, fmt.Errorf("ping %s database: %w", name, err)
 	}
-	return &SupplyPostgres{pool: pool}, nil
+	return pool, nil
+}
+
+func OpenSupplyPostgres(ctx context.Context, databaseURL string) (*SupplyPostgres, error) {
+	oltpMax := pgPoolSize("CODEXFLOW_PG_OLTP_MAX_CONNS", "CODEXFLOW_PG_POOL_MAX_CONNS", 16)
+	workerMax := pgPoolSize("CODEXFLOW_PG_WORKER_MAX_CONNS", "CODEXFLOW_PG_POOL_MAX_CONNS", 16)
+	oltpMin := pgPoolSize("CODEXFLOW_PG_OLTP_MIN_CONNS", "CODEXFLOW_PG_POOL_MIN_CONNS", 2)
+	workerMin := pgPoolSize("CODEXFLOW_PG_WORKER_MIN_CONNS", "CODEXFLOW_PG_POOL_MIN_CONNS", 2)
+	oltp, err := openNamedSupplyPool(ctx, databaseURL, "oltp", oltpMax, oltpMin)
+	if err != nil {
+		return nil, err
+	}
+	worker, err := openNamedSupplyPool(ctx, databaseURL, "worker", workerMax, workerMin)
+	if err != nil {
+		oltp.Close()
+		return nil, err
+	}
+	return &SupplyPostgres{oltp: oltp, worker: worker, pool: oltp}, nil
+}
+
+func (database *SupplyPostgres) OLTP() *pgxpool.Pool {
+	if database == nil {
+		return nil
+	}
+	if database.oltp != nil {
+		return database.oltp
+	}
+	return database.pool
+}
+
+func (database *SupplyPostgres) Worker() *pgxpool.Pool {
+	if database == nil {
+		return nil
+	}
+	if database.worker != nil {
+		return database.worker
+	}
+	return database.pool
+}
+
+func (database *SupplyPostgres) ForWorker() *SupplyPostgres {
+	if database == nil {
+		return nil
+	}
+	return &SupplyPostgres{
+		oltp:     database.oltp,
+		worker:   database.worker,
+		pool:     database.Worker(),
+		delivery: database.delivery,
+	}
+}
+
+func (database *SupplyPostgres) PoolMetrics() map[string]any {
+	metrics := map[string]any{
+		"oltp_acquired":  0,
+		"oltp_idle":      0,
+		"oltp_max":       0,
+		"worker_acquired": 0,
+		"worker_idle":    0,
+		"worker_max":     0,
+	}
+	if database == nil {
+		return metrics
+	}
+	if oltp := database.OLTP(); oltp != nil {
+		stat := oltp.Stat()
+		metrics["oltp_acquired"] = int(stat.AcquiredConns())
+		metrics["oltp_idle"] = int(stat.IdleConns())
+		metrics["oltp_max"] = int(stat.MaxConns())
+	}
+	if worker := database.Worker(); worker != nil {
+		stat := worker.Stat()
+		metrics["worker_acquired"] = int(stat.AcquiredConns())
+		metrics["worker_idle"] = int(stat.IdleConns())
+		metrics["worker_max"] = int(stat.MaxConns())
+	}
+	return metrics
 }
 
 func (database *SupplyPostgres) Close() {
-	if database != nil && database.pool != nil {
+	if database == nil {
+		return
+	}
+	if database.worker != nil && database.worker != database.oltp && database.worker != database.pool {
+		database.worker.Close()
+	}
+	if database.oltp != nil {
+		database.oltp.Close()
+		return
+	}
+	if database.pool != nil {
 		database.pool.Close()
 	}
 }
@@ -335,6 +451,18 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				    'customer_hub_status_latest_coverage_horizon_check',
 				    'customer_hub_status_latest_usage_window_check'
 				  )`,
+		},
+		{
+			label: "hub_workspace_push_leases",
+			query: `SELECT to_regclass('hub_workspace_push_leases') IS NOT NULL`,
+		},
+		{
+			label: "supply_account_mutation_leases",
+			query: `SELECT to_regclass('supply_account_mutation_leases') IS NOT NULL`,
+		},
+		{
+			label: "hub_status_sampler_lease",
+			query: `SELECT to_regclass('hub_status_sampler_lease') IS NOT NULL`,
 		},
 		{
 			label: "agent_rate_change_audits",

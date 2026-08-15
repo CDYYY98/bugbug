@@ -77,13 +77,13 @@ func (repository *CustomerRepository) NotifyPickupArrivalEmails(ctx context.Cont
 }
 
 func (s *Server) runArrivalMailWorker() {
-	if s == nil || s.customers == nil || s.mailer == nil || !s.mailer.Enabled() {
+	if s == nil || s.workers() == nil || s.mailer == nil || !s.mailer.Enabled() {
 		return
 	}
 	run := func() {
 		ctx, cancel := context.WithTimeout(s.workerContext, 30*time.Second)
 		defer cancel()
-		if _, err := s.customers.NotifyPickupArrivalEmails(ctx, time.Now(), s.mailer, 20); err != nil {
+		if _, err := s.workers().NotifyPickupArrivalEmails(ctx, time.Now(), s.mailer, 20); err != nil {
 			log.Printf("arrival mail worker: %v", err)
 		}
 	}

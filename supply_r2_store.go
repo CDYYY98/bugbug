@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -140,9 +141,11 @@ func NewR2ArtifactStore(ctx context.Context, settings R2ArtifactStoreConfig) (*R
 	if strings.TrimSpace(settings.Bucket) == "" || strings.TrimSpace(settings.AccessKeyID) == "" || strings.TrimSpace(settings.SecretAccessKey) == "" {
 		return nil, errors.New("R2 bucket and credentials are required")
 	}
+	httpClient := &http.Client{Timeout: 15 * time.Second}
 	config, err := awsconfig.LoadDefaultConfig(ctx,
 		awsconfig.WithRegion("auto"),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(settings.AccessKeyID, settings.SecretAccessKey, "")),
+		awsconfig.WithHTTPClient(httpClient),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("load R2 configuration: %w", err)
@@ -150,6 +153,7 @@ func NewR2ArtifactStore(ctx context.Context, settings R2ArtifactStoreConfig) (*R
 	client := s3.NewFromConfig(config, func(options *s3.Options) {
 		options.BaseEndpoint = aws.String(endpoint.String())
 		options.UsePathStyle = true
+		options.HTTPClient = httpClient
 	})
 	return &R2ArtifactStore{
 		bucket:    settings.Bucket,

@@ -230,7 +230,7 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 }
 
 func (s *Server) runPickupFulfillmentWorker() {
-	if s == nil || s.customers == nil {
+	if s == nil || s.workers() == nil {
 		return
 	}
 	run := func() {
@@ -238,7 +238,7 @@ func (s *Server) runPickupFulfillmentWorker() {
 		defer cancel()
 		processed := 0
 		for processed < pickupFulfillmentBatchLimit {
-			recovered, recoveryErr := s.customers.RecoverParallelDeliveries(ctx, time.Now(), pickupFulfillmentBatchLimit-processed)
+			recovered, recoveryErr := s.workers().RecoverParallelDeliveries(ctx, time.Now(), pickupFulfillmentBatchLimit-processed)
 			if recoveryErr != nil {
 				log.Printf("parallel pickup recovery: %v", recoveryErr)
 			}
@@ -246,7 +246,7 @@ func (s *Server) runPickupFulfillmentWorker() {
 			if processed >= pickupFulfillmentBatchLimit {
 				return
 			}
-			progressed, err := s.customers.ProcessAutomaticPickupRound(ctx, time.Now(), pickupFulfillmentBatchLimit-processed)
+			progressed, err := s.workers().ProcessAutomaticPickupRound(ctx, time.Now(), pickupFulfillmentBatchLimit-processed)
 			if err != nil {
 				log.Printf("automatic pickup fulfillment: %v", err)
 				return

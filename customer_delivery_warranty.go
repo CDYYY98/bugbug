@@ -493,7 +493,10 @@ func (repository *CustomerRepository) refreshIdentitySessionCredentialLocked(ctx
 	}
 	// Once OAuth starts, parent worker timeouts must not cancel the commit:
 	// a consumed refresh_token plus a rolled-back store becomes invalid_grant.
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultCodexRefreshTimeout+20*time.Second)
+	commitBase := context.WithoutCancel(ctx)
+	commitBase, stopLeaseLossWatch := withMutationLeaseLossCancellation(commitBase, ctx)
+	defer stopLeaseLossWatch()
+	commitCtx, cancel := context.WithTimeout(commitBase, DefaultCodexRefreshTimeout+20*time.Second)
 	defer cancel()
 	tokens, err := refresher.Refresh(commitCtx, refreshToken)
 	if err != nil {

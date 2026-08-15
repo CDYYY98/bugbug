@@ -130,7 +130,7 @@ func TestParallelSupplyIngestRaceMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("staging_batch_resumes", func(t *testing.T) {
+	t.Run("staging_batch_replays_existing", func(t *testing.T) {
 		key := "race-stage-resume-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 		input := ParallelSupplyStreamInput{
 			ProductCode: productCode, SourceFilename: "resume.ndjson", ServiceExpiresAt: now.Add(time.Hour),
@@ -154,8 +154,51 @@ func TestParallelSupplyIngestRaceMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if existed || resumed.ID != first.ID {
-			t.Fatalf("staging resume = %#v existed=%t, want same batch and restage", resumed, existed)
+		if !existed || resumed.ID != first.ID {
+			t.Fatalf("staging replay = %#v existed=%t, want existing batch", resumed, existed)
+		}
+	})
+
+	t.Run("inflight_batch_rejects_known_hash_conflict", func(t *testing.T) {
+		key := "race-inflight-hash-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		input := ParallelSupplyStreamInput{
+			ProductCode: productCode, SourceFilename: "inflight.ndjson", ServiceExpiresAt: now.Add(time.Hour),
+			IdempotencyKey: key, DeclaredCount: 1, DeclaredBytes: 100,
+			ContentSHA256: contentHashHex([]byte("first payload")),
+		}
+		first, existed, err := repository.createOrLoadIdempotentUploadBatch(
+			ctx, "alice", productCode, input.SourceFilename, contentHashHex([]byte(key)), key, input, now)
+		if err != nil || existed {
+			t.Fatalf("create in-flight batch = %#v existed=%t err=%v", first, existed, err)
+		}
+		input.ContentSHA256 = contentHashHex([]byte("different payload"))
+		_, _, err = repository.createOrLoadIdempotentUploadBatch(
+			ctx, "alice", productCode, input.SourceFilename, contentHashHex([]byte(key)), key, input, now)
+		if !errors.Is(err, ErrSupplyUploadIdempotencyConflict) {
+			t.Fatalf("in-flight hash conflict = %v, want ErrSupplyUploadIdempotencyConflict", err)
+		}
+	})
+
+	t.Run("inflight_replay_bypasses_full_admission", func(t *testing.T) {
+		key := "race-inflight-admission-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		input := ParallelSupplyStreamInput{
+			ProductCode: productCode, SourceFilename: "admission.ndjson", ServiceExpiresAt: now.Add(time.Hour),
+			IdempotencyKey: key, DeclaredCount: 1, DeclaredBytes: 100,
+			ContentSHA256: contentHashHex([]byte("admission payload")),
+		}
+		first, existed, err := repository.createOrLoadIdempotentUploadBatch(
+			ctx, "alice", productCode, input.SourceFilename, contentHashHex([]byte(key)), key, input, now)
+		if err != nil || existed {
+			t.Fatalf("create admission batch = %#v existed=%t err=%v", first, existed, err)
+		}
+		runtime := repository.ensureSupplyIngestRuntime()
+		if runtime == nil || !runtime.admission.TryAcquire(runtime.cfg.AdmissionMaxWeight) {
+			t.Fatal("could not saturate supply admission gate")
+		}
+		defer runtime.admission.Release(runtime.cfg.AdmissionMaxWeight)
+		replayed, err := repository.BeginParallelSupplyUpload(ctx, store, alice, input, now)
+		if err != nil || replayed.ID != first.ID {
+			t.Fatalf("admission-saturated replay = %#v err=%v, want existing batch", replayed, err)
 		}
 	})
 

@@ -132,6 +132,27 @@ func TestSub2ProxyListFiltersInactiveAndExpired(t *testing.T) {
 	}
 }
 
+func TestSub2ProxyListRejectsManagementEnvelopeError(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != sub2ProxyAllPath {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":1,"message":"invalid api key","data":[]}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", BaseURL: server.URL, APIKey: "admin-key",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.ListSub2Proxies(t.Context()); err == nil {
+		t.Fatal("management envelope error was accepted as an empty proxy list")
+	}
+}
+
 func TestEnsureSub2ProxyDoesNotReuseLegacyNoFallbackRoute(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	var creates atomic.Int32

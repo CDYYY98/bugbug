@@ -310,6 +310,7 @@ func (repository *CustomerRepository) migrateSub2ProxyFailoverBatch(
 			wantedEmails[email] = struct{}{}
 		}
 	}
+	detailErrors := make([]error, 0)
 	byIdentity := make(map[string][]CustomerHubAccountHealth, len(accounts))
 	for _, account := range accounts {
 		// Some Sub2API builds omit workspace_id from list rows. Resolve only
@@ -318,9 +319,12 @@ func (repository *CustomerRepository) migrateSub2ProxyFailoverBatch(
 		// account.
 		if strings.TrimSpace(account.WorkspaceID) == "" && account.Email != "" {
 			if _, wanted := wantedEmails[normalizedEmail(account.Email)]; wanted {
-				if detail, detailErr := adapter.GetSub2Account(ctx, account.ID); detailErr == nil {
-					account = detail
+				detail, detailErr := adapter.GetSub2Account(ctx, account.ID)
+				if detailErr != nil {
+					detailErrors = append(detailErrors, detailErr)
+					continue
 				}
+				account = detail
 			}
 		}
 		key := sub2ProxyFailoverIdentityKey(account.Email, account.WorkspaceID)
@@ -367,6 +371,16 @@ func (repository *CustomerRepository) migrateSub2ProxyFailoverBatch(
 			continue
 		}
 		workItems = append(workItems, work{account: account})
+	}
+	if len(detailErrors) > 0 {
+		result.Failed += len(detailErrors)
+		result.Err = errors.Join(detailErrors...)
+		for _, detailErr := range detailErrors {
+			if sub2ProxyFailoverManagementPause(detailErr) {
+				result.Unresolved = true
+				break
+			}
+		}
 	}
 	if len(workItems) == 0 {
 		return result

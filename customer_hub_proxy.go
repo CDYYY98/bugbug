@@ -191,6 +191,9 @@ func selectableSub2ProxyRecord(record sub2ProxyRecord, now time.Time) bool {
 }
 
 func decodeSub2ProxyRecords(body []byte) ([]sub2ProxyRecord, error) {
+	if message := sub2ManagementEnvelopeError(body); message != "" {
+		return nil, errors.New("Sub2 proxy management API returned an error")
+	}
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}
@@ -215,6 +218,9 @@ func decodeSub2ProxyRecords(body []byte) ([]sub2ProxyRecord, error) {
 }
 
 func decodeSub2ProxyRecord(body []byte) (sub2ProxyRecord, error) {
+	if message := sub2ManagementEnvelopeError(body); message != "" {
+		return sub2ProxyRecord{}, errors.New("Sub2 proxy management API returned an error")
+	}
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}

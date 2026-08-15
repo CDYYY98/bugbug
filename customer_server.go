@@ -1046,13 +1046,10 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	current, err := s.customers.AutoReplenishSettings(r.Context(), principal, time.Now())
-	if err != nil {
-		writeError(w, errors.New("策略暂不可用"), http.StatusServiceUnavailable)
-		return
-	}
-	applyCustomerSettingsPatch(&current, request)
-	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
+	saved, err := s.customers.updateAutoReplenishSettings(r.Context(), principal, time.Now(), func(current *CustomerAutoReplenishSettings) error {
+		applyCustomerSettingsPatch(current, request)
+		return nil
+	})
 	if errors.Is(err, ErrCustomerSettings) {
 		writeError(w, errors.New("策略参数无效：启用时需选择商品、至少一种触发方式、至少一个 Hub 推送目标并配置预算"), http.StatusBadRequest)
 		return

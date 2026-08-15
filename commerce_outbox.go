@@ -150,19 +150,28 @@ func (repository *CustomerRepository) ProcessCommerceOutboxOnce(ctx context.Cont
 		return false, nil
 	}
 	if err := repository.reclaimStaleOutbox(ctx, now); err != nil {
+		commerceOutboxBreaker.failure()
 		return false, err
 	}
 	event, ok, err := repository.claimOutboxEvent(ctx, now)
-	if err != nil || !ok {
+	if err != nil {
+		commerceOutboxBreaker.failure()
 		return false, err
+	}
+	if !ok {
+		commerceOutboxBreaker.success()
+		return false, nil
 	}
 	if err := repository.dispatchOutboxEvent(ctx, event, now); err != nil {
 		_ = repository.failOutboxEvent(ctx, event.ID, event.Attempts, err, now)
+		commerceOutboxBreaker.failure()
 		return true, err
 	}
 	if err := repository.completeOutboxEvent(ctx, event.ID, now); err != nil {
+		commerceOutboxBreaker.failure()
 		return true, err
 	}
+	commerceOutboxBreaker.success()
 	return true, nil
 }
 

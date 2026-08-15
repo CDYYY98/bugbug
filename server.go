@@ -372,7 +372,7 @@ func (s *Server) writeTemplate(w http.ResponseWriter, filename string) {
 	_, _ = w.Write(data)
 }
 
-func (s *Server) publicStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) publicStatus(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"status":                      "online",
 		"message":                     "公开交付入口在线；加密存储链路已完成验证。",
@@ -382,11 +382,17 @@ func (s *Server) publicStatus(w http.ResponseWriter, _ *http.Request) {
 		for key, value := range s.customers.database.PoolMetrics() {
 			payload[key] = value
 		}
-		if held, err := countHeldWorkspaceLeases(context.Background(), s.customers.database.Worker()); err == nil {
+		req := context.Background()
+		if r != nil && r.Context() != nil {
+			req = r.Context()
+		}
+		ctx, cancel := context.WithTimeout(req, 2*time.Second)
+		defer cancel()
+		if held, err := countHeldWorkspaceLeases(ctx, s.customers.database.Worker()); err == nil {
 			payload["workspace_leases_held"] = held
 		}
 		var running int
-		if err := s.customers.database.Worker().QueryRow(context.Background(), `
+		if err := s.customers.database.Worker().QueryRow(ctx, `
 			SELECT count(*)::int FROM customer_pickup_push_jobs WHERE state='running'`).Scan(&running); err == nil {
 			payload["push_jobs_running"] = running
 		}

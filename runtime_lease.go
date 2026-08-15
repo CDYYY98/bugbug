@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,7 +22,7 @@ const (
 
 	defaultWorkspaceLeaseTTL = 10 * time.Minute
 	defaultMutationLeaseTTL  = 60 * time.Second
-	defaultMutationLeaseWait = 30 * time.Second
+	defaultMutationLeaseWait = 10 * time.Minute
 	defaultStatusLeaseTTL    = 45 * time.Second
 )
 
@@ -243,6 +244,28 @@ func releaseMutationLease(ctx context.Context, pool *pgxpool.Pool, identityKey, 
 		WHERE identity_key=$1 AND lease_token=$2::uuid`, identityKey, token)
 }
 
+func mutationLeaseHeld(ctx context.Context, pool *pgxpool.Pool, identityKey, token string) (bool, error) {
+	if pool == nil {
+		return false, errors.New("mutation lease pool is required")
+	}
+	var held bool
+	err := pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM supply_account_mutation_leases
+			WHERE identity_key=$1 AND lease_token=$2::uuid AND lease_until > NOW()
+		)`, identityKey, token).Scan(&held)
+	return held, err
+}
+
+func mutationLeaseWaitDeadline(ctx context.Context) time.Time {
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			return deadline
+		}
+	}
+	return time.Now().Add(defaultMutationLeaseWait)
+}
+
 func tryAcquireStatusSamplerLease(ctx context.Context, pool *pgxpool.Pool, token string, now time.Time, ttl time.Duration) (bool, error) {
 	if pool == nil {
 		return false, errors.New("status lease pool is required")
@@ -327,10 +350,7 @@ func (repository *CustomerRepository) withMutationLease(ctx context.Context, ide
 	if err != nil {
 		return err
 	}
-	deadline := time.Now().Add(defaultMutationLeaseWait)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
+	deadline := mutationLeaseWaitDeadline(ctx)
 	var ok bool
 	for {
 		acquired, acquireErr := tryAcquireMutationLease(ctx, repository.workerPool(), identityKey, ownerID, token, time.Now().UTC(), defaultMutationLeaseTTL)
@@ -355,15 +375,38 @@ func (repository *CustomerRepository) withMutationLease(ctx context.Context, ide
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrRuntimeLeaseBusy, identityKey)
 	}
-	stopHeartbeat := repository.startMutationLeaseHeartbeat(identityKey, token)
+	leaseCtx, cancelLease := context.WithCancel(ctx)
+	defer cancelLease()
+	var lost atomic.Bool
+	stopHeartbeat := repository.startMutationLeaseHeartbeat(identityKey, token, func() {
+		lost.Store(true)
+		cancelLease()
+	})
 	defer func() {
 		stopHeartbeat()
 		releaseMutationLease(context.Background(), repository.workerPool(), identityKey, token)
 	}()
-	return fn(ctx)
+	err = fn(leaseCtx)
+	if lost.Load() {
+		if err == nil || errors.Is(err, context.Canceled) {
+			return fmt.Errorf("%w: %s", ErrRuntimeLeaseLost, identityKey)
+		}
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	held, holdErr := mutationLeaseHeld(context.Background(), repository.workerPool(), identityKey, token)
+	if holdErr != nil {
+		return holdErr
+	}
+	if !held {
+		return fmt.Errorf("%w: %s", ErrRuntimeLeaseLost, identityKey)
+	}
+	return nil
 }
 
-func (repository *CustomerRepository) startMutationLeaseHeartbeat(identityKey, token string) func() {
+func (repository *CustomerRepository) startMutationLeaseHeartbeat(identityKey, token string, onLost func()) func() {
 	if repository == nil || repository.workerPool() == nil || strings.TrimSpace(identityKey) == "" || strings.TrimSpace(token) == "" {
 		return func() {}
 	}
@@ -386,6 +429,9 @@ func (repository *CustomerRepository) startMutationLeaseHeartbeat(identityKey, t
 					identityKey, token, now.Add(defaultMutationLeaseTTL), now)
 				cancel()
 				if err != nil || tag.RowsAffected() != 1 {
+					if onLost != nil {
+						onLost()
+					}
 					return
 				}
 			}

@@ -120,6 +120,8 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
 .agent-meta{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:12px 16px;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);box-shadow:var(--shadow);font-size:13px}
 .agent-meta b{color:var(--accent-strong);font-weight:800}
 .agent-meta .sep{width:1px;height:14px;background:var(--line)}
+.agent-meta .agent-contact-value{max-width:min(360px,52vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;vertical-align:bottom}
+.field textarea#agent-contact-input{min-height:120px;resize:vertical;line-height:1.45}
 .agent-panel{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);box-shadow:var(--shadow);overflow:hidden}
 .agent-panel-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--soft) 70%,var(--panel))}
 .agent-panel-head h3{margin:0;font-size:15px;font-weight:800;letter-spacing:-.02em}
@@ -395,13 +397,15 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
         <span>当前费率 <b id="agent-rate">—</b></span><span class="sep" aria-hidden="true"></span>
         <span>顶级代理 <b id="agent-top">否</b></span><span class="sep" aria-hidden="true"></span>
         <span>可用余额 <b id="agent-available">¥0.00</b></span><span class="sep" aria-hidden="true"></span>
-        <span>下线 <b id="agent-child-count">0</b></span>
+        <span>下线 <b id="agent-child-count">0</b></span><span class="sep" aria-hidden="true"></span>
+        <span>上游联系方式 <b id="agent-upstream-contact" class="agent-contact-value">—</b></span>
       </div>
       <div class="agent-panel">
         <div class="agent-panel-head">
           <h3>代理管理</h3>
           <div class="agent-toolbar">
             <button class="primary" id="agent-open-modal-btn" type="button">添加用户</button>
+            <button class="ghost" id="agent-contact-modal-btn" type="button">配置联系方式</button>
             <button class="ghost" id="agent-rules-btn" type="button">用户规则</button>
             <button class="ghost" id="agent-invite-modal-btn" type="button">邀请码</button>
             <button class="ghost" id="agent-cdk-modal-btn" type="button">余额造码</button>
@@ -635,6 +639,16 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
     <footer><button class="ghost" type="button" data-close-modal>取消</button><button class="ghost" id="agent-invite-copy" type="button">复制现有邀请码</button><button class="primary" id="agent-invite-btn" type="button">生成邀请码</button></footer>
   </div>
 </div>
+<div class="modal-layer" id="modal-agent-contact" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="modal-agent-contact-title">
+    <header><h4 id="modal-agent-contact-title">配置联系方式</h4><button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button></header>
+    <div class="modal-body">
+      <label class="field">联系方式<textarea id="agent-contact-input" rows="5" maxlength="2000" placeholder="微信 / QQ / 电话 / 任意文本"></textarea><small>纯文本，不限制格式，最多 2000 字。下级顶栏「上游联系方式」会看到这段文字；没有上级时显示自己填写的内容。</small></label>
+      <p class="inline-error" id="agent-contact-error" role="alert"></p>
+    </div>
+    <footer><button class="ghost" type="button" data-close-modal>取消</button><button class="primary" id="agent-contact-btn" type="button">保存</button></footer>
+  </div>
+</div>
 <div class="modal-layer" id="modal-agent-cdk" hidden>
   <div class="modal-card" role="dialog" aria-labelledby="modal-agent-cdk-title">
     <header><h4 id="modal-agent-cdk-title">余额造码</h4><button type="button" class="modal-close" data-close-modal aria-label="关闭">×</button></header>
@@ -698,7 +712,7 @@ const MODULE_HELP={
   api:{title:'API 接入',blurb:'通过服务端 Token 程序化下单，规则与网页端一致。',html:'<h5>凭据</h5><ul><li>Token 仅在创建时完整显示一次，之后只保留前缀。</li><li>Token 仅适合保存在服务端密钥配置中，不得写入网页、客户端安装包或公开仓库。</li><li>请求头使用 <code>X-Customer-Token</code>。</li></ul><h5>常见状态</h5><ul><li>201 已锁款建单；202 仍在等待补货；200 查询成功或已发货。</li><li>402 余额不足，订单不会创建。</li><li>409 幂等冲突，或订单已取消并释放锁款。</li></ul><p>结算公式与网页端相同：商品基准价 × 剩余秒数 ÷ 商品计费时长。</p>'},
   community:{title:'交流群',blurb:'售后与策略讨论入口。群内不得发送密钥或账号凭据。',html:'<h5>安全边界</h5><ul><li>群内不得发送 Admin Key、API Token、账号 JSON 或密码。</li><li>客服不会通过私聊索要密钥或凭据。</li><li>到账和补货争议以「订单与余额」中的订单、账本记录为准。</li></ul>'},
   wallet:{title:'订单与余额',blurb:'展示账面余额、订单冻结、可用余额，以及锁款与入账流水。',html:'<h5>余额含义</h5><ul><li><b>账面余额</b>：账户总额。</li><li><b>订单冻结</b>：已下单、尚未结算的锁款。</li><li><b>可用余额</b>：账面余额减去冻结金额，即可用于新订单的额度。</li></ul><h5>流水</h5><ul><li>CDK 兑换成功后立即入账。</li><li>hold / capture / release 分别对应锁款、实扣、退回。</li><li>代理充值、造码记录也会写入账本。</li></ul>'},
-  agent:{title:'代理',blurb:'查看整条下线：按 UID 开户、充值、调整费率与余额造码。',html:'<h5>工具栏</h5><ul><li><b>添加用户</b>：创建直属下级，选择费率档，并可写入初始到账金额。</li><li><b>跨户充值</b>：持跨户权时按精确 UID 给任意组织充值。</li><li><b>邀请码</b>：生成可重复使用的注册码；再次生成会轮换旧码。</li><li><b>余额造码</b>：从当前组织可用余额扣款生成 CDK，明文仅显示一次；兑入按购买力折算到账。</li><li><b>用户规则</b>：展示充值与造码规则。</li></ul><h5>下线列表</h5><ul><li>站长看全站，普通代理看自己整条下线；查询和翻页都在服务端完成。</li><li>客户面身份只认数字 UID，不展示 <code>cus_</code>。</li><li><b>余额充值</b>：直属可充；非直属需跨户权。先预览实扣，勾选「线下已收款」后再提交。</li><li><b>修改费率 / 重置密码</b>：仅直属。</li><li><b>总充值</b>：该组织累计收到的费率差充值。</li></ul><p>下级费率不得低于当前组织费率。</p>'}
+  agent:{title:'代理',blurb:'查看整条下线：按 UID 开户、充值、调整费率与余额造码。',html:'<h5>工具栏</h5><ul><li><b>添加用户</b>：创建直属下级，选择费率档，并可写入初始到账金额。</li><li><b>配置联系方式</b>：填写本组织联系方式，纯文本不限格式。下级顶栏「上游联系方式」显示直属上级这段文字。</li><li><b>跨户充值</b>：持跨户权时按精确 UID 给任意组织充值。</li><li><b>邀请码</b>：生成可重复使用的注册码；再次生成会轮换旧码。</li><li><b>余额造码</b>：从当前组织可用余额扣款生成 CDK，明文仅显示一次；兑入按购买力折算到账。</li><li><b>用户规则</b>：展示充值与造码规则。</li></ul><h5>下线列表</h5><ul><li>站长看全站，普通代理看自己整条下线；查询和翻页都在服务端完成。</li><li>客户面身份只认数字 UID，不展示 <code>cus_</code>。</li><li><b>余额充值</b>：直属可充；非直属需跨户权。先预览实扣，勾选「线下已收款」后再提交。</li><li><b>修改费率 / 重置密码</b>：仅直属。</li><li><b>总充值</b>：该组织累计收到的费率差充值。</li></ul><p>下级费率不得低于当前组织费率。</p>'}
 };
 const MODULE_HELP_ORDER=['overview','automation','pickup','api','community','wallet','agent'];
 let currentHelpId='';
@@ -1016,7 +1030,7 @@ $$('.tab').forEach(tab=>tab.onclick=()=>activateCustomerTab(tab.dataset.tab));
 $$('.help-open').forEach(btn=>btn.onclick=()=>showModuleHelp(btn.dataset.help));
 $('#help-reset-tips')?.addEventListener('click',()=>{writeHelpDismissed({});helpSeenThisSession.clear();renderHelpCatalog();toast('已恢复各模块自动弹出','success')});
 $('#help-ack-btn')?.addEventListener('click',()=>closeModuleHelp(true));
-let agentKids=[],agentMyRate=0,agentMyUid=0,agentIsSiteAdmin=false,agentAllowCross=false,agentTiers=[],agentTopupPreview=null,agentRatePreview=null,currentInviteCode='',currentInviteDefaultRate=null,agentPage=1,agentPageSize=10,agentLastPage=1,agentTotal=0,agentDirHit=null;
+let agentKids=[],agentMyRate=0,agentMyUid=0,agentIsSiteAdmin=false,agentAllowCross=false,agentTiers=[],agentTopupPreview=null,agentRatePreview=null,currentInviteCode='',currentInviteDefaultRate=null,currentContactInfo='',agentPage=1,agentPageSize=10,agentLastPage=1,agentTotal=0,agentDirHit=null;
 function openAgentModal(id){const el=$(id);if(el)el.hidden=false}
 function closeAgentModal(node){const layer=node?.closest?.('.modal-layer')||node;if(layer)layer.hidden=true}
 function legalAgentTiers(minRate=agentMyRate){return agentTiers.filter(t=>t.status==='active'&&Number(t.rate)>=1&&Number(t.rate)<=3&&Number(t.rate)>=Number(minRate)).sort((a,b)=>Number(a.rate)-Number(b.rate))}
@@ -1034,6 +1048,7 @@ async function openAgentHistory(uid,account){$('#agent-history-target').textCont
 function renderAgentPager(){const box=$('#agent-pager-pages');if(!box)return;box.replaceChildren();const mk=(label,page,opts={})=>{const li=document.createElement('li');const b=document.createElement('button');b.type='button';b.textContent=label;if(opts.active)b.className='active';b.disabled=!!opts.disabled;b.onclick=()=>{if(b.disabled||page===agentPage)return;agentPage=page;loadAgent().catch(error=>toast(apiErrorText(error),'error'))};li.append(b);box.append(li)};mk('首页',1,{disabled:agentPage<=1});mk('上一页',Math.max(1,agentPage-1),{disabled:agentPage<=1});for(let p=agentPage-3;p<=agentPage+3;p++){if(p<1||p>agentLastPage)continue;mk(String(p),p,{active:p===agentPage})}mk('下一页',Math.min(agentLastPage,agentPage+1),{disabled:agentPage>=agentLastPage});mk('尾页',agentLastPage,{disabled:agentPage>=agentLastPage});$('#agent-pager-total').textContent=`共 ${agentTotal} 人`;const sizeSel=$('#agent-page-size');if(sizeSel)sizeSel.value=String(agentPageSize)}
 function renderAgentChildren(kids){const rows=$('#agent-child-rows');if(!rows)return;const list=kids||[];if(!list.length){rows.innerHTML='<tr><td colspan="8" class="empty">'+(agentTotal?'本页无下级':'暂无下级')+'</td></tr>';return}rows.replaceChildren();for(const c of list){const tr=document.createElement('tr');const account=c.account||'—';const uid=c.uid||'';const parentUid=c.parent_uid||'—';const depth=Number(c.depth||1);const indent=Math.max(0,depth-1)*14;tr.innerHTML=`<td>${uid||'—'}</td><td class="agent-depth">${depth}</td><td><span class="agent-account-indent" style="padding-left:${indent}px">${account}</span></td><td>${Number(c.rate).toFixed(1)}</td><td>${money(c.available_fen)}</td><td>${money(c.total_topup_fen)}</td><td>${parentUid}</td><td></td>`;const td=tr.lastElementChild;const actions=document.createElement('div');actions.className='agent-actions';const mk=(cls,label,fn)=>{const b=document.createElement('button');b.type='button';b.className=cls;b.textContent=label;b.onclick=fn;return b};const direct=!!c.direct||Number(c.parent_uid)===Number(agentMyUid);if(direct||canCrossTopup())actions.append(mk('btn-ok','余额充值',()=>openAgentTopup(uid,account,c.rate,!direct)));if(direct){actions.append(mk('btn-info','修改费率',()=>{$('#agent-rate-child').value=String(uid);$('#agent-rate-target').textContent=`下级 UID ${uid} · ${account} · 当前费率 ${Number(c.rate).toFixed(1)}`;fillRateOptions($('#agent-rate-value'),agentMyRate,Number(c.rate));setInlineError('#agent-rate-error',null);invalidateRatePreview();openAgentModal('#modal-agent-rate')}),mk('btn-danger-soft','重置密码',()=>{$('#agent-reset-child').value=String(uid);$('#agent-reset-target').textContent=`下级 UID ${uid} · ${account}`;$('#agent-reset-password').value='';$('#agent-reset-result').hidden=true;$('#agent-reset-copy').hidden=true;setInlineError('#agent-reset-error',null);openAgentModal('#modal-agent-reset')}))}actions.append(mk('btn-warn','充值记录',()=>openAgentHistory(uid,account)));if(agentIsSiteAdmin){actions.append(mk(c.allow_cross_topup?'btn-ok':'btn-info',c.allow_cross_topup?'收回跨户':'授予跨户',async()=>{try{if(!confirm(`确认${c.allow_cross_topup?'收回':'授予'} UID ${uid} 的跨户充值？`))return;await api('/api/customer/agent/permissions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:Number(uid),allow_cross_topup:!c.allow_cross_topup})});toast('跨户权已更新','success');await loadAgent()}catch(error){toast(apiErrorText(error),'error')}}),mk('btn-warn','改上级',()=>{$('#agent-reparent-child').value=String(uid);$('#agent-reparent-parent').focus();$('#agent-admin-box')?.scrollIntoView({block:'nearest'})}))}td.append(actions);rows.append(tr)}}
 function setAgentParentName(value){const node=$('#agent-parent-name');if(node)node.textContent=value}
+function setAgentUpstreamContact(value){const node=$('#agent-upstream-contact');if(!node)return;const raw=String(value||'');const compact=raw.replace(/\s+/g,' ').trim();node.textContent=compact||'—';node.title=raw.trim()}
 async function loadAgent(){
   setAgentParentName('加载中…');
   let data;
@@ -1055,12 +1070,14 @@ async function loadAgent(){
   agentTotal=Number(data.total||0);
   agentLastPage=Number(data.last_page||1)||1;
   currentInviteCode=String(data.invite_code||'');
+  currentContactInfo=String(data.contact_info||'');
   const inviteRate=data.invite_default_rate===null||data.invite_default_rate===undefined?null:Number(data.invite_default_rate);
   currentInviteDefaultRate=Number.isFinite(inviteRate)?inviteRate:null;
   $('#agent-uid').textContent=data.uid||'—';
   $('#agent-parent-uid').textContent=data.parent_uid||'—';
   $('#agent-rate').textContent=agentMyRate?agentMyRate.toFixed(1):'—';
   $('#agent-top').textContent=data.is_top_agent?'是':'否';
+  setAgentUpstreamContact(data.parent_uid?data.parent_contact_info:currentContactInfo);
   const adminBox=$('#agent-admin-box');if(adminBox)adminBox.hidden=!agentIsSiteAdmin;
   const crossBtn=$('#agent-cross-topup-btn');if(crossBtn)crossBtn.hidden=!canCrossTopup();
   const uidField=$('#agent-topup-uid-field');if(uidField)uidField.hidden=!canCrossTopup();
@@ -1095,6 +1112,8 @@ $('#agent-filter-q').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();agentP
 $('#agent-page-size')?.addEventListener('change',()=>{agentPageSize=Number($('#agent-page-size').value||10);agentPage=1;loadAgent().catch(error=>toast(apiErrorText(error),'error'))});
 $('#agent-cross-topup-btn')?.addEventListener('click',()=>openAgentTopup('','',agentMyRate,true));
 $('#agent-open-modal-btn').onclick=()=>{fillRateOptions($('#agent-open-rate'),agentMyRate,null,true);fillRateOptions($('#agent-open-invite-rate'),Number($('#agent-open-rate').value||agentMyRate),null,true);setInlineError('#agent-open-error',null);openAgentModal('#modal-agent-add')};
+$('#agent-contact-modal-btn').onclick=()=>{const input=$('#agent-contact-input');if(input)input.value=currentContactInfo;setInlineError('#agent-contact-error',null);openAgentModal('#modal-agent-contact')};
+$('#agent-contact-btn').onclick=async()=>{setInlineError('#agent-contact-error',null);try{const res=await api('/api/customer/agent/contact',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contact_info:String($('#agent-contact-input')?.value||'')})});currentContactInfo=String(res.contact_info||'');toast('联系方式已保存','success');closeAgentModal($('#modal-agent-contact'));await loadAgent()}catch(error){setModalError('#agent-contact-error',error)}};
 $('#agent-open-rate').onchange=()=>fillRateOptions($('#agent-open-invite-rate'),Number($('#agent-open-rate').value||agentMyRate),null,true);
 $('#agent-rules-btn').onclick=()=>openAgentModal('#modal-agent-rules');
 $('#agent-cdk-rules-link').onclick=()=>openAgentModal('#modal-agent-rules');

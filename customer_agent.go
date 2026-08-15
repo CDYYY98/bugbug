@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -37,7 +38,10 @@ var (
 	ErrAgentSiteAdminRequired     = errors.New("site admin permission required")
 	ErrAgentReparentInvalid       = errors.New("agent reparent is invalid")
 	ErrAgentListQueryInvalid      = errors.New("agent list query is invalid")
+	ErrAgentContactInvalid        = errors.New("agent contact info is invalid")
 )
+
+const maxAgentContactInfoRunes = 2000
 
 type AgentRateTier struct {
 	ID              string  `json:"id"`
@@ -91,6 +95,8 @@ type AgentOrganizationPortalMeta struct {
 	InviteCode        string   `json:"invite_code"`
 	InviteDefaultRate *float64 `json:"invite_default_rate"`
 	ParentAgentName   *string  `json:"parent_agent_name"`
+	ContactInfo       string   `json:"contact_info"`
+	ParentContactInfo string   `json:"parent_contact_info"`
 }
 
 type CustomerAgentChildrenResponse struct {
@@ -366,4 +372,25 @@ func lockWalletsOrdered(ctx context.Context, tx pgx.Tx, orgA, orgB string, now t
 		return w2, w1, p2, h2, p1, h1, nil
 	}
 	return w1, w2, p1, h1, p2, h2, nil
+}
+
+func normalizeAgentContactInfo(raw string) (string, error) {
+	if strings.ContainsRune(raw, 0) {
+		return "", ErrAgentContactInvalid
+	}
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	var builder strings.Builder
+	builder.Grow(len(normalized))
+	for _, r := range normalized {
+		if r < 32 && r != '\n' && r != '\t' {
+			continue
+		}
+		builder.WriteRune(r)
+	}
+	normalized = strings.TrimSpace(builder.String())
+	if utf8.RuneCountInString(normalized) > maxAgentContactInfoRunes {
+		return "", ErrAgentContactInvalid
+	}
+	return normalized, nil
 }

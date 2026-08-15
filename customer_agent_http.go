@@ -155,6 +155,33 @@ func (s *Server) customerAgentInvite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"invite_code": code, "invite_default_rate": rate}, http.StatusOK)
 }
 
+func (s *Server) customerAgentContact(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	body, ok := decodeCustomerJSON[struct {
+		ContactInfo string `json:"contact_info"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	contact, err := s.customers.SetOwnContactInfo(r.Context(), principal, body.ContactInfo, time.Now())
+	switch {
+	case errors.Is(err, ErrAgentContactInvalid):
+		writeFieldError(w, errors.New("联系方式须为不超过 2000 字的文本"), http.StatusBadRequest, "agent_contact_invalid", "contact_info")
+	case errors.Is(err, ErrAgentForbidden):
+		writeError(w, errors.New("无法保存联系方式"), http.StatusForbidden)
+	case err != nil:
+		writeError(w, errors.New("无法保存联系方式"), http.StatusBadRequest)
+	default:
+		writeJSON(w, map[string]any{"contact_info": contact}, http.StatusOK)
+	}
+}
+
 func (s *Server) customerAgentCDKMint(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAgentEnabled(w) {
 		return

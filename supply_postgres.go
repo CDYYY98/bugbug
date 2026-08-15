@@ -46,9 +46,10 @@ var requiredSupplyMigrations = []string{
 	"046_agent_uid_site_admin.sql",
 	"047_customer_hub_status.sql",
 	"048_sub2_account_binding.sql",
-	"049_customer_pickup_push_jobs.sql",
-	"050_customer_auto_replenish_triggers.sql",
-}
+		"049_customer_pickup_push_jobs.sql",
+		"050_customer_auto_replenish_triggers.sql",
+		"051_agent_contact_info.sql",
+	}
 
 type RequiredSupplySchemaError struct {
 	Missing          []string
@@ -479,6 +480,14 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		{
 			label: "customer_delivery_recovery_tickets consumed index",
 			query: `SELECT to_regclass('customer_delivery_recovery_tickets_one_consumed_uq') IS NOT NULL`,
+		},
+		{
+			label: "customer_organizations.contact_info",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_organizations' AND column_name='contact_info'
+			)`,
 		},
 	}
 	for _, check := range checks {

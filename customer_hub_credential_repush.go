@@ -185,10 +185,6 @@ func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentitie
 			        )
 			  )
 			  AND hub.hub_type IN ('sub2api', 'cpa')
-			  AND hub.live_push_enabled = TRUE
-			  AND settings.auto_push_enabled = TRUE
-			  AND ($4::boolean OR settings.auto_repush_on_credential_update = TRUE)
-			  AND settings.execution_mode = 'live'
 			  AND (NOT $4::boolean OR hub.hub_type = 'sub2api')
 			  AND EXISTS (
 			        SELECT 1 FROM supply_delivery_items item

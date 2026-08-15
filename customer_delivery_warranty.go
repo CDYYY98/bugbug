@@ -48,6 +48,12 @@ type credentialRepairResult struct {
 	ExpiresAt         *time.Time
 }
 
+func deliveryWarrantyCredentialNeedsRefresh(hubFingerprint, activeFingerprint string) bool {
+	hubFingerprint = strings.ToLower(strings.TrimSpace(hubFingerprint))
+	activeFingerprint = strings.ToLower(strings.TrimSpace(activeFingerprint))
+	return validWarrantyFingerprint(hubFingerprint) && hubFingerprint == activeFingerprint
+}
+
 func (repository *CustomerRepository) syncDeliveryWarranties(ctx context.Context, now time.Time) (int, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return 0, errors.New("customer repository is not initialized")
@@ -407,6 +413,23 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 		return result, err
 	}
 	oldAccount := append(json.RawMessage(nil), secrets[0].Account...)
+	activeAccount, parsedFingerprint, activeExpiresAt, err := parseManualSub2Credential(oldAccount, warranty.Email, warranty.WorkspaceID)
+	if err != nil {
+		return result, err
+	}
+	if !strings.EqualFold(parsedFingerprint, activeFingerprint) {
+		return result, errors.New("stored credential fingerprint does not match the active revision")
+	}
+	if !deliveryWarrantyCredentialNeedsRefresh(warranty.CurrentCredentialFingerprint, activeFingerprint) {
+		result.SourceFingerprint = strings.ToLower(strings.TrimSpace(warranty.CurrentCredentialFingerprint))
+		if !validWarrantyFingerprint(result.SourceFingerprint) {
+			result.SourceFingerprint = activeFingerprint
+		}
+		result.TargetFingerprint = activeFingerprint
+		result.Account = activeAccount
+		result.ExpiresAt = activeExpiresAt
+		return result, nil
+	}
 	refreshToken, err := sub2AccountCredentialString(oldAccount, "refresh_token")
 	if err != nil {
 		return result, err

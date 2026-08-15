@@ -194,6 +194,10 @@ func upsertCredentialRecoveryForDeliveryItemTx(
 	if tx == nil {
 		return errors.New("customer recovery transaction is unavailable")
 	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
+		"customer-credential-recovery:"+strings.TrimSpace(deliveryItemID)); err != nil {
+		return fmt.Errorf("lock customer credential recovery: %w", err)
+	}
 	item, err := loadCredentialRecoveryDeliveryTx(ctx, tx, deliveryItemID, now)
 	if errors.Is(err, ErrCustomerRecoveryNotFound) {
 		return nil

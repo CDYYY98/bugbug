@@ -369,6 +369,247 @@ func TestDeliveryWarrantyRepairsDeliveredSub2AccountEndToEnd(t *testing.T) {
 	if completionErr != nil {
 		t.Fatal(completionErr)
 	}
+
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_delivery_warranties
+		SET current_credential_fingerprint=$2
+		WHERE id=$1::uuid`, warrantyID, oldFingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.completeActiveWarrantyRepair(
+		ctx, warrantyID, fmt.Sprint(hubAccountID), delayedAt.Add(2*time.Second),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT current_credential_fingerprint
+		FROM customer_delivery_warranties
+		WHERE id=$1::uuid`, warrantyID).Scan(&warrantyFingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if warrantyFingerprint != oldFingerprint {
+		t.Fatalf("healthy Hub fingerprint=%s, want unchanged installed fingerprint %s", warrantyFingerprint, oldFingerprint)
+	}
+
+	staleAt := delayedAt.Add(3 * time.Second)
+	const staleLeaseToken = "00000000-0000-4000-8000-000000000072"
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_delivery_warranty_repairs
+		SET state='verifying', target_credential_fingerprint=$2,
+		    updated_at=$3, completed_at=NULL
+		WHERE warranty_id=$1::uuid`, warrantyID, oldFingerprint, staleAt.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_delivery_warranties
+		SET state='verifying', current_credential_fingerprint=$2,
+		    lease_token=$3::uuid, lease_until=$4
+		WHERE id=$1::uuid`, warrantyID, oldFingerprint, staleLeaseToken, staleAt.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.completeActiveWarrantyRepair(ctx, warrantyID, fmt.Sprint(hubAccountID), staleAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT repair.state, warranty.current_credential_fingerprint
+		FROM customer_delivery_warranties warranty
+		JOIN customer_delivery_warranty_repairs repair ON repair.warranty_id=warranty.id
+		WHERE warranty.id=$1::uuid`, warrantyID).Scan(&delayedRepairState, &warrantyFingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if delayedRepairState != "failed" || warrantyFingerprint != oldFingerprint {
+		t.Fatalf("superseded repair state/fingerprint=%s/%s, want failed/%s", delayedRepairState, warrantyFingerprint, oldFingerprint)
+	}
+}
+
+func TestDeliveryWarrantyReusesSingleRefreshAcrossConcurrentHubs(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	t.Setenv("CODEXFLOW_DELIVERY_WARRANTY_ENABLED", "1")
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	t.Setenv("CODEXFLOW_MASTER_KEY", fmt.Sprintf("%064x", 0))
+
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	resetSupplyTestData(t, database)
+	defer func() {
+		resetCustomerTestData(t, database)
+		resetSupplyTestData(t, database)
+	}()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const (
+		productCode = "warranty-multi-hub"
+		email       = "warranty-multi-hub@example.test"
+		workspaceID = "workspace-warranty-multi-hub"
+		oldRefresh  = "multi-hub-old-refresh"
+		newRefresh  = "multi-hub-new-refresh"
+		oldIDToken  = "multi-hub-old-id"
+		newIDToken  = "multi-hub-new-id"
+		hubAPIKey   = "multi-hub-management-key"
+	)
+	oldAccess := supplyUploadTestJWT(t, map[string]any{
+		"email":                       email,
+		"exp":                         now.Add(time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	newAccess := supplyUploadTestJWT(t, map[string]any{
+		"email":                       email,
+		"exp":                         now.Add(2 * time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
+	})
+	oldFingerprint := supplyCredentialFingerprint(oldAccess, oldRefresh, oldIDToken)
+	newFingerprint := supplyCredentialFingerprint(newAccess, newRefresh, newIDToken)
+	hubStates := []*deliveryWarrantyIntegrationHub{
+		{
+			email: email, workspaceID: workspaceID, apiKey: hubAPIKey, accountID: 81,
+			oldAccess: oldAccess, newAccess: newAccess,
+			oldRefresh: oldRefresh, newRefresh: newRefresh, newIDToken: newIDToken,
+		},
+		{
+			email: email, workspaceID: workspaceID, apiKey: hubAPIKey, accountID: 82,
+			oldAccess: oldAccess, newAccess: newAccess,
+			oldRefresh: oldRefresh, newRefresh: newRefresh, newIDToken: newIDToken,
+		},
+	}
+	hubServers := make([]*httptest.Server, 0, len(hubStates))
+	for _, state := range hubStates {
+		server := httptest.NewTLSServer(http.HandlerFunc(state.serveHTTP))
+		hubServers = append(hubServers, server)
+		defer server.Close()
+	}
+
+	store := openTestStore(t)
+	defer store.Close()
+	repository := NewCustomerRepository(database).WithStore(store)
+	principal, err := repository.CreateCustomer(ctx, CreateCustomerInput{
+		OrganizationName: "Warranty Multi Hub", Email: "multi-hub-owner@example.test",
+		DisplayName: "Multi Hub Owner", Password: "multi-hub-integration-password",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.UpsertProduct(ctx, AdminProductInput{
+		Code: productCode, Name: "Warranty Multi Hub", FulfillmentKind: supplyFormatSub2,
+		PriceFen: 500, BillingBaseSeconds: 3600, Enabled: true,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.AdminTopup(ctx, AdminTopupInput{
+		Account: principal.Email, AmountFen: 5000, Note: "warranty_multi_hub",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	seedWarrantySub2Inventory(
+		t, database, store, productCode, workspaceID, email,
+		oldAccess, oldRefresh, oldIDToken, oldFingerprint, now,
+	)
+	order, err := repository.CreatePickupOrder(ctx, principal, productCode, 1, "warranty-multi-hub-order", now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.TakePickupOrder(ctx, principal, order.PublicID, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	sharedClient := hubServers[0].Client()
+	for index, server := range hubServers {
+		hub, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
+			HubType: "sub2api", Label: fmt.Sprintf("multi-hub-%d", index+1), BaseURL: server.URL,
+			APIKey: hubAPIKey, GroupIDs: []int{7}, AccountConcurrency: 1,
+			UpdateExisting: &enabled, LivePushEnabled: &enabled,
+		}, now.Add(time.Duration(index+3)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pushed, err := repository.PushPickupOrderToHub(
+			ctx, principal, order.PublicID, hub.PublicID, now.Add(time.Duration(index+5)*time.Second), sharedClient,
+		)
+		if err != nil || pushed.State != "succeeded" {
+			t.Fatalf("initial Hub %d push=%#v err=%v", index+1, pushed, err)
+		}
+	}
+	checkAt := now.Add(10 * time.Second)
+	inserted, err := repository.syncDeliveryWarranties(ctx, checkAt)
+	if err != nil || inserted != 2 {
+		t.Fatalf("synced warranties=%d err=%v, want 2/nil", inserted, err)
+	}
+	batches, err := repository.loadDueDeliveryWarrantyBatches(ctx, checkAt, deliveryWarrantyBatchLimit)
+	if err != nil || len(batches) != 2 {
+		t.Fatalf("warranty batches=%d err=%v, want 2/nil", len(batches), err)
+	}
+
+	refresher := NewCodexRefreshClient(sharedClient, hubServers[0].URL+"/oauth/token")
+	start := make(chan struct{})
+	errorsCh := make(chan error, len(batches))
+	var workers sync.WaitGroup
+	for _, batch := range batches {
+		batch := batch
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			adapter, err := NewCustomerHubHTTPAdapter(batch.Config, sharedClient)
+			if err == nil {
+				if len(batch.Items) != 1 {
+					err = fmt.Errorf("Hub %s warranty items=%d, want 1", batch.Config.HubID, len(batch.Items))
+				} else {
+					err = repository.processDeliveryWarranty(ctx, adapter, nil, batch.Items[0], refresher, checkAt)
+				}
+			}
+			errorsCh <- err
+		}()
+	}
+	close(start)
+	workers.Wait()
+	close(errorsCh)
+	for err := range errorsCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	totalRefreshes := 0
+	for index, state := range hubStates {
+		snapshot := state.snapshot()
+		if snapshot.failure != "" {
+			t.Fatalf("Hub %d: %s", index+1, snapshot.failure)
+		}
+		totalRefreshes += snapshot.refreshes
+		if snapshot.applyCredentials != 1 || snapshot.tests != 2 || snapshot.repairAccessToken != newAccess || snapshot.repairRefreshToken != newRefresh {
+			t.Fatalf("Hub %d calls/payload apply=%d tests=%d access=%v refresh=%v", index+1, snapshot.applyCredentials, snapshot.tests, snapshot.repairAccessToken == newAccess, snapshot.repairRefreshToken == newRefresh)
+		}
+	}
+	if totalRefreshes != 1 {
+		t.Fatalf("OAuth refreshes=%d, want exactly 1 across both Hubs", totalRefreshes)
+	}
+	var warrantyCount, healthyCount, repairCount, succeededRepairCount int
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)::int,
+		       count(*) FILTER (WHERE state='healthy' AND current_credential_fingerprint=$1)::int
+		FROM customer_delivery_warranties`, newFingerprint).Scan(&warrantyCount, &healthyCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.pool.QueryRow(ctx, `
+		SELECT count(*)::int,
+		       count(*) FILTER (WHERE state='succeeded' AND source_credential_fingerprint=$1 AND target_credential_fingerprint=$2)::int
+		FROM customer_delivery_warranty_repairs`, oldFingerprint, newFingerprint).Scan(&repairCount, &succeededRepairCount); err != nil {
+		t.Fatal(err)
+	}
+	if warrantyCount != 2 || healthyCount != 2 || repairCount != 2 || succeededRepairCount != 2 {
+		t.Fatalf("warranties healthy=%d/%d repairs succeeded=%d/%d, want 2/2 and 2/2", healthyCount, warrantyCount, succeededRepairCount, repairCount)
+	}
 }
 
 func TestDeliveryWarrantyRefreshIsClaimableWhenHubApplyFails(t *testing.T) {
@@ -419,11 +660,12 @@ func TestDeliveryWarrantyRefreshIsClaimableWhenHubApplyFails(t *testing.T) {
 		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": workspaceID},
 	})
 	oldFingerprint := supplyCredentialFingerprint(oldAccess, oldRefresh, oldIDToken)
+	newFingerprint := supplyCredentialFingerprint(newAccess, newRefresh, newIDToken)
 	hubState := &deliveryWarrantyIntegrationHub{
 		email: email, workspaceID: workspaceID, apiKey: hubAPIKey, accountID: 72,
 		oldAccess: oldAccess, newAccess: newAccess,
 		oldRefresh: oldRefresh, newRefresh: newRefresh, newIDToken: newIDToken,
-		failApply: true,
+		failApply: true, unauthorizedUntilApplied: true,
 	}
 	hubServer := httptest.NewTLSServer(http.HandlerFunc(hubState.serveHTTP))
 	defer hubServer.Close()
@@ -505,6 +747,27 @@ func TestDeliveryWarrantyRefreshIsClaimableWhenHubApplyFails(t *testing.T) {
 	if err != nil || claimedRefresh != newRefresh {
 		t.Fatalf("claim before Hub retry refresh=%q err=%v", claimedRefresh, err)
 	}
+
+	hubState.setFailApply(false)
+	processed, processErr = repository.ProcessDeliveryWarrantyRound(
+		ctx, now.Add(70*time.Second), hubServer.Client(), refresher,
+	)
+	if processed != 1 || processErr != nil {
+		t.Fatalf("Hub apply retry processed=%d err=%v, want 1/nil", processed, processErr)
+	}
+	retried := hubState.snapshot()
+	if retried.refreshes != 1 || retried.applyCredentials != 2 || retried.tests != 3 {
+		t.Fatalf("Hub retry calls refresh/apply/tests=%d/%d/%d, want 1/2/3", retried.refreshes, retried.applyCredentials, retried.tests)
+	}
+	var warrantyState, warrantyFingerprint string
+	if err := database.pool.QueryRow(ctx, `
+		SELECT state, COALESCE(current_credential_fingerprint, '')
+		FROM customer_delivery_warranties`).Scan(&warrantyState, &warrantyFingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if warrantyState != "healthy" || warrantyFingerprint != newFingerprint {
+		t.Fatalf("retried warranty state/fingerprint=%s/%s, want healthy/%s", warrantyState, warrantyFingerprint, newFingerprint)
+	}
 }
 
 type deliveryWarrantyIntegrationHub struct {
@@ -524,6 +787,8 @@ type deliveryWarrantyIntegrationHub struct {
 	repairEmail                               string
 	repairWorkspaceID                         string
 	failApply                                 bool
+	unauthorizedUntilApplied                  bool
+	credentialsApplied                        bool
 	failure                                   string
 }
 
@@ -557,6 +822,12 @@ func (hub *deliveryWarrantyIntegrationHub) fail(format string, args ...any) {
 	}
 }
 
+func (hub *deliveryWarrantyIntegrationHub) setFailApply(value bool) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	hub.failApply = value
+}
+
 func (hub *deliveryWarrantyIntegrationHub) serveHTTP(w http.ResponseWriter, request *http.Request) {
 	if request.URL.Path != "/oauth/token" && request.Header.Get("x-api-key") != hub.apiKey {
 		hub.fail("Hub request %s %s used wrong x-api-key", request.Method, request.URL.Path)
@@ -585,9 +856,13 @@ func (hub *deliveryWarrantyIntegrationHub) serveHTTP(w http.ResponseWriter, requ
 		hub.mu.Lock()
 		hub.tests++
 		testNumber := hub.tests
+		unauthorized := testNumber == 1
+		if hub.unauthorizedUntilApplied {
+			unauthorized = !hub.credentialsApplied
+		}
 		hub.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
-		if testNumber == 1 {
+		if unauthorized {
 			_, _ = fmt.Fprint(w, "data: {\"type\":\"error\",\"error\":{\"message\":\"API returned 401: Unauthorized\"}}\n\ndata: {\"type\":\"test_complete\",\"success\":false}\n\n")
 			return
 		}
@@ -668,6 +943,9 @@ func (hub *deliveryWarrantyIntegrationHub) handleApplyOAuthCredentials(w http.Re
 	hub.repairEmail = payload.Credentials.Email
 	hub.repairWorkspaceID = payload.Credentials.WorkspaceID
 	failApply := hub.failApply
+	if !failApply {
+		hub.credentialsApplied = true
+	}
 	hub.mu.Unlock()
 	if failApply {
 		http.Error(w, "temporary Hub apply failure", http.StatusServiceUnavailable)

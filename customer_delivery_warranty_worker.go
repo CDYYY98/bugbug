@@ -183,7 +183,10 @@ func (repository *CustomerRepository) processDeliveryWarranty(ctx context.Contex
 		_ = repository.finishWarrantyRepair(ctx, warranty.ID, repair.TargetFingerprint, repairState, accountID, applyErr.Error(), false, leaseToken, now)
 		return markClaimed("retry_wait", applyErr.Error(), 0, now.Add(deliveryWarrantyPollInterval), false)
 	}
-	_ = repository.markWarrantyRepairVerifying(ctx, warranty.ID, repair.TargetFingerprint, accountID, now)
+	if err := repository.markWarrantyRepairVerifying(ctx, warranty.ID, repair.TargetFingerprint, accountID, now); err != nil {
+		_ = repository.finishWarrantyRepair(ctx, warranty.ID, repair.TargetFingerprint, "retryable", accountID, err.Error(), false, leaseToken, now)
+		return markClaimed("retry_wait", err.Error(), 0, now.Add(deliveryWarrantyPollInterval), false)
+	}
 	verify, verifyErr := adapter.TestSub2Account(ctx, account.ID)
 	if verifyErr != nil || verify.HubUnauthorized || verify.AccountUnauthorized || !verify.OK {
 		message := "credential updated; waiting for Hub verification"
@@ -260,7 +263,7 @@ func accountSignalsUnauthorized(account CustomerHubAccountHealth) bool {
 }
 
 func (repository *CustomerRepository) beginWarrantyHubUpdate(ctx context.Context, warranty deliveryWarrantyRecord, repair credentialRepairResult, now time.Time) (string, error) {
-	idempotencyKey := "delivery-repair:" + warranty.DeliveryItemID + ":" + repair.TargetFingerprint
+	idempotencyKey := deliveryWarrantyRepairIdempotencyKey(warranty.ID, repair.TargetFingerprint)
 	repairID, err := newSupplyID()
 	if err != nil {
 		return "", err
@@ -278,13 +281,16 @@ func (repository *CustomerRepository) beginWarrantyHubUpdate(ctx context.Context
 	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_delivery_warranties
-		SET state='updating_hub', current_credential_fingerprint=$2,
-		    repair_count=repair_count+1, lease_until=$3,
-		    updated_at=$4, version=version+1
-		WHERE id=$1`, warranty.ID, repair.TargetFingerprint, now.UTC().Add(deliveryWarrantyLease), now.UTC()); err != nil {
+		SET state='updating_hub', repair_count=repair_count+1,
+		    lease_until=$2, updated_at=$3, version=version+1
+		WHERE id=$1`, warranty.ID, now.UTC().Add(deliveryWarrantyLease), now.UTC()); err != nil {
 		return "", err
 	}
 	return idempotencyKey, nil
+}
+
+func deliveryWarrantyRepairIdempotencyKey(warrantyID, fingerprint string) string {
+	return "delivery-repair:" + strings.TrimSpace(warrantyID) + ":" + strings.ToLower(strings.TrimSpace(fingerprint))
 }
 
 func (repository *CustomerRepository) recordFailedWarrantyRefresh(ctx context.Context, warranty deliveryWarrantyRecord, sourceFingerprint string, refreshErr error, warrantyState string, now time.Time) error {
@@ -320,8 +326,9 @@ func (repository *CustomerRepository) markWarrantyRepairVerifying(ctx context.Co
 	}
 	_, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_delivery_warranties
-		SET state='verifying', lease_until=$2, updated_at=$3, version=version+1
-		WHERE id=$1`, warrantyID, now.UTC().Add(deliveryWarrantyLease), now.UTC())
+		SET state='verifying', current_credential_fingerprint=$2,
+		    lease_until=$3, updated_at=$4, version=version+1
+		WHERE id=$1`, warrantyID, fingerprint, now.UTC().Add(deliveryWarrantyLease), now.UTC())
 	return err
 }
 
@@ -416,7 +423,7 @@ func (repository *CustomerRepository) finishWarrantyRepair(ctx context.Context, 
 			    lease_until=NULL, lease_token=NULL,
 			    updated_at=$5, version=version+1
 			WHERE id=$1::uuid AND lease_token=$6::uuid`,
-			warrantyID, activeFingerprint, safeWarrantyError(message), now.UTC().Add(deliveryWarrantyPollInterval), now.UTC(), leaseToken); err != nil {
+			warrantyID, fingerprint, safeWarrantyError(message), now.UTC().Add(deliveryWarrantyPollInterval), now.UTC(), leaseToken); err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -486,14 +493,6 @@ func (repository *CustomerRepository) completeActiveWarrantyRepair(ctx context.C
 		); err != nil {
 			return err
 		}
-		if validWarrantyFingerprint(activeFingerprint) {
-			if _, err := tx.Exec(ctx, `
-				UPDATE customer_delivery_warranties
-				SET current_credential_fingerprint=$2, updated_at=$3, version=version+1
-				WHERE id=$1::uuid`, warrantyID, activeFingerprint, now.UTC()); err != nil {
-				return err
-			}
-		}
 		return tx.Commit(ctx)
 	}
 	if err != nil {
@@ -511,7 +510,7 @@ func (repository *CustomerRepository) completeActiveWarrantyRepair(ctx context.C
 			UPDATE customer_delivery_warranties
 			SET current_credential_fingerprint=COALESCE(NULLIF($2,''), current_credential_fingerprint),
 			    lease_until=NULL, lease_token=NULL, updated_at=$3, version=version+1
-			WHERE id=$1::uuid`, warrantyID, activeFingerprint, now.UTC()); err != nil {
+			WHERE id=$1::uuid`, warrantyID, fingerprint, now.UTC()); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)

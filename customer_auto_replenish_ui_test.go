@@ -14,11 +14,30 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 	page := string(payload)
 	required := []string{
 		`<input name="execution_mode" value="live" hidden>`,
-		`name="hub_id"`,
 		`name="live_push"`,
 		`name="max_budget_yuan"`,
 		`name="cooldown_minutes"`,
-		`name="live_push_enabled"`,
+		`id="hub-list"`,
+		`id="hub-select-all"`,
+		`id="hub-clear-selection"`,
+		`id="hub-add"`,
+		`id="modal-hub"`,
+		`name="api_key" type="password"`,
+		`function openHubModal`,
+		`function setHubSelection`,
+		`function deleteHubConnection`,
+		`method:'DELETE'`,
+		`makeIcon('trash')`,
+		`grid-template-columns:repeat(auto-fit`,
+		`hub-card-groups`,
+		`hubGroupCatalog`,
+		`hydrateHubGroupNames`,
+		`/groups`,
+		`formatHubGroupLabel`,
+		`z-index:120`,
+		`/selection`,
+		`JSON.stringify({selected})`,
+		`selectedHubs=hubs.filter(hub=>hub.live_push_enabled)`,
 		`name="replenish_on_schedule" type="checkbox"`,
 		`name="replenish_on_eta" type="checkbox"`,
 		`name="replenish_minimum"`,
@@ -51,7 +70,7 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`replenish_on_schedule:scheduleEnabled`,
 		`account_load_factor:loadFactor`,
 		`monitor_interval_seconds:monitorInterval`,
-		`openai_passthrough:!!f.openai_passthrough.checked`,
+		`openai_passthrough:!!form.openai_passthrough.checked`,
 		`import_models:modelTags`,
 		`function triggerSelectionFromSettings`,
 		`if(!scheduleEnabled&&!projectedEnabled&&!utilizationEnabled)`,
@@ -178,5 +197,26 @@ func TestCustomerSettingsDraftPreviewDoesNotSave(t *testing.T) {
 	}
 	if !strings.Contains(handler, "evaluateAutoReplenishPreviewWithSettings") {
 		t.Fatal("draft preview endpoint must evaluate its in-memory draft")
+	}
+	for _, removed := range []string{
+		`id="settings-hub"`, `name="hub_id"`, `id="hub-rows"`,
+		`id="hub-api-key-toggle"`, `function setHubAPIKeyVisibility`, `.secret-toggle`, `id="i-eye"`, `id="i-eye-off"`,
+	} {
+		if strings.Contains(page, removed) {
+			t.Fatalf("customer UI still exposes legacy single-Hub control %q", removed)
+		}
+	}
+}
+
+func TestCustomerHubSelectionRouteIsRegistered(t *testing.T) {
+	payload, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(payload), `PATCH /api/customer/hubs/{id}/selection`) {
+		t.Fatal("Hub selection route is not registered")
+	}
+	if !strings.Contains(string(payload), `DELETE /api/customer/hubs/{id}`) {
+		t.Fatal("Hub deletion route is not registered")
 	}
 }

@@ -24,6 +24,7 @@ tags:
   - name: pickup
   - name: recovery
   - name: credentials
+  - name: hubs
   - name: settings
 paths:
   /:
@@ -698,6 +699,105 @@ paths:
           description: Revoked
         "404":
           $ref: "#/components/responses/Error"
+  /api/customer/hubs:
+    get:
+      tags: [hubs]
+      summary: List organization Hub connections
+      security:
+        - CustomerSession: []
+        - CustomerSessionHeader: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hubs, live_push_allowed]
+                properties:
+                  hubs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/HubConnection"
+                  live_push_allowed:
+                    type: boolean
+    put:
+      tags: [hubs]
+      summary: Create or update a Hub connection by type and label
+      security:
+        - CustomerSession: []
+        - CustomerSessionHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HubConnectionWrite"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HubConnection"
+        "400":
+          $ref: "#/components/responses/Error"
+  /api/customer/hubs/{id}:
+    delete:
+      tags: [hubs]
+      summary: Delete an unused organization Hub connection
+      security:
+        - CustomerSession: []
+        - CustomerSessionHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Hub is still referenced by business records or retry tasks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/customer/hubs/{id}/selection:
+    patch:
+      tags: [hubs]
+      summary: Select or unselect a Hub as an automatic replenishment target
+      security:
+        - CustomerSession: []
+        - CustomerSessionHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [selected]
+              properties:
+                selected:
+                  type: boolean
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HubConnection"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
   /api/customer/settings:
     get:
       tags: [settings]
@@ -1247,6 +1347,98 @@ components:
             token:
               type: string
               description: One-time plaintext cfk_ token
+    HubConnection:
+      type: object
+      properties:
+        hub_id:
+          type: string
+        hub_type:
+          type: string
+          enum: [sub2api, cpa]
+        label:
+          type: string
+        base_url:
+          type: string
+          format: uri
+        api_key_configured:
+          type: boolean
+        group_ids:
+          type: array
+          items:
+            type: integer
+        monitor_group_id:
+          type: integer
+        monitor_group_name:
+          type: string
+        account_concurrency:
+          type: integer
+        account_priority:
+          type: integer
+        account_load_factor:
+          type: integer
+        import_models:
+          type: array
+          items:
+            type: string
+        openai_passthrough:
+          type: boolean
+        monitor_interval_seconds:
+          type: integer
+        update_existing:
+          type: boolean
+        live_push_enabled:
+          type: boolean
+          description: Selected as an automatic replenishment push target.
+        live_push_allowed:
+          type: boolean
+          description: Whether the server-wide outbound gate is enabled.
+    HubConnectionWrite:
+      type: object
+      additionalProperties: false
+      required: [hub_type, label, base_url]
+      properties:
+        hub_type:
+          type: string
+          enum: [sub2api, cpa]
+        label:
+          type: string
+          maxLength: 64
+        base_url:
+          type: string
+          format: uri
+        api_key:
+          type: string
+          writeOnly: true
+        group_ids:
+          type: array
+          items:
+            type: integer
+        account_concurrency:
+          type: integer
+          minimum: 1
+          maximum: 500
+        account_priority:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        account_load_factor:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        import_models:
+          type: array
+          items:
+            type: string
+        openai_passthrough:
+          type: boolean
+        monitor_interval_seconds:
+          type: integer
+          minimum: 5
+          maximum: 3600
+        update_existing:
+          type: boolean
+        live_push_enabled:
+          type: boolean
     AutoReplenishSettings:
       type: object
       properties:
@@ -1292,6 +1484,18 @@ components:
         execution_mode:
           type: string
           example: shadow
+        hub_id:
+          type: string
+          deprecated: true
+          description: Stable legacy primary Hub; use target_hub_ids for display.
+        target_hub_ids:
+          type: array
+          readOnly: true
+          description: All Hub connections currently selected for automatic push.
+          items:
+            type: string
+        live_push:
+          type: boolean
         execution_note:
           type: string
     AutoReplenishSettingsWrite:
@@ -1330,6 +1534,12 @@ components:
           type: integer
           minimum: 5
           maximum: 3600
+        hub_id:
+          type: string
+          deprecated: true
+          description: Compatibility-only primary Hub hint; it is honored only when that Hub is currently selected.
+        live_push:
+          type: boolean
     Dashboard:
       type: object
       properties:

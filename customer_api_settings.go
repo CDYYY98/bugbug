@@ -56,6 +56,7 @@ type CustomerAutoReplenishSettings struct {
 	UpdatedAt                    time.Time  `json:"updated_at"`
 	ExecutionMode                string     `json:"execution_mode"`
 	HubID                        string     `json:"hub_id"`
+	TargetHubIDs                 []string   `json:"target_hub_ids"`
 	LivePush                     bool       `json:"live_push"`
 	TargetWatermark              int        `json:"target_watermark"`
 	CooldownMinutes              int        `json:"cooldown_minutes"`

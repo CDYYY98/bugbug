@@ -942,7 +942,7 @@ func (s *Server) customerPutSettings(w http.ResponseWriter, r *http.Request) {
 	applyCustomerSettingsPatch(&current, request)
 	saved, err := s.customers.SaveAutoReplenishSettings(r.Context(), principal, current, time.Now())
 	if errors.Is(err, ErrCustomerSettings) {
-		writeError(w, errors.New("策略参数无效：启用时需选择商品，并至少开启一种自动补池触发器"), http.StatusBadRequest)
+		writeError(w, errors.New("策略参数无效：启用时需选择商品、至少一种触发方式、至少一个 Hub 推送目标并配置预算"), http.StatusBadRequest)
 		return
 	}
 	if err != nil {
@@ -1066,6 +1066,7 @@ func applyCustomerPreviewRuntime(draft *CustomerAutoReplenishSettings, current C
 	if draft == nil {
 		return
 	}
+	draft.TargetHubIDs = append([]string(nil), current.TargetHubIDs...)
 	draft.LastExecutionAt = current.LastExecutionAt
 	draft.LastHubAvailable = current.LastHubAvailable
 	draft.LastOrderID = current.LastOrderID

@@ -74,6 +74,15 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 	if databaseURL == "" {
 		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
 	}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		select {
+		case <-done:
+		case <-time.After(75 * time.Second):
+			panic("retail 401 test hung: " + t.Name())
+		}
+	}()
 	t.Setenv("CODEXFLOW_RETAIL_401_RECOVERY", "1")
 	t.Setenv("CODEXFLOW_MASTER_KEY", fmt.Sprintf("%064x", 0))
 	t.Setenv("CODEXFLOW_CHATGPT_BASE_URL", "http://127.0.0.1:1")

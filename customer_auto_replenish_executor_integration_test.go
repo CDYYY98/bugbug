@@ -1008,7 +1008,9 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
 	}
 	assertPickupState(t, repository, principal, orderPublicID, "completed")
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+	// Production AR passes a nil client; enqueue only. Drain would import both
+	// seats before the kill fence is installed.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `
@@ -1423,7 +1425,8 @@ func TestKillWorkspaceDuringMixedPushDoesNotReplayHealthyAccount(t *testing.T) {
 	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
 		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
 	}
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+	// Enqueue the push job without draining so the in-flight adapter can wrap import.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `

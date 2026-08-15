@@ -303,7 +303,7 @@ func (repository *CustomerRepository) claimPickupPushJobs(ctx context.Context, n
 			LIMIT 1
 		) account ON TRUE
 		WHERE job.state IN ('queued', 'retryable')
-		  AND job.next_attempt_at <= $1
+		  AND job.next_attempt_at <= GREATEST($1::timestamptz, clock_timestamp())
 		  AND (job.last_auth_status IS NULL OR job.last_auth_status <> 401)
 		ORDER BY job.next_attempt_at, job.created_at
 		LIMIT $2

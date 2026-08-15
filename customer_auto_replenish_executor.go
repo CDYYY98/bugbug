@@ -1141,6 +1141,12 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
 			}
 			if pending > 0 {
+				if _, enqueueErr := repository.EnqueuePickupPushJob(ctx, run.Principal, run.PickupOrderID, run.HubID, "auto_replenish", now); enqueueErr != nil {
+					if errors.Is(enqueueErr, ErrPickupPushDisabled) || errors.Is(enqueueErr, ErrHubNotFound) || errors.Is(enqueueErr, ErrCustomerHub) || errors.Is(enqueueErr, ErrCustomerHubAuth) {
+						return repository.blockAutoReplenishHub(ctx, run, redactedAutoReplenishError(enqueueErr, "Hub 推送被阻止"), now)
+					}
+					return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(enqueueErr, "Hub 推送入队失败"), now)
+				}
 				command, err := repository.database.pool.Exec(ctx, `
 					UPDATE customer_auto_replenish_runs
 					SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2
@@ -1199,19 +1205,9 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 				return repository.retryAutoReplenishRun(ctx, run, redactedAutoReplenishError(pendingErr, "统计未推送交付失败"), now)
 			}
 			if pending == 0 {
-				if finish, finishState := autoReplenishAfterPushOutcome(order); finish {
-					message := ""
-					if order.State == "cancelled" {
-						message = "订单保留期已结束，已推送已交付部分"
-					}
-					return repository.finishAutoReplenishRun(ctx, run, finishState, message, now)
-				}
-				command, err := repository.database.pool.Exec(ctx, `
-					UPDATE customer_auto_replenish_runs
-					SET state='waiting_inventory', next_attempt_at=$2, last_error='', updated_at=$3
-					WHERE id=$1 AND run_version=$4`,
-					run.InternalID, now.Add(15*time.Second), now, run.RunVersion)
-				return requireAutoReplenishRunLease(command, err)
+				// Import already finished (dedicated worker or same-round drain).
+				// Reuse the post-push refresh so procurement/hook/attempt reset stay aligned.
+				return repository.continueAutoReplenishAfterPartialPush(ctx, run, now)
 			}
 		}
 		_, err := repository.EnqueuePickupPushJob(ctx, run.Principal, run.PickupOrderID, run.HubID, "auto_replenish", now)

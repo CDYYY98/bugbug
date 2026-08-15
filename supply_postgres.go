@@ -46,7 +46,8 @@ var requiredSupplyMigrations = []string{
 	"046_agent_uid_site_admin.sql",
 	"047_customer_hub_status.sql",
 	"048_sub2_account_binding.sql",
-	"049_customer_auto_replenish_triggers.sql",
+	"049_customer_pickup_push_jobs.sql",
+	"050_customer_auto_replenish_triggers.sql",
 }
 
 type RequiredSupplySchemaError struct {

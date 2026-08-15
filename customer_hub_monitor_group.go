@@ -146,20 +146,18 @@ func (adapter *CustomerHubHTTPAdapter) resolveMonitorGroup(ctx context.Context) 
 	}
 	if adapter.config.MonitorGroupID > 0 {
 		group, status, err := adapter.getSub2Group(ctx, adapter.config.MonitorGroupID)
-		if err != nil {
-			return CustomerHubGroup{}, err
-		}
-		if status >= 200 && status < 300 && adapter.persistedMonitorGroupIsUsable(group, targetName) {
+		if err == nil && status >= 200 && status < 300 && adapter.persistedMonitorGroupIsUsable(group, targetName) {
 			return group, nil
 		}
-		if status != http.StatusNotFound && status != 0 {
-			if status < 200 || status >= 300 {
-				return CustomerHubGroup{}, fmt.Errorf("sub2 monitor group http_%d", status)
-			}
+		if err != nil || (status != http.StatusNotFound && status != 0 && (status < 200 || status >= 300)) {
+			return CustomerHubGroup{ID: adapter.config.MonitorGroupID, Name: adapter.config.MonitorGroupName}, nil
 		}
 	}
 	groups, err := adapter.listAllSub2Groups(ctx)
 	if err != nil {
+		if adapter.config.MonitorGroupID > 0 {
+			return CustomerHubGroup{ID: adapter.config.MonitorGroupID, Name: adapter.config.MonitorGroupName}, nil
+		}
 		return CustomerHubGroup{}, err
 	}
 	// Keep a legacy shared monitor group when this exact Hub connection already

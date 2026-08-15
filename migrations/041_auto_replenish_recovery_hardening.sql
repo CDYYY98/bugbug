@@ -63,10 +63,11 @@ ALTER TABLE customer_auto_replenish_runs
 -- SaveAutoReplenishSettings leaves last_order_public_id intact. A schedule-
 -- sensitive change clears the cycle and sets next_schedule_at to the same save
 -- timestamp as updated_at, while a budget/poll-only save preserves the future
--- planned slot. Require that preserved slot to be strictly newer than both the
--- saved generation and the migration clock. Legacy runs do not carry immutable
--- interval/quantity snapshots, so an already-due/reset cycle must be advanced
--- normally instead of being resurrected during deployment.
+-- planned slot. Newer clients instead reset the slot to exactly one configured
+-- interval after updated_at. Exclude both reset forms and require a genuinely
+-- preserved slot. Legacy runs do not carry immutable interval/quantity
+-- snapshots, so a reset cycle must be advanced normally instead of being
+-- resurrected during deployment.
 -- Disabled/product-switched/Hub-switched/superseded settings are left untouched.
 WITH latest_legacy_schedule_cycle AS (
     SELECT DISTINCT ON (settings.organization_id)
@@ -88,6 +89,8 @@ WITH latest_legacy_schedule_cycle AS (
       AND settings.next_schedule_at IS NOT NULL
       AND settings.next_schedule_at > settings.updated_at
       AND settings.next_schedule_at > clock_timestamp()
+      AND settings.next_schedule_at IS DISTINCT FROM
+          settings.updated_at + make_interval(mins => settings.schedule_interval_minutes)
       AND run.schedule_cycle_started_at IS NOT NULL
       AND run.procurement_completed_at IS NOT NULL
       AND run.schedule_debit_quantity=0
@@ -105,7 +108,9 @@ WHERE settings.organization_id=legacy.organization_id
   AND settings.last_order_public_id=legacy.pickup_order_public_id
   AND settings.next_schedule_at IS NOT NULL
   AND settings.next_schedule_at > settings.updated_at
-  AND settings.next_schedule_at > clock_timestamp();
+  AND settings.next_schedule_at > clock_timestamp()
+  AND settings.next_schedule_at IS DISTINCT FROM
+      settings.updated_at + make_interval(mins => settings.schedule_interval_minutes);
 
 -- Existing cancellations may already have restored schedule_remaining_quantity
 -- under the legacy code. Therefore backfill only the net amount that is still

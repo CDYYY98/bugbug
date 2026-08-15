@@ -20,6 +20,8 @@ type CustomerHubPushSummary struct {
 	Retryable       int    `json:"retryable"`
 	Uncertain       int    `json:"uncertain"`
 	Cancelled       int    `json:"cancelled"`
+	JobState        string `json:"job_state,omitempty"`
+	JobError        string `json:"job_error,omitempty"`
 }
 
 type CustomerAftercareSummary struct {
@@ -45,6 +47,8 @@ func classifyHubPushSummary(summary CustomerHubPushSummary) string {
 	switch {
 	case summary.Total == 0:
 		return "not_ready"
+	case summary.JobState == "queued" || summary.JobState == "running":
+		return "pushing"
 	case summary.Running > 0:
 		return "pushing"
 	case summary.Uncertain > 0:
@@ -61,6 +65,25 @@ func classifyHubPushSummary(summary CustomerHubPushSummary) string {
 	default:
 		return "not_started"
 	}
+}
+
+func aggregateOrderHubPushState(summaries []CustomerHubPushSummary) string {
+	if len(summaries) == 0 {
+		return ""
+	}
+	rank := map[string]int{
+		"pushing": 6, "verifying": 5, "retryable": 4, "partial": 3,
+		"failed": 3, "completed_with_skips": 2, "succeeded": 1, "not_started": 0, "not_ready": 0,
+	}
+	best := ""
+	bestRank := -1
+	for _, summary := range summaries {
+		if rank[summary.State] > bestRank {
+			best = summary.State
+			bestRank = rank[summary.State]
+		}
+	}
+	return best
 }
 
 func classifyAftercareSummary(summary CustomerAftercareSummary) string {
@@ -154,6 +177,44 @@ func (repository *CustomerRepository) hydratePickupOrderStatus(ctx context.Conte
 		return fmt.Errorf("read order hub push summaries: %w", err)
 	}
 	rows.Close()
+
+	jobRows, err := repository.database.pool.Query(ctx, `
+		SELECT pickup.id::text, hub.public_id, job.state, job.last_error
+		FROM customer_pickup_push_jobs job
+		JOIN customer_pickup_orders pickup ON pickup.id = job.pickup_order_id
+		JOIN customer_hub_connections hub ON hub.id = job.hub_id
+		WHERE pickup.id = ANY($1::uuid[])`, orderIDs)
+	if err != nil {
+		return fmt.Errorf("load order hub push jobs: %w", err)
+	}
+	type pushJobView struct {
+		state string
+		note  string
+	}
+	jobsByOrderHub := map[string]pushJobView{}
+	for jobRows.Next() {
+		var orderID, hubID, state, note string
+		if err := jobRows.Scan(&orderID, &hubID, &state, &note); err != nil {
+			jobRows.Close()
+			return fmt.Errorf("scan order hub push job: %w", err)
+		}
+		jobsByOrderHub[orderID+"\x00"+hubID] = pushJobView{state: state, note: note}
+	}
+	if err := jobRows.Err(); err != nil {
+		jobRows.Close()
+		return fmt.Errorf("read order hub push jobs: %w", err)
+	}
+	jobRows.Close()
+	for index := range orders {
+		for summaryIndex := range orders[index].HubPushSummaries {
+			if view, ok := jobsByOrderHub[orders[index].InternalID+"\x00"+orders[index].HubPushSummaries[summaryIndex].HubID]; ok {
+				orders[index].HubPushSummaries[summaryIndex].JobState = view.state
+				orders[index].HubPushSummaries[summaryIndex].JobError = view.note
+				orders[index].HubPushSummaries[summaryIndex].State = classifyHubPushSummary(orders[index].HubPushSummaries[summaryIndex])
+			}
+		}
+		orders[index].HubPushState = aggregateOrderHubPushState(orders[index].HubPushSummaries)
+	}
 
 	aftercareTargetRows, err := repository.database.pool.Query(ctx, `
 		SELECT pickup.id::text, item.ordinal,

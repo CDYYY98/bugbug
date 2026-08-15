@@ -325,6 +325,33 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		if _, err := repository.database.pool.Exec(ctx, `DELETE FROM customer_hub_status_latest WHERE hub_connection_id=$1::uuid`, existingID); err != nil {
 			return CustomerHubConnection{}, fmt.Errorf("clear stale Hub status: %w", err)
 		}
+		if _, err := repository.database.pool.Exec(ctx, `
+			UPDATE customer_pickup_push_jobs
+			SET last_auth_status=NULL,
+			    attempt_count=CASE
+			      WHEN state='failed' AND last_auth_status=401 THEN 0
+			      ELSE attempt_count
+			    END,
+			    state=CASE
+			      WHEN state='failed' AND last_auth_status=401 THEN 'queued'
+			      ELSE state
+			    END,
+			    next_attempt_at=CASE
+			      WHEN state='failed' AND last_auth_status=401 THEN $2
+			      ELSE next_attempt_at
+			    END,
+			    last_error=CASE
+			      WHEN state='failed' AND last_auth_status=401 THEN ''
+			      ELSE last_error
+			    END,
+			    completed_at=CASE
+			      WHEN state='failed' AND last_auth_status=401 THEN NULL
+			      ELSE completed_at
+			    END,
+			    updated_at=$2
+			WHERE hub_id=$1::uuid`, existingID, now.UTC()); err != nil {
+			return CustomerHubConnection{}, fmt.Errorf("clear pickup push auth latch: %w", err)
+		}
 	}
 
 	items, err := repository.ListHubConnections(ctx, principal)

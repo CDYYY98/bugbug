@@ -42,7 +42,7 @@ Hub 只使用 **Sub2 管理员 API Key** 认证，请求使用 `x-api-key`。本
 
 ## 数据库迁移
 
-新增迁移：`migrations/049_customer_auto_replenish_triggers.sql`。
+新增迁移：`migrations/050_customer_auto_replenish_triggers.sql`。
 
 该迁移为 `customer_auto_replenish_settings` 增加最小补货量、预计中断开关与提前量、并发利用率开关与阈值；为 `customer_hub_connections` 增加负载因子、导入模型 JSON、OpenAI 透传和监控间隔。
 
@@ -50,6 +50,6 @@ Hub 只使用 **Sub2 管理员 API Key** 认证，请求使用 `x-api-key`。本
 
 ## 部署与回滚
 
-部署前应完成数据库备份，并确认应用版本已包含 migration 049 的 schema contract；先执行迁移，再滚动发布应用。发布后至少核对一条已保存 Hub 的预览结果：实时可调度 OAuth 为 0 时，启用预计供给中断的策略应报告需要补货或明确的读取失败原因。
+部署前应完成数据库备份，并确认应用版本已包含 migration 050 的 schema contract；先执行迁移，再滚动发布应用。发布后至少核对一条已保存 Hub 的预览结果：实时可调度 OAuth 为 0 时，启用预计供给中断的策略应报告需要补货或明确的读取失败原因。
 
 回滚应用代码前，先停止使用新字段的业务路径。迁移新增列和约束默认不需要立即删除，优先采用“代码回退、保留 schema”的可逆方式；只有在完成备份、确认没有新版本数据依赖且制定了专门数据库回滚脚本后，才考虑删除列或约束。不要在文档、日志、迁移或提交记录中写入 API Key、账号密码、JWT、私钥或完整连接串。

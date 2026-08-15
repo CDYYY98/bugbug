@@ -143,7 +143,7 @@ func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.C
 		  AND length(connection.api_key_cipher) > 0
 		  AND (
 			status.observed_at IS NULL
-			OR status.observed_at <= $1 - (
+			OR status.observed_at <= $1::timestamptz - (
 				GREATEST(COALESCE(connection.monitor_interval_seconds, 5), 5) * INTERVAL '1 second'
 			)
 		  )

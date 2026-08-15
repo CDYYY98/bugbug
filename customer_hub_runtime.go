@@ -140,6 +140,9 @@ func (repository *CustomerRepository) ValidateHubConnectionLive(ctx context.Cont
 	if err != nil {
 		return CustomerHubConnection{}, CustomerHubProbeResult{}, err
 	}
+	if client == nil {
+		client = hubGroupsHTTPClient()
+	}
 	adapter, err := NewCustomerHubHTTPAdapter(config, client)
 	if err != nil {
 		return CustomerHubConnection{}, CustomerHubProbeResult{}, err
@@ -154,6 +157,10 @@ func (repository *CustomerRepository) ValidateHubConnectionLive(ctx context.Cont
 	}
 	if probe.OK {
 		status = "valid_live"
+	}
+	if !probe.OK && (probe.StatusCode == http.StatusUnauthorized || probe.StatusCode == http.StatusForbidden) {
+		status = "invalid"
+		probe.Note = "Hub 密钥或账密无效"
 	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		UPDATE customer_hub_connections
@@ -178,9 +185,27 @@ func (repository *CustomerRepository) ListHubGroupsLive(ctx context.Context, pri
 	if err != nil {
 		return CustomerHubProbeResult{}, err
 	}
+	if client == nil {
+		client = hubGroupsHTTPClient()
+	}
 	adapter, err := NewCustomerHubHTTPAdapter(config, client)
 	if err != nil {
 		return CustomerHubProbeResult{}, err
 	}
-	return adapter.ListGroups(ctx)
+	probe, err := adapter.ListGroups(ctx)
+	if err != nil {
+		return probe, err
+	}
+	if !probe.OK && (probe.StatusCode == http.StatusUnauthorized || probe.StatusCode == http.StatusForbidden) {
+		if _, persistErr := repository.database.pool.Exec(ctx, `
+			UPDATE customer_hub_connections
+			SET last_validated_at = $2, last_validation_status = 'invalid',
+			    last_validation_note = $3, updated_at = $2
+			WHERE public_id = $1 AND organization_id = $4`,
+			publicID, time.Now().UTC(), "Hub 密钥或账密无效", principal.OrganizationID); persistErr != nil {
+			return probe, persistErr
+		}
+		probe.Note = "Hub 密钥或账密无效"
+	}
+	return probe, nil
 }

@@ -32,6 +32,8 @@ type CustomerPickupPushResult struct {
 	OrderID   string `json:"order_id"`
 	HubID     string `json:"hub_id"`
 	State     string `json:"state"`
+	Accepted  bool   `json:"accepted,omitempty"`
+	JobState  string `json:"job_state,omitempty"`
 	Total     int    `json:"total"`
 	Succeeded int    `json:"succeeded"`
 	Retryable int    `json:"retryable"`
@@ -630,6 +632,9 @@ func (repository *CustomerRepository) loadPickupSub2Download(ctx context.Context
 func (repository *CustomerRepository) PushPickupOrderToHub(ctx context.Context, principal CustomerPrincipal, publicID, hubPublicID string, now time.Time, client *http.Client) (CustomerPickupPushResult, error) {
 	if !customerHubLiveAllowed() {
 		return CustomerPickupPushResult{}, ErrPickupPushDisabled
+	}
+	if client == nil {
+		client = hubImportHTTPClient()
 	}
 	config, err := repository.LoadCustomerHubAdapterConfig(ctx, principal, hubPublicID)
 	if err != nil {
@@ -1461,12 +1466,12 @@ func hubPushClaimLimit() int {
 	// Cap seats claimed per PushPickupOrderToHub call so AR can wave-push
 	// asynchronously instead of leasing hundreds under one import batch.
 	// 0 disables the cap (claim every reclaimable seat).
-	return clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", 40), 0, 512)
+	return clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", 100), 0, 512)
 }
 
 func pickupPushRunningTimeout() time.Duration {
 	return clampDuration(
-		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 2*time.Minute),
+		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 10*time.Minute),
 		30*time.Second,
 		30*time.Minute,
 	)

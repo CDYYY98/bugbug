@@ -84,6 +84,7 @@ func TestAutoReplenishSettingsRoundTripKeepsIndependentTriggers(t *testing.T) {
 	ctx := context.Background()
 	input := liveAutoReplenishTestSettings("auto-replenish-trigger-round-trip", hub.PublicID, 500)
 	input.ReplenishMinimum = 2
+	input.ReplenishLimit = 2
 	input.ProjectedInterruptionEnabled = true
 	input.InterruptionLeadMinutes = 12
 	input.UtilizationTriggerEnabled = true
@@ -1081,7 +1082,9 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
 	}
 	assertPickupState(t, repository, principal, orderPublicID, "completed")
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+	// Production AR passes a nil client; enqueue only. Drain would import both
+	// seats before the kill fence is installed.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `
@@ -1164,6 +1167,16 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(8*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
+	// Same-round drain imports the live seat; the next tick closes the run.
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_auto_replenish_runs
+		SET next_attempt_at=clock_timestamp()-interval '1 second'
+		WHERE organization_id=$1 AND completed_at IS NULL`, principal.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(9*time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.pool.QueryRow(ctx, `
 		SELECT state, completed_at
 		FROM customer_auto_replenish_runs
@@ -1195,7 +1208,7 @@ func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
 	if deadState != "cancelled" || liveState != "succeeded" || hub.imports.Load() != 1 {
 		t.Fatalf("push states dead=%q live=%q imports=%d, want cancelled/succeeded/1", deadState, liveState, hub.imports.Load())
 	}
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(9*time.Second), 50, hub.Client()); err != nil {
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(10*time.Second), 50, hub.Client()); err != nil {
 		t.Fatal(err)
 	}
 	if hub.imports.Load() != 1 {
@@ -1498,7 +1511,8 @@ func TestKillWorkspaceDuringMixedPushDoesNotReplayHealthyAccount(t *testing.T) {
 	if progressed, err := repository.ProcessAutomaticPickupRound(ctx, now.Add(3*time.Second), 50); err != nil || progressed != 1 {
 		t.Fatalf("automatic pickup progressed=%d err=%v", progressed, err)
 	}
-	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, hub.Client()); err != nil {
+	// Enqueue the push job without draining so the in-flight adapter can wrap import.
+	if _, err := repository.ProcessAutoReplenishRound(ctx, now.Add(4*time.Second), 50, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.pool.Exec(ctx, `

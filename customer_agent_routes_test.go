@@ -30,6 +30,7 @@ func TestRegisterAgentRoutes(t *testing.T) {
 		{name: "reset password", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/reset-password", pattern: "POST /api/customer/agent/reset-password"},
 		{name: "create invite", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/invite", pattern: "POST /api/customer/agent/invite"},
 		{name: "set contact", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/contact", pattern: "POST /api/customer/agent/contact"},
+		{name: "set announcement", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/announcement", pattern: "POST /api/customer/agent/announcement"},
 		{name: "list tiers", mux: publicMux, method: http.MethodGet, path: "/api/customer/agent/tiers", pattern: "GET /api/customer/agent/tiers"},
 		{name: "mint CDK", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/cdk/mint", pattern: "POST /api/customer/agent/cdk/mint"},
 		{name: "list CDK batches", mux: publicMux, method: http.MethodGet, path: "/api/customer/agent/cdk/batches", pattern: "GET /api/customer/agent/cdk/batches"},
@@ -83,13 +84,15 @@ func TestCustomerAgentChildrenResponseIncludesOnlySelfPortalMeta(t *testing.T) {
 			Rate:               1.6,
 		}},
 		AgentOrganizationPortalMeta: AgentOrganizationPortalMeta{
-			Rate:              1.2,
-			IsTopAgent:        true,
-			InviteCode:        "INV-SELF",
-			InviteDefaultRate: &rate,
-			ParentAgentName:   &parentAgentName,
-			ContactInfo:       "wx:self",
-			ParentContactInfo: "wx:parent",
+			Rate:               1.2,
+			IsTopAgent:         true,
+			InviteCode:         "INV-SELF",
+			InviteDefaultRate:  &rate,
+			ParentAgentName:    &parentAgentName,
+			ContactInfo:        "wx:self",
+			ParentContactInfo:  "wx:parent",
+			Announcement:       "self-notice",
+			ParentAnnouncement: "parent-notice",
 		},
 	}
 	payload, err := json.Marshal(response)
@@ -108,6 +111,9 @@ func TestCustomerAgentChildrenResponseIncludesOnlySelfPortalMeta(t *testing.T) {
 	}
 	if body["contact_info"] != "wx:self" || body["parent_contact_info"] != "wx:parent" {
 		t.Fatalf("contact metadata missing from response root: %s", payload)
+	}
+	if body["announcement"] != "self-notice" || body["parent_announcement"] != "parent-notice" {
+		t.Fatalf("announcement metadata missing from response root: %s", payload)
 	}
 	children, ok := body["children"].([]any)
 	if !ok || len(children) != 1 {
@@ -129,6 +135,12 @@ func TestCustomerAgentChildrenResponseIncludesOnlySelfPortalMeta(t *testing.T) {
 	if _, exposed := child["parent_contact_info"]; exposed {
 		t.Fatalf("parent contact leaked into child item: %s", payload)
 	}
+	if _, exposed := child["announcement"]; exposed {
+		t.Fatalf("child announcement leaked in response: %s", payload)
+	}
+	if _, exposed := child["parent_announcement"]; exposed {
+		t.Fatalf("parent announcement leaked into child item: %s", payload)
+	}
 	if strings.Count(string(payload), `"invite_code"`) != 1 {
 		t.Fatalf("invite_code must appear only at self-response root: %s", payload)
 	}
@@ -140,6 +152,12 @@ func TestCustomerAgentChildrenResponseIncludesOnlySelfPortalMeta(t *testing.T) {
 	}
 	if strings.Count(string(payload), `"parent_contact_info"`) != 1 {
 		t.Fatalf("parent_contact_info must appear only at response root: %s", payload)
+	}
+	if strings.Count(string(payload), `"announcement"`) != 1 {
+		t.Fatalf("announcement must appear only at self-response root: %s", payload)
+	}
+	if strings.Count(string(payload), `"parent_announcement"`) != 1 {
+		t.Fatalf("parent_announcement must appear only at response root: %s", payload)
 	}
 
 	rootPayload, err := json.Marshal(CustomerAgentChildrenResponse{})

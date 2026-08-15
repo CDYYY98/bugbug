@@ -105,6 +105,23 @@ func TestAgentContactInfoMigrationContract(t *testing.T) {
 	}
 }
 
+func TestAgentAnnouncementMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/052_agent_announcement.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"ADD COLUMN IF NOT EXISTS announcement TEXT NOT NULL DEFAULT ''",
+		"customer_organizations_announcement_len",
+		"char_length(announcement) <= 2000",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 052 missing %q", required)
+		}
+	}
+}
+
 func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	want := []string{
 		"028_strict_agent_rate_ladder.sql",
@@ -131,6 +148,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"049_customer_pickup_push_jobs.sql",
 		"050_customer_auto_replenish_triggers.sql",
 		"051_agent_contact_info.sql",
+		"052_agent_announcement.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

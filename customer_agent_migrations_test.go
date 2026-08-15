@@ -45,6 +45,11 @@ func TestAgentStrictRateMigrationsEmbedded(t *testing.T) {
 			"customer_organizations_contact_info_len",
 			"char_length(contact_info) <= 2000",
 		},
+		"052_agent_announcement.sql": {
+			"ADD COLUMN IF NOT EXISTS announcement TEXT NOT NULL DEFAULT ''",
+			"customer_organizations_announcement_len",
+			"char_length(announcement) <= 2000",
+		},
 	}
 	seen := make(map[string]bool, len(required))
 	for _, migration := range migrations {

@@ -230,6 +230,8 @@ func (s *Server) customerHubStatus(w http.ResponseWriter, r *http.Request) {
 		"minimum_stale_after_seconds":   int(customerHubStatusStaleAfter(5).Seconds()),
 		"stale_after_interval_multiple": customerHubStatusStaleMultiplier,
 		"per_hub_interval":              true,
+		"usage_sample_interval_seconds": int(customerHubUsageSampleInterval.Seconds()),
+		"usage_stale_after_seconds":     int(customerHubUsageStaleAfter.Seconds()),
 	}, http.StatusOK)
 }
 

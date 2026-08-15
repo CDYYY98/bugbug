@@ -25,25 +25,25 @@ func TestExtractExplicitHubTotalNeverUsesPageItemsLength(t *testing.T) {
 func TestParseSub2CapacityPageCountsSchedulableBeyondForecastLead(t *testing.T) {
 	cutoff := time.Date(2026, 7, 31, 13, 0, 0, 0, time.UTC)
 	body := []byte(`{"data":{"items":[
-		{"schedulable":true,"expires_at":"2026-07-31T14:00:00Z"},
-		{"schedulable":false,"expires_at":"2026-07-31T15:00:00Z"},
-		{"schedulable":true,"expires_at":"2026-07-31T12:59:59Z"}
+		{"status":"active","schedulable":true,"auto_pause_on_expired":true,"expires_at":"2026-07-31T14:00:00Z"},
+		{"status":"active","schedulable":false,"auto_pause_on_expired":true,"expires_at":"2026-07-31T15:00:00Z"},
+		{"status":"active","schedulable":true,"auto_pause_on_expired":true,"expires_at":"2026-07-31T12:59:59Z"}
 	],"total":3,"pages":1}}`)
 	available, total, pages, exact, err := parseSub2CapacityPage(body, cutoff, true)
 	if err != nil || !exact || available != 1 || total != 3 || pages != 1 {
 		t.Fatalf("capacity page = available=%d total=%d pages=%d exact=%v err=%v", available, total, pages, exact, err)
 	}
 	unixBody := []byte(`{"data":{"items":[
-		{"schedulable":true,"expires_at":1785510000},
-		{"schedulable":false,"expires_at":1785513600},
-		{"schedulable":true,"expires_at":1785500000}
+		{"status":"active","schedulable":true,"auto_pause_on_expired":true,"expires_at":1785510000},
+		{"status":"active","schedulable":false,"auto_pause_on_expired":true,"expires_at":1785513600},
+		{"status":"active","schedulable":true,"auto_pause_on_expired":true,"expires_at":1785500000}
 	],"total":500,"pages":1}}`)
 	unixCutoff := time.Unix(1785504000, 0).UTC()
 	available, total, _, exact, err = parseSub2CapacityPage(unixBody, unixCutoff, true)
 	if err != nil || !exact || available != 1 || total != 500 {
 		t.Fatalf("unix expiry capacity = available=%d total=%d exact=%v err=%v", available, total, exact, err)
 	}
-	missingExpiry := []byte(`{"data":{"items":[{"schedulable":true}],"total":4,"pages":1}}`)
+	missingExpiry := []byte(`{"data":{"items":[{"status":"active","schedulable":true,"auto_pause_on_expired":true}],"total":4,"pages":1}}`)
 	available, total, _, exact, err = parseSub2CapacityPage(missingExpiry, cutoff, true)
 	if err != nil || exact || total != 4 || available != 0 {
 		t.Fatalf("missing expiry fallback = available=%d total=%d exact=%v err=%v", available, total, exact, err)

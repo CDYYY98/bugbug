@@ -740,6 +740,29 @@ paths:
                 $ref: "#/components/schemas/HubConnection"
         "400":
           $ref: "#/components/responses/Error"
+  /api/customer/hub-status:
+    get:
+      tags: [hubs]
+      summary: List saved customer-safe Hub capacity and traffic samples
+      description: |
+        Returns only organization-scoped, persisted Hub aggregates. Capacity
+        excludes explicitly expired accounts from the primary count. Sub2 usage
+        fields are the Hub's rolling OpenAI forwarding traffic window, never an
+        OAuth balance, quota, or exhaustion forecast.
+      security:
+        - CustomerSession: []
+        - CustomerSessionHeader: []
+        - CustomerToken: []
+        - CustomerBearer: []
+      responses:
+        "200":
+          description: Customer-safe Hub status samples
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CustomerHubStatusResponse"
+        "503":
+          $ref: "#/components/responses/Error"
   /api/customer/hubs/{id}:
     delete:
       tags: [hubs]
@@ -1392,6 +1415,198 @@ components:
         live_push_allowed:
           type: boolean
           description: Whether the server-wide outbound gate is enabled.
+    CustomerHubStatusResponse:
+      type: object
+      required:
+        - hubs
+        - live_read_enabled
+        - sample_interval_seconds
+        - stale_after_seconds
+        - minimum_stale_after_seconds
+        - stale_after_interval_multiple
+        - per_hub_interval
+        - usage_sample_interval_seconds
+        - usage_stale_after_seconds
+      properties:
+        hubs:
+          type: array
+          items:
+            $ref: "#/components/schemas/CustomerHubStatus"
+        live_read_enabled:
+          type: boolean
+          description: Whether the server is currently allowed to issue Hub status reads.
+        sample_interval_seconds:
+          type: integer
+          minimum: 1
+          description: Worker tick used to find Hub connections due for sampling.
+        stale_after_seconds:
+          type: integer
+          minimum: 1
+          description: Minimum stale threshold; each Hub's actual threshold is its monitor interval multiplied by stale_after_interval_multiple.
+        minimum_stale_after_seconds:
+          type: integer
+          minimum: 1
+        stale_after_interval_multiple:
+          type: integer
+          minimum: 1
+        per_hub_interval:
+          type: boolean
+          description: True when staleness and sampling use each saved Hub monitor interval.
+        usage_sample_interval_seconds:
+          type: integer
+          minimum: 1
+          description: Minimum interval between Sub2 usage reads for one Hub.
+        usage_stale_after_seconds:
+          type: integer
+          minimum: 1
+          description: Age after which a retained usage aggregate must be treated as unavailable.
+    CustomerHubStatus:
+      type: object
+      required:
+        - hub_id
+        - hub_type
+        - label
+        - live_push_enabled
+        - state
+        - account_concurrency
+        - expired_accounts
+        - expiry_override_accounts
+        - non_normal_accounts
+        - temporarily_unavailable_accounts
+        - unknown_expiry_accounts
+        - expiring_within_24_hours
+        - coverage_watermark
+        - coverage_horizon_open_ended
+        - coverage_horizon_unknown
+        - coverage_below_watermark
+        - monitor_interval_seconds
+        - approximate
+        - monitor_group_configured
+      properties:
+        hub_id:
+          type: string
+          description: Opaque saved Hub connection identifier.
+        hub_type:
+          type: string
+          enum: [sub2api, cpa]
+        label:
+          type: string
+          description: Customer-supplied Hub label; no endpoint or credential is returned.
+        live_push_enabled:
+          type: boolean
+          description: Whether this Hub is selected for automatic replenishment push.
+        state:
+          type: string
+          description: Sampling state, including healthy, degraded, stale, pending, disabled, not_configured, or unavailable.
+        observed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp of the capacity sample; omitted when no usable sample exists.
+        schedulable_accounts:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: Normal active accounts that are schedulable, not temporarily blocked, and either unexpired or have no fixed expiry. Explicitly expired manual scheduling overrides are excluded.
+        account_concurrency:
+          type: integer
+          minimum: 1
+          description: Saved per-account concurrency used only for the configured-capacity derivation.
+        configured_capacity:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: schedulable_accounts multiplied by account_concurrency; not live occupied concurrency.
+        expired_accounts:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Expired accounts that Hub automatic expiry handling removes from scheduling.
+        expiry_override_accounts:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Expired accounts still natively schedulable because the Hub manually keeps them enabled; excluded from schedulable_accounts and coverage.
+        non_normal_accounts:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Accounts excluded because they are not active, not schedulable, or do not expose required scheduling fields.
+        temporarily_unavailable_accounts:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Active schedulable accounts currently held by rate-limit, overload, or temporary-unschedulable windows.
+        unknown_expiry_accounts:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Accounts whose expiry cannot be verified. A null expires_at is a known open-ended expiry and is not counted here.
+        expiring_within_24_hours:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Normal schedulable accounts with a known expiry in the next 24 hours.
+        coverage_until_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Exact time the normal schedulable count reaches coverage_watermark, when all required expiry data is precise and finite.
+        coverage_watermark:
+          type: integer
+          minimum: 0
+          description: Organization automatic-replenishment low watermark used for the coverage calculation.
+        coverage_horizon_open_ended:
+          type: boolean
+          description: True when no fixed expiry prevents a finite coverage date from being stated.
+        coverage_horizon_unknown:
+          type: boolean
+          description: True when expiry data, manual expired scheduling overrides, or an approximate sample makes a finite prediction unsafe.
+        coverage_below_watermark:
+          type: boolean
+          description: True when the current normal schedulable count is already at or below coverage_watermark.
+        usage_observed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Time this complete Sub2 forwarding-traffic aggregate was read; omitted when no complete aggregate exists. Clients must treat an aggregate older than usage_stale_after_seconds as unavailable.
+        usage_window_start:
+          type: string
+          format: date-time
+          nullable: true
+          description: Start of the Hub-provided rolling traffic window.
+        usage_window_end:
+          type: string
+          format: date-time
+          nullable: true
+          description: End of the Hub-provided rolling traffic window.
+        usage_request_count:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: Sub2 request_count_total in the saved OpenAI forwarding window, not an OAuth quota metric.
+        usage_token_consumed:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: Sub2 token_consumed in the saved OpenAI forwarding window, not an OAuth balance or exhaustion estimate.
+        monitor_interval_seconds:
+          type: integer
+          minimum: 1
+          description: Saved per-Hub capacity sample interval.
+        approximate:
+          type: boolean
+          description: True when the Hub could only provide an approximate capacity aggregate.
+        error_code:
+          type: string
+          description: Fixed safe error code only; raw upstream errors are not returned.
+        monitor_group_configured:
+          type: boolean
+          description: False when a Sub2 Hub has no previously saved monitor group, so no read-only capacity sample can be scoped safely.
     HubConnectionWrite:
       type: object
       additionalProperties: false

@@ -46,10 +46,11 @@ var requiredSupplyMigrations = []string{
 	"046_agent_uid_site_admin.sql",
 	"047_customer_hub_status.sql",
 	"048_sub2_account_binding.sql",
-		"049_customer_pickup_push_jobs.sql",
-		"050_customer_auto_replenish_triggers.sql",
-		"051_agent_contact_info.sql",
-	}
+	"049_customer_pickup_push_jobs.sql",
+	"050_customer_auto_replenish_triggers.sql",
+	"051_agent_contact_info.sql",
+	"052_customer_hub_capacity_insights.sql",
+}
 
 type RequiredSupplySchemaError struct {
 	Missing          []string
@@ -159,7 +160,7 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		return &RequiredSupplySchemaError{Missing: []string{"migration ledger"}}
 	}
 
-	missing := make([]string, 0, len(requiredSupplyMigrations)+14)
+	missing := make([]string, 0, len(requiredSupplyMigrations)+16)
 	for _, migration := range requiredSupplyMigrations {
 		var applied bool
 		if err := queryer.QueryRow(ctx, `
@@ -304,6 +305,34 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		{
 			label: "customer_hub_status_latest",
 			query: `SELECT to_regclass('customer_hub_status_latest') IS NOT NULL`,
+		},
+		{
+			label: "customer_hub_status_latest capacity insights",
+			query: `SELECT count(*)=17
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_hub_status_latest'
+				  AND column_name IN (
+				    'expired_accounts', 'expiry_override_accounts',
+				    'non_normal_accounts', 'temporarily_unavailable_accounts',
+				    'unknown_expiry_accounts', 'expiring_within_24_hours',
+				    'coverage_until_at', 'coverage_watermark',
+				    'coverage_horizon_open_ended', 'coverage_horizon_unknown',
+				    'coverage_below_watermark', 'usage_checked_at',
+				    'usage_observed_at', 'usage_window_start', 'usage_window_end',
+				    'usage_request_count', 'usage_token_consumed'
+				  )`,
+		},
+		{
+			label: "customer_hub_status_latest capacity insight constraints",
+			query: `SELECT count(*)=3
+				FROM pg_constraint
+				WHERE conrelid='customer_hub_status_latest'::regclass
+				  AND conname IN (
+				    'customer_hub_status_latest_breakdown_nonnegative_check',
+				    'customer_hub_status_latest_coverage_horizon_check',
+				    'customer_hub_status_latest_usage_window_check'
+				  )`,
 		},
 		{
 			label: "agent_rate_change_audits",

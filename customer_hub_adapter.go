@@ -25,11 +25,14 @@ const (
 	sub2GroupsPath            = "/api/v1/admin/groups"
 	sub2HealthPath            = "/api/v1/admin/accounts"
 	sub2ConcurrencyPath       = "/api/v1/admin/ops/concurrency"
+	sub2UsageOverviewPath     = "/api/v1/admin/ops/dashboard/overview"
 	cpaAuthFilesPath          = "/v0/management/auth-files"
 	cpaAuthFilesStatusPath    = "/v0/management/auth-files/status"
 	cpaAuthNamesCacheTTL      = 15 * time.Second
 	customerHubBodyLimit      = int64(8 << 20)
 )
+
+const customerHubUsageWindow = time.Hour
 
 func hubImportHTTPTimeout() time.Duration {
 	return clampDuration(supplyEnvDurationDefault("CODEXFLOW_HUB_IMPORT_HTTP_TIMEOUT", 60*time.Second), 10*time.Second, 3*time.Minute)
@@ -83,11 +86,61 @@ type CustomerHubAdapterConfig struct {
 }
 
 type CustomerHubCapacitySnapshot struct {
-	Available   int       `json:"available"`
-	ObservedAt  time.Time `json:"observed_at"`
-	Status      string    `json:"status"`
-	Note        string    `json:"note"`
-	Approximate bool      `json:"approximate"`
+	// Available mirrors the Hub's native scheduling condition and is used by
+	// replenishment decisions. NormalAvailable is the customer-facing, more
+	// conservative view: it excludes every account whose explicit expiry has
+	// passed, even if the Hub was manually configured to keep it schedulable.
+	Available              int        `json:"available"`
+	NormalAvailable        int        `json:"normal_available"`
+	ExpiredAccounts        int        `json:"expired_accounts"`
+	ExpiryOverrideAccounts int        `json:"expiry_override_accounts"`
+	NonNormalAccounts      int        `json:"non_normal_accounts"`
+	TemporarilyUnavailable int        `json:"temporarily_unavailable_accounts"`
+	UnknownExpiryAccounts  int        `json:"unknown_expiry_accounts"`
+	ExpiringWithin24Hours  int        `json:"expiring_within_24_hours"`
+	NextExpiryAt           *time.Time `json:"next_expiry_at,omitempty"`
+	SupplyUntilAt          *time.Time `json:"supply_until_at,omitempty"`
+	SupplyHorizonOpenEnded bool       `json:"supply_horizon_open_ended"`
+	SupplyHorizonUnknown   bool       `json:"supply_horizon_unknown"`
+	// These fields only exist while a sanitized aggregate is being assembled.
+	// They are never serialized, persisted, or exposed to a customer.
+	NormalExpiryTimes         []time.Time `json:"-"`
+	NonExpiringNormalAccounts int         `json:"-"`
+	ObservedAt                time.Time   `json:"observed_at"`
+	Status                    string      `json:"status"`
+	Note                      string      `json:"note"`
+	Approximate               bool        `json:"approximate"`
+}
+
+// CustomerHubUsageSnapshot is a sanitized aggregate for one saved Sub2
+// monitor group. It intentionally carries no account identifier, endpoint,
+// or OAuth quota information.
+type CustomerHubUsageSnapshot struct {
+	ObservedAt    time.Time
+	WindowStart   time.Time
+	WindowEnd     time.Time
+	RequestCount  int64
+	TokenConsumed int64
+}
+
+type sub2CapacityBreakdown struct {
+	Available                 int
+	NormalAvailable           int
+	ExpiredAccounts           int
+	ExpiryOverrideAccounts    int
+	NonNormalAccounts         int
+	TemporarilyUnavailable    int
+	UnknownExpiryAccounts     int
+	ExpiringWithin24Hours     int
+	Total                     int
+	Pages                     int
+	Exact                     bool
+	NextExpiryAt              *time.Time
+	SupplyUntilAt             *time.Time
+	SupplyHorizonOpenEnded    bool
+	SupplyHorizonUnknown      bool
+	NormalExpiryTimes         []time.Time
+	NonExpiringNormalAccounts int
 }
 
 // CustomerHubConcurrencySnapshot contains a measurement returned by the Hub,
@@ -287,7 +340,11 @@ func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now
 		return CustomerHubCapacitySnapshot{}, errors.New("hub capacity response did not include an explicit total")
 	}
 	return CustomerHubCapacitySnapshot{
-		Available: available, ObservedAt: now.UTC(), Status: "available",
+		Available: available, NormalAvailable: available,
+		// CPA exposes a count but no account-expiry contract. Keep its capacity
+		// usable while refusing to invent a continuous-supply horizon from it.
+		SupplyHorizonUnknown: true,
+		ObservedAt:           now.UTC(), Status: "available",
 		Note: fmt.Sprintf("live %s capacity total=%d (ETA approximation)", adapter.config.HubType, available), Approximate: forecastLead > 0,
 	}, nil
 }
@@ -361,17 +418,90 @@ func parseSub2ConcurrencySnapshot(body []byte) (active, capacity int, ok bool) {
 	return 0, 0, false
 }
 
+// SnapshotUsage reads the Hub's own rolling one-hour aggregate for the saved
+// monitor group. TokenConsumed is traffic metering from Sub2, not an OAuth
+// balance or a promise about the remaining upstream quota.
+func (adapter *CustomerHubHTTPAdapter) SnapshotUsage(ctx context.Context, now time.Time) (CustomerHubUsageSnapshot, error) {
+	if adapter == nil {
+		return CustomerHubUsageSnapshot{}, errors.New("hub adapter is nil")
+	}
+	if adapter.config.HubType != "sub2api" {
+		return CustomerHubUsageSnapshot{}, errors.New("hub usage is unsupported")
+	}
+	if adapter.config.MonitorGroupID <= 0 {
+		return CustomerHubUsageSnapshot{}, errors.New(errSub2MonitorGroupNotReady)
+	}
+	query := url.Values{}
+	query.Set("time_range", "1h")
+	query.Set("platform", "openai")
+	query.Set("group_id", fmt.Sprintf("%d", adapter.config.MonitorGroupID))
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, sub2UsageOverviewPath+"?"+query.Encode(), nil)
+	if err != nil {
+		return CustomerHubUsageSnapshot{}, err
+	}
+	response, body, err := adapter.do(request)
+	if err != nil {
+		return CustomerHubUsageSnapshot{}, err
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return CustomerHubUsageSnapshot{}, fmt.Errorf("hub usage http_%d", response.StatusCode)
+	}
+	return parseSub2UsageOverview(body, now.UTC())
+}
+
+func parseSub2UsageOverview(body []byte, observedAt time.Time) (CustomerHubUsageSnapshot, error) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var decoded map[string]any
+	if err := decoder.Decode(&decoded); err != nil {
+		return CustomerHubUsageSnapshot{}, err
+	}
+	if code, exists := decoded["code"]; exists {
+		value, ok := int64FromAny(code)
+		if !ok || value != 0 {
+			return CustomerHubUsageSnapshot{}, errors.New("hub usage response returned a nonzero code")
+		}
+	}
+	if success, exists := decoded["success"]; exists {
+		value, ok := boolFromAny(success)
+		if !ok || !value {
+			return CustomerHubUsageSnapshot{}, errors.New("hub usage response returned success=false")
+		}
+	}
+	data, ok := decoded["data"].(map[string]any)
+	if !ok {
+		return CustomerHubUsageSnapshot{}, errors.New("hub usage response did not include data")
+	}
+	requests, requestsOK := int64FromAny(data["request_count_total"])
+	tokens, tokensOK := int64FromAny(data["token_consumed"])
+	start := hubExpiryTime(data["start_time"])
+	end := hubExpiryTime(data["end_time"])
+	if !requestsOK || !tokensOK || start == nil || end == nil || !end.After(*start) {
+		return CustomerHubUsageSnapshot{}, errors.New("hub usage response did not include a valid aggregate window")
+	}
+	// The requested interval is one hour. A wildly different server-side
+	// window would make the derived rate misleading, so reject it instead of
+	// silently displaying an arbitrary result.
+	if duration := end.Sub(*start); duration < time.Minute || duration > 2*customerHubUsageWindow {
+		return CustomerHubUsageSnapshot{}, errors.New("hub usage response window is outside the requested range")
+	}
+	return CustomerHubUsageSnapshot{
+		ObservedAt: observedAt.UTC(), WindowStart: start.UTC(), WindowEnd: end.UTC(),
+		RequestCount: requests, TokenConsumed: tokens,
+	}, nil
+}
+
 func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context, now time.Time, forecastLead time.Duration) (CustomerHubCapacitySnapshot, error) {
 	const pageSize = 100
 	monitorGroupID := adapter.config.MonitorGroupID
 	if monitorGroupID <= 0 {
 		return CustomerHubCapacitySnapshot{}, errors.New(errSub2MonitorGroupNotReady)
 	}
-	cutoff := now.UTC().Add(max(forecastLead, 0))
-	available := 0
+	now = now.UTC()
+	cutoff := now.Add(max(forecastLead, 0))
 	total := 0
 	pages := 1
-	approximate := false
+	breakdown := sub2CapacityBreakdown{Exact: true}
 	// Watermark math must count schedulable accounts only. `data.total` includes
 	// 401 / unschedulable seats; substituting it for available prevents refill.
 	for page := 1; page <= pages; page++ {
@@ -387,13 +517,13 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			return CustomerHubCapacitySnapshot{}, fmt.Errorf("hub capacity http_%d", response.StatusCode)
 		}
-		items, pageTotal, pageCount, exact, err := parseSub2CapacityPage(body, cutoff, forecastLead > 0)
+		pageBreakdown, err := parseSub2CapacityBreakdown(body, now, cutoff)
 		if err != nil {
 			return CustomerHubCapacitySnapshot{}, err
 		}
 		if page == 1 {
-			total = pageTotal
-			pages = pageCount
+			total = pageBreakdown.Total
+			pages = pageBreakdown.Pages
 			if pages < 1 {
 				pages = max(1, (total+pageSize-1)/pageSize)
 			}
@@ -401,34 +531,49 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2Capacity(ctx context.Context,
 				return CustomerHubCapacitySnapshot{}, errors.New("hub capacity pagination exceeds safety limit")
 			}
 		}
-		if !exact {
-			approximate = true
-		}
-		available += items
+		mergeSub2CapacityBreakdown(&breakdown, pageBreakdown)
 	}
-	note := fmt.Sprintf("live sub2 monitor_group=%d schedulable=%d total=%d", monitorGroupID, available, total)
+	note := fmt.Sprintf("live sub2 monitor_group=%d schedulable=%d normal=%d total=%d", monitorGroupID, breakdown.Available, breakdown.NormalAvailable, total)
 	if forecastLead > 0 {
 		note += fmt.Sprintf(" expires_after=%s", cutoff.Format(time.RFC3339))
 	}
-	if approximate {
-		note += " (approximate: some schedulable/expiry fields were skipped)"
+	if !breakdown.Exact {
+		note += " (approximate: account schema fields were skipped)"
 	}
 	return CustomerHubCapacitySnapshot{
-		Available: available, ObservedAt: now.UTC(), Status: "available",
-		Note: note, Approximate: approximate,
+		Available: breakdown.Available, NormalAvailable: breakdown.NormalAvailable,
+		ExpiredAccounts: breakdown.ExpiredAccounts, ExpiryOverrideAccounts: breakdown.ExpiryOverrideAccounts,
+		NonNormalAccounts: breakdown.NonNormalAccounts, TemporarilyUnavailable: breakdown.TemporarilyUnavailable,
+		UnknownExpiryAccounts: breakdown.UnknownExpiryAccounts, ExpiringWithin24Hours: breakdown.ExpiringWithin24Hours,
+		NextExpiryAt: breakdown.NextExpiryAt, SupplyUntilAt: breakdown.SupplyUntilAt,
+		SupplyHorizonOpenEnded: breakdown.SupplyHorizonOpenEnded, SupplyHorizonUnknown: breakdown.SupplyHorizonUnknown,
+		NormalExpiryTimes: breakdown.NormalExpiryTimes, NonExpiringNormalAccounts: breakdown.NonExpiringNormalAccounts,
+		ObservedAt: now, Status: "available", Note: note, Approximate: !breakdown.Exact,
 	}, nil
 }
 
-func parseSub2CapacityPage(body []byte, cutoff time.Time, requireExpiry bool) (available, total, pages int, exact bool, err error) {
-	var decoded map[string]any
-	if err = json.Unmarshal(body, &decoded); err != nil {
+// parseSub2CapacityPage remains as a narrow compatibility wrapper for the
+// existing policy tests. New callers need the full breakdown so the customer
+// panel can explain why a visible account was excluded.
+func parseSub2CapacityPage(body []byte, cutoff time.Time, _ bool) (available, total, pages int, exact bool, err error) {
+	breakdown, err := parseSub2CapacityBreakdown(body, cutoff.UTC(), cutoff.UTC())
+	if err != nil {
 		return 0, 0, 0, false, err
+	}
+	return breakdown.Available, breakdown.Total, breakdown.Pages, breakdown.Exact, nil
+}
+
+func parseSub2CapacityBreakdown(body []byte, now, at time.Time) (sub2CapacityBreakdown, error) {
+	var result sub2CapacityBreakdown
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return result, err
 	}
 	data, ok := decoded["data"].(map[string]any)
 	if !ok {
 		data = decoded
 	}
-	total, ok = func() (int, bool) {
+	result.Total, ok = func() (int, bool) {
 		for _, key := range []string{"total", "total_count"} {
 			if count, valid := nonNegativeIntFromAny(data[key]); valid {
 				return count, true
@@ -437,41 +582,157 @@ func parseSub2CapacityPage(body []byte, cutoff time.Time, requireExpiry bool) (a
 		return 0, false
 	}()
 	if !ok {
-		return 0, 0, 0, false, errors.New("sub2 capacity response did not include data.total")
+		return result, errors.New("sub2 capacity response did not include data.total")
 	}
-	pages, _ = nonNegativeIntFromAny(data["pages"])
+	result.Pages, _ = nonNegativeIntFromAny(data["pages"])
+	result.Exact = true
 	items, ok := data["items"].([]any)
 	if !ok {
-		return 0, total, pages, false, nil
+		if result.Total > 0 {
+			result.Exact = false
+		}
+		return result, nil
 	}
-	exact = true
+	now = now.UTC()
+	at = at.UTC()
 	for _, raw := range items {
 		item, ok := raw.(map[string]any)
 		if !ok {
-			exact = false
+			result.Exact = false
+			result.NonNormalAccounts++
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(stringFromAny(item["status"])))
+		if status != "active" {
+			result.NonNormalAccounts++
+			if status == "" {
+				result.Exact = false
+			}
 			continue
 		}
 		schedulable, exists := boolFromAny(item["schedulable"])
 		if !exists {
-			exact = false
+			result.Exact = false
+			result.NonNormalAccounts++
 			continue
 		}
 		if !schedulable {
+			result.NonNormalAccounts++
 			continue
 		}
-		if requireExpiry {
-			expiresAt := hubExpiryTime(item["expires_at"])
-			if expiresAt == nil {
-				exact = false
-				continue
-			}
-			if !expiresAt.After(cutoff) {
-				continue
-			}
+		blocked, blockExact := sub2AccountTemporarilyBlockedAt(item, at)
+		if !blockExact {
+			result.Exact = false
 		}
-		available++
+		if blocked {
+			result.TemporarilyUnavailable++
+			continue
+		}
+		expiryRaw, expiryPresent := item["expires_at"]
+		if !expiryPresent {
+			result.Exact = false
+			result.UnknownExpiryAccounts++
+			result.SupplyHorizonUnknown = true
+			continue
+		}
+		if expiryRaw == nil {
+			result.Available++
+			result.NormalAvailable++
+			result.SupplyHorizonOpenEnded = true
+			result.NonExpiringNormalAccounts++
+			continue
+		}
+		expiresAt := hubExpiryTime(expiryRaw)
+		if expiresAt == nil {
+			result.Exact = false
+			result.UnknownExpiryAccounts++
+			result.SupplyHorizonUnknown = true
+			continue
+		}
+		autoPause, autoPauseKnown := boolFromAny(item["auto_pause_on_expired"])
+		if !autoPauseKnown {
+			// Sub2 defaults this control to true. Fail safely while making the
+			// compatibility uncertainty visible to the caller.
+			autoPause = true
+			result.Exact = false
+		}
+		if !expiresAt.After(at) && autoPause {
+			if !expiresAt.After(now) {
+				result.ExpiredAccounts++
+			}
+			continue
+		}
+
+		// This account meets the Hub's native scheduling condition. The
+		// customer-facing "normal" count deliberately excludes every past
+		// expiry, including an explicit manual scheduling override.
+		result.Available++
+		if !expiresAt.After(now) {
+			result.ExpiryOverrideAccounts++
+			result.SupplyHorizonUnknown = true
+			continue
+		}
+		result.NormalAvailable++
+		result.NormalExpiryTimes = append(result.NormalExpiryTimes, expiresAt.UTC())
+		if expiresAt.Before(now.Add(24*time.Hour)) || expiresAt.Equal(now.Add(24*time.Hour)) {
+			result.ExpiringWithin24Hours++
+		}
+		if result.NextExpiryAt == nil || expiresAt.Before(*result.NextExpiryAt) {
+			value := expiresAt.UTC()
+			result.NextExpiryAt = &value
+		}
+		if result.SupplyUntilAt == nil || expiresAt.After(*result.SupplyUntilAt) {
+			value := expiresAt.UTC()
+			result.SupplyUntilAt = &value
+		}
 	}
-	return available, total, pages, exact, nil
+	return result, nil
+}
+
+func sub2AccountTemporarilyBlockedAt(item map[string]any, at time.Time) (blocked, exact bool) {
+	exact = true
+	for _, key := range []string{"rate_limit_reset_at", "overload_until", "temp_unschedulable_until"} {
+		raw, exists := item[key]
+		if !exists || raw == nil {
+			continue
+		}
+		until := hubExpiryTime(raw)
+		if until == nil {
+			exact = false
+			continue
+		}
+		if until.After(at) {
+			blocked = true
+		}
+	}
+	return blocked, exact
+}
+
+func mergeSub2CapacityBreakdown(target *sub2CapacityBreakdown, page sub2CapacityBreakdown) {
+	if target == nil {
+		return
+	}
+	target.Available += page.Available
+	target.NormalAvailable += page.NormalAvailable
+	target.ExpiredAccounts += page.ExpiredAccounts
+	target.ExpiryOverrideAccounts += page.ExpiryOverrideAccounts
+	target.NonNormalAccounts += page.NonNormalAccounts
+	target.TemporarilyUnavailable += page.TemporarilyUnavailable
+	target.UnknownExpiryAccounts += page.UnknownExpiryAccounts
+	target.ExpiringWithin24Hours += page.ExpiringWithin24Hours
+	target.Exact = target.Exact && page.Exact
+	target.SupplyHorizonOpenEnded = target.SupplyHorizonOpenEnded || page.SupplyHorizonOpenEnded
+	target.SupplyHorizonUnknown = target.SupplyHorizonUnknown || page.SupplyHorizonUnknown
+	target.NormalExpiryTimes = append(target.NormalExpiryTimes, page.NormalExpiryTimes...)
+	target.NonExpiringNormalAccounts += page.NonExpiringNormalAccounts
+	if page.NextExpiryAt != nil && (target.NextExpiryAt == nil || page.NextExpiryAt.Before(*target.NextExpiryAt)) {
+		value := page.NextExpiryAt.UTC()
+		target.NextExpiryAt = &value
+	}
+	if page.SupplyUntilAt != nil && (target.SupplyUntilAt == nil || page.SupplyUntilAt.After(*target.SupplyUntilAt)) {
+		value := page.SupplyUntilAt.UTC()
+		target.SupplyUntilAt = &value
+	}
 }
 
 func boolFromAny(value any) (bool, bool) {

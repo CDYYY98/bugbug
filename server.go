@@ -24,20 +24,23 @@ import (
 var webAssets embed.FS
 
 type Server struct {
-	store               *Store
-	manager             *JobManager
-	mux                 *http.ServeMux
-	auth                *serverBasicAuth
-	customers           *CustomerRepository
-	workerCustomers     *CustomerRepository
-	registrationLimiter *customerRegistrationLimiter
-	apiLimiter          *customerAPILimiter
-	hubStatusLimiter    *customerAPILimiter
-	mailer              *SMTPMailer
-	workerContext       context.Context
-	cancelWorkers       context.CancelFunc
-	workerWait          sync.WaitGroup
-	closeOnce           sync.Once
+	store                   *Store
+	manager                 *JobManager
+	mux                     *http.ServeMux
+	auth                    *serverBasicAuth
+	customers               *CustomerRepository
+	workerCustomers         *CustomerRepository
+	registrationLimiter     *customerRegistrationLimiter
+	apiLimiter              *customerAPILimiter
+	hubStatusLimiter        *customerAPILimiter
+	mailer                  *SMTPMailer
+	workerContext           context.Context
+	cancelWorkers           context.CancelFunc
+	workerWait              sync.WaitGroup
+	closeOnce               sync.Once
+	arrivalMailMu           sync.Mutex
+	arrivalMailBackoffUntil time.Time
+	arrivalMailBackoffLevel int
 }
 
 type requestConfigPatch struct {

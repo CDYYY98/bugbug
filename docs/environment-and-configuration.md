@@ -32,6 +32,8 @@
 | `CODEXFLOW_HUB_ALLOW_INSECURE` | 否 | 空 | `1`/`true`/`yes`/`on` 时允许内网/回环 Hub；公网 `http://` 与 `https://` 均已允许，不再强制 HTTPS |
 | `CODEXFLOW_TEST_DATABASE_URL` | 仅测试 | 无 | 集成测试；生产勿设 |
 | `CODEXFLOW_SMTP_ENABLED` | 邮箱 OTP/到货信 | 空 | `1` 启用发信 |
+| `CODEXFLOW_ARRIVAL_MAIL_ENABLED` | 到货信工人 | 空 | 默认开；`0` 只停到货信，不影响 OTP |
+| `CODEXFLOW_ARRIVAL_MAIL_INTERVAL_MIN` | 到货信按人合并 | `30` | 同一邮箱最少间隔分钟；只在订单 `completed` 后发，部分到货不发 |
 | `CODEXFLOW_SMTP_HOST` | SMTP | 空 | 如 `smtp.resend.com` |
 | `CODEXFLOW_SMTP_PORT` | SMTP | `465` | 端口 |
 | `CODEXFLOW_SMTP_USERNAME` | SMTP | 空 | 如 `resend` |

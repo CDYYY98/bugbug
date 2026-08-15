@@ -2322,7 +2322,7 @@ func (repository *CustomerRepository) setAutoReplenishPolicyStatusForHubLiveStat
 
 func hubRunningLeaseTimeout() time.Duration {
 	return clampDuration(
-		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 2*time.Minute),
+		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 10*time.Minute),
 		30*time.Second,
 		30*time.Minute,
 	)

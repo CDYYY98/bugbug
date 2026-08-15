@@ -313,6 +313,20 @@ func TestAutoReplenishWorkerLeaseDefaultsAllowLongPush(t *testing.T) {
 	}
 }
 
+func TestHubRunningLeaseTimeoutDefaultAllowsLongSub2AndCPAImport(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_RUNNING_TIMEOUT", "")
+	if got := hubRunningLeaseTimeout(); got != 10*time.Minute {
+		t.Fatalf("hub running timeout = %s, want 10m so Sub2/CPA imports are not swept mid-POST", got)
+	}
+	if got := pickupPushRunningTimeout(); got != 10*time.Minute {
+		t.Fatalf("pickup push running timeout = %s, want the same 10m default", got)
+	}
+	t.Setenv("CODEXFLOW_HUB_RUNNING_TIMEOUT", "5m")
+	if got := hubRunningLeaseTimeout(); got != 5*time.Minute {
+		t.Fatalf("hub running timeout override = %s, want 5m", got)
+	}
+}
+
 func TestAutoReplenishAfterPushOutcomeKeepsPartialOpen(t *testing.T) {
 	if finish, state := autoReplenishAfterPushOutcome(CustomerPickupOrder{State: "partial", DeliveredQuantity: 10, OutstandingQuantity: 90}); finish || state != "" {
 		t.Fatalf("partial after push = finish=%v state=%q, want keep open", finish, state)

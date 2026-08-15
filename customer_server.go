@@ -355,7 +355,7 @@ func (s *Server) customerPushPickupOrder(w http.ResponseWriter, r *http.Request)
 		writeError(w, errors.New("请选择要推送的 Hub"), http.StatusBadRequest)
 		return
 	}
-	result, err := s.customers.PushPickupOrderToHub(r.Context(), principal, r.PathValue("id"), request.HubID, time.Now(), nil)
+	result, err := s.customers.EnqueuePickupPushJob(r.Context(), principal, r.PathValue("id"), request.HubID, "manual", time.Now())
 	if errors.Is(err, ErrPickupNotFound) || errors.Is(err, ErrHubNotFound) {
 		writeError(w, errors.New("订单或 Hub 不存在"), http.StatusNotFound)
 		return
@@ -368,15 +368,19 @@ func (s *Server) customerPushPickupOrder(w http.ResponseWriter, r *http.Request)
 		writeError(w, errors.New("服务器尚未启用 Hub 出站推送"), http.StatusServiceUnavailable)
 		return
 	}
+	if errors.Is(err, ErrCustomerHubAuth) {
+		writeError(w, errors.New("Hub 密钥或账密无效"), http.StatusBadRequest)
+		return
+	}
 	if errors.Is(err, ErrPickupPushUnsupported) || errors.Is(err, ErrCustomerHub) || errors.Is(err, ErrPickupArtifact) {
 		writeError(w, errors.New("该订单或 Hub 不支持 Sub2/CPA 推送"), http.StatusBadRequest)
 		return
 	}
 	if err != nil {
-		writeError(w, errors.New("推送入池暂时失败"), http.StatusBadGateway)
+		writeError(w, errors.New("推送入队暂时失败"), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, result, http.StatusOK)
+	writeJSON(w, result, http.StatusAccepted)
 }
 
 func (s *Server) customerListOrders(w http.ResponseWriter, r *http.Request) {

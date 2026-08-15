@@ -11,8 +11,8 @@ import (
 
 func TestHubPushClaimLimitDefaultsToWaveSize(t *testing.T) {
 	t.Setenv("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", "")
-	if got := hubPushClaimLimit(); got != 40 {
-		t.Fatalf("claim limit = %d, want 40", got)
+	if got := hubPushClaimLimit(); got != 100 {
+		t.Fatalf("claim limit = %d, want 100", got)
 	}
 	t.Setenv("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", "0")
 	if got := hubPushClaimLimit(); got != 0 {

@@ -183,10 +183,15 @@ func TestCustomerPortalShowsPerHubPushAndAftercareStatus(t *testing.T) {
 		`已跳过`,
 		`暂无已配置密钥的 Sub2/CPA Hub`,
 		`/api/customer/pickup/orders/${encodeURIComponent(id)}`,
+		`已接受推送，后台导入中`,
+		`function sanitizeGatewayError`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("customer order status UI missing %q", fragment)
 		}
+	}
+	if !strings.Contains(page, "code===502||code===503||code===504") {
+		t.Fatal("sanitizeGatewayError must only rewrite 502/503/504, not 400 Hub auth errors")
 	}
 	for _, stale := range []string{
 		`order.source==='auto_replenish'`,

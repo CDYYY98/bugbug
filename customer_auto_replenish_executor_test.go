@@ -255,8 +255,25 @@ func TestAutoReplenishPersistContextSurvivesCancel(t *testing.T) {
 	}
 }
 
+func TestAutoReplenishPushingEnqueuesInsteadOfCallingHub(t *testing.T) {
+	payload, err := os.ReadFile("customer_auto_replenish_executor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(payload)
+	if !strings.Contains(text, `EnqueuePickupPushJob(ctx, run.Principal, run.PickupOrderID, run.HubID, "auto_replenish", now)`) {
+		t.Fatal("AR pushing must enqueue a pickup push job")
+	}
+	if strings.Contains(text, "PushPickupOrderToHub(") {
+		t.Fatal("AR tick must not call Hub import inline")
+	}
+	if !strings.Contains(text, "if client != nil") || !strings.Contains(text, "ProcessPickupPushRound") {
+		t.Fatal("production AR worker must leave queue drain to the pickup-push worker")
+	}
+}
+
 func TestAutoReplenishCaughtUpSkipsHeavyPush(t *testing.T) {
-	// Decision matrix used by pushing/retryable/blocked_hub before PushPickupOrderToHub.
+	// Decision matrix used by pushing/retryable/blocked_hub before enqueue.
 	cases := []struct {
 		name    string
 		pending int
@@ -310,6 +327,20 @@ func TestAutoReplenishWorkerLeaseDefaultsAllowLongPush(t *testing.T) {
 	t.Setenv("CODEXFLOW_AR_WORKER_LEASE", "45s")
 	if got := autoReplenishWorkerLease(); got != 45*time.Second {
 		t.Fatalf("lease override = %s, want 45s", got)
+	}
+}
+
+func TestHubRunningLeaseTimeoutDefaultAllowsLongSub2AndCPAImport(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_RUNNING_TIMEOUT", "")
+	if got := hubRunningLeaseTimeout(); got != 10*time.Minute {
+		t.Fatalf("hub running timeout = %s, want 10m so Sub2/CPA imports are not swept mid-POST", got)
+	}
+	if got := pickupPushRunningTimeout(); got != 10*time.Minute {
+		t.Fatalf("pickup push running timeout = %s, want the same 10m default", got)
+	}
+	t.Setenv("CODEXFLOW_HUB_RUNNING_TIMEOUT", "5m")
+	if got := hubRunningLeaseTimeout(); got != 5*time.Minute {
+		t.Fatalf("hub running timeout override = %s, want 5m", got)
 	}
 }
 

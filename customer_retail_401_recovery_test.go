@@ -348,8 +348,9 @@ func TestRetail401A52WarrantyWrapperStillPerItem(t *testing.T) {
 	if !strings.Contains(source, "refreshIdentitySessionCredential") {
 		t.Fatal("A52 warranty must call the shared identity refresh")
 	}
-	if !strings.Contains(source, "attachCredentialRecoveryTargetForDeliveryItemTx") {
-		t.Fatal("A52 warranty must still attach recoveries per delivery item")
+	if !strings.Contains(source, "attachCredentialRecoveryTargetsForIdentityTx") &&
+		!strings.Contains(source, "attachCredentialRecoveryTargetForDeliveryItemTx") {
+		t.Fatal("A52 warranty refresh must still attach recoveries")
 	}
 	if !strings.Contains(source, "context.WithoutCancel") {
 		t.Fatal("A52 identity refresh must detach OAuth/commit from worker cancellation")

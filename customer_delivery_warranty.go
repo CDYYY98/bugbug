@@ -411,28 +411,6 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 	if err != nil {
 		return result, err
 	}
-	// Rotation is already durable. Attach/verify must not fail the refresh
-	// (that would retry OAuth and burn the new refresh_token), but they still
-	// have to run so the customer can claim before Hub apply succeeds.
-	tx, err := repository.database.pool.Begin(ctx)
-	if err != nil {
-		return result, nil
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-	if result.TargetRevisionID != "" && !strings.EqualFold(result.SourceFingerprint, result.TargetFingerprint) {
-		if err := attachCredentialRecoveryTargetForDeliveryItemTx(
-			ctx, tx, warranty.DeliveryItemID, result.SourceFingerprint,
-			result.TargetRevisionID, result.TargetFingerprint, now,
-		); err != nil {
-			return result, nil
-		}
-	}
-	if err := verifyCredentialRecoveryForDeliveryItemTx(
-		ctx, tx, warranty.DeliveryItemID, result.TargetFingerprint, now,
-	); err != nil {
-		return result, nil
-	}
-	_ = tx.Commit(ctx)
 	return result, nil
 }
 
@@ -598,6 +576,15 @@ func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx conte
 		WHERE id=$1`,
 		result.IdentityID, result.TargetFingerprint, nextSecretRef, now.UTC()); err != nil {
 		return result, err
+	}
+	// Attach while the mutation lock is still held so concurrent Hub warranty
+	// workers cannot invert lock order with a second recovery transaction.
+	if result.TargetRevisionID != "" && !strings.EqualFold(activeFingerprint, result.TargetFingerprint) {
+		_ = attachCredentialRecoveryTargetsForIdentityTx(
+			commitCtx, tx, result.IdentityID, activeFingerprint,
+			result.TargetRevisionID, result.TargetFingerprint, now,
+		)
+		_ = verifyCredentialRecoveriesForIdentityTx(commitCtx, tx, result.IdentityID, result.TargetFingerprint, now)
 	}
 	if err := tx.Commit(commitCtx); err != nil {
 		return result, err

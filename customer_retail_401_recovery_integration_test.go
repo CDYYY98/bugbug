@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,8 +80,10 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 	go func() {
 		select {
 		case <-done:
-		case <-time.After(3 * time.Minute):
-			panic("retail 401 test hung: " + t.Name())
+		case <-time.After(70 * time.Second):
+			buf := make([]byte, 1<<20)
+			n := runtime.Stack(buf, true)
+			panic("retail 401 test hung: " + t.Name() + "\n" + string(buf[:n]))
 		}
 	}()
 	t.Setenv("CODEXFLOW_RETAIL_401_RECOVERY", "1")

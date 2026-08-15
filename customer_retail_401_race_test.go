@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -352,7 +353,9 @@ func TestRetail401RaceMatrix(t *testing.T) {
 }
 
 func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
+	log.Printf("retail401 C04 setup start")
 	database, store, repository, ctx := openRetail401Repo(t)
+	log.Printf("retail401 C04 repo open")
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	accessA := supplyUploadTestJWT(t, map[string]any{
 		"email": "race-a@example.test", "exp": now.Add(time.Hour).Unix(),
@@ -365,7 +368,9 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	fpA := supplyCredentialFingerprint(accessA, "rt", "id")
 	fpB := supplyCredentialFingerprint(accessB, "rt", "id")
 	principalA, orderA := seedRetail401DeliveredOrder(t, ctx, database, store, repository, "retail-c04a", "workspace-retail-c04a", "race-a@example.test", accessA, "rt", "id", fpA, now)
+	log.Printf("retail401 C04 seeded A")
 	principalB, _ := seedRetail401DeliveredOrder(t, ctx, database, store, repository, "retail-c04b", "workspace-retail-c04b", "race-b@example.test", accessB, "rt", "id", fpB, now)
+	log.Printf("retail401 C04 seeded B")
 	idA := retail401IdentityID(t, ctx, database, "workspace-retail-c04a")
 	idB := retail401IdentityID(t, ctx, database, "workspace-retail-c04b")
 	newA := supplyUploadTestJWT(t, map[string]any{
@@ -384,6 +389,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 	refresher := NewCodexRefreshClient(refreshClient, server.URL+"/oauth/token")
 
 	t.Run("C04_parallel_refresh_different_locks", func(t *testing.T) {
+		log.Printf("retail401 C04 refresh start")
 		refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		var wait sync.WaitGroup
@@ -409,6 +415,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 			}
 		}()
 		wait.Wait()
+		log.Printf("retail401 C04 refresh done failed=%d", failed.Load())
 		if failed.Load() != 0 {
 			t.Fatal("C04 parallel refresh failed")
 		}
@@ -487,7 +494,9 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		if len(page.Recoveries) == 0 {
 			t.Fatal("C22 expected repairing recovery")
 		}
-		_, err = repository.ClaimCredentialRecovery(ctx, principalB, page.Recoveries[0].RecoveryID, "rct_not-a-real-ticket-value-xxxxxxxx", "idem-c22-xxxx", now.Add(4*time.Second))
+		claimCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		_, err = repository.ClaimCredentialRecovery(claimCtx, principalB, page.Recoveries[0].RecoveryID, "rct_not-a-real-ticket-value-xxxxxxxx", "idem-c22-xxxx", now.Add(4*time.Second))
 		if err == nil {
 			t.Fatal("C22 claim of repairing recovery should fail")
 		}

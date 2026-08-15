@@ -697,12 +697,19 @@ func TestScheduleDeadlineDetachedSettingsCASDoesNotRewriteRolledCycle(t *testing
 
 func readScheduleClock(t *testing.T, database *SupplyPostgres, organizationID string) (cycle time.Time, remaining int, next time.Time, exec *time.Time, order string) {
 	t.Helper()
-	cycle, remaining, next, _ = readScheduleDeadlineState(t, database, organizationID)
+	var cyclePtr, nextPtr *time.Time
 	if err := database.pool.QueryRow(context.Background(), `
-		SELECT last_execution_at, COALESCE(last_order_public_id, '')
+		SELECT schedule_cycle_started_at, COALESCE(schedule_remaining_quantity, 0),
+		       next_schedule_at, last_execution_at, COALESCE(last_order_public_id, '')
 		FROM customer_auto_replenish_settings
-		WHERE organization_id=$1`, organizationID).Scan(&exec, &order); err != nil {
+		WHERE organization_id=$1`, organizationID).Scan(&cyclePtr, &remaining, &nextPtr, &exec, &order); err != nil {
 		t.Fatal(err)
+	}
+	if cyclePtr != nil {
+		cycle = cyclePtr.UTC()
+	}
+	if nextPtr != nil {
+		next = nextPtr.UTC()
 	}
 	return cycle, remaining, next, exec, order
 }

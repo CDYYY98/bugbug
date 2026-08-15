@@ -187,6 +187,82 @@ func TestCustomerServerPostgresRegistrationLifecycle(t *testing.T) {
 	}
 }
 
+func TestCustomerServerPostgresRegistrationWithoutEmailOTP(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	defer resetCustomerTestData(t, database)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	invite, err := NewCustomerRepository(database).CreatePlatformInviteCode(
+		ctx, AdminActor{Username: "registration-admin", Role: adminRoleAdmin}, 1.0, now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openTestStore(t)
+	defer store.Close()
+	t.Setenv("CODEXFLOW_ADMIN_USERNAME", "")
+	t.Setenv("CODEXFLOW_ADMIN_PASSWORD_HASH", "")
+	t.Setenv("CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP", "0")
+	t.Setenv("CODEXFLOW_SMTP_ENABLED", "1")
+	t.Setenv("CODEXFLOW_SMTP_HOST", "127.0.0.1")
+	t.Setenv("CODEXFLOW_SMTP_FROM", "noreply@example.test")
+	server, err := NewServer(store, database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	sendCode := httptest.NewRequest(http.MethodPost, "/api/customer/auth/send-verify-code", bytes.NewReader([]byte(`{"email":"no-otp-owner@example.test","scene":"register"}`)))
+	sendCode.Header.Set("Content-Type", "application/json")
+	sendCodeResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(sendCodeResponse, sendCode)
+	if sendCodeResponse.Code != http.StatusOK {
+		t.Fatalf("send registration code while OTP disabled = %d %s", sendCodeResponse.Code, sendCodeResponse.Body.String())
+	}
+	if email, code := server.customers.DevLastEmailOTP(); email != "" || code != "" {
+		t.Fatalf("disabled register OTP still captured email=%q code=%q", email, code)
+	}
+
+	body, err := json.Marshal(map[string]string{
+		"username":              "no-otp-owner",
+		"email":                 "no-otp-owner@example.test",
+		"password":              "correct-horse-battery-staple",
+		"password_confirmation": "correct-horse-battery-staple",
+		"invite_code":           invite.Code,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	register := httptest.NewRequest(http.MethodPost, "/api/customer/register", bytes.NewReader(body))
+	register.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, register)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("registration without OTP = %d %s", response.Code, response.Body.String())
+	}
+
+	loginBody := []byte(`{"account":"no-otp-owner","password":"correct-horse-battery-staple"}`)
+	login := httptest.NewRequest(http.MethodPost, "/api/customer/login", bytes.NewReader(loginBody))
+	login.Header.Set("Content-Type", "application/json")
+	loginResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(loginResponse, login)
+	if loginResponse.Code != http.StatusOK {
+		t.Fatalf("login after OTP-skipped registration = %d %s", loginResponse.Code, loginResponse.Body.String())
+	}
+}
+
 func TestCustomerServerPostgresPasswordResetLifecycle(t *testing.T) {
 	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {

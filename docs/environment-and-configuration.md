@@ -46,6 +46,7 @@
 | `CODEXFLOW_EMAIL_OTP_LENGTH` | OTP | `6` | 验证码长度 |
 | `CODEXFLOW_EMAIL_OTP_DEV_CAPTURE` | 仅开发 | 空 | `1` 时 OTP 可本地捕获（无 SMTP） |
 | `CODEXFLOW_EMAIL_OTP_PEPPER` | 生产 OTP | 建议 | HMAC pepper；缺省回落 `CODEXFLOW_MASTER_KEY`；SMTP 启用时二者必有其一 |
+| `CODEXFLOW_CUSTOMER_REGISTER_EMAIL_OTP` | 注册 OTP | `1`（缺省开启） | `0`/`false` 时注册不发、不校验邮箱验证码；找回密码仍要验证码。关闭时注册仍写入 `email_verified_at`，否则无法登录 |
 | `CODEXFLOW_TRUST_PROXY` | 反代 | 空 | `1` 时才信任 `X-Real-IP` 做限流 |
 
 \* 多实例必须显式同一 `CODEXFLOW_MASTER_KEY`。

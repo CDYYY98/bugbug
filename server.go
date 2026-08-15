@@ -353,9 +353,10 @@ func (s *Server) writeTemplate(w http.ResponseWriter, filename string) {
 }
 
 func (s *Server) publicStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, map[string]string{
-		"status":  "online",
-		"message": "公开交付入口在线；加密存储链路已完成验证。",
+	writeJSON(w, map[string]any{
+		"status":                      "online",
+		"message":                     "公开交付入口在线；加密存储链路已完成验证。",
+		"register_email_otp_required": customerRegisterEmailOTPRequired(),
 	}, http.StatusOK)
 }
 

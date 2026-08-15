@@ -59,6 +59,7 @@ func envBoolDefault(key string, fallback bool) bool {
 
 type SMTPMailer struct {
 	config SMTPMailerConfig
+	sendFn func(to, subject, plainBody string) error
 }
 
 func NewSMTPMailerFromEnv() *SMTPMailer {
@@ -76,6 +77,9 @@ func (mailer *SMTPMailer) Send(to, subject, plainBody string) error {
 	to = strings.TrimSpace(to)
 	if to == "" {
 		return fmt.Errorf("smtp recipient is required")
+	}
+	if mailer.sendFn != nil {
+		return mailer.sendFn(to, subject, plainBody)
 	}
 	fromHeader := mailer.config.From
 	if mailer.config.FromName != "" {

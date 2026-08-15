@@ -1,0 +1,24 @@
+---
+description: 手动插单/新鲜预定不得写入自动间隔时钟
+alwaysApply: true
+---
+
+# 手动/预定与自动间隔隔离
+
+两条链路只共用货架库存，不共用间隔账本。
+
+- **自动间隔**：只从自动车开车时刻记硬时钟。到点没买完就取消剩余、释放、开下一班固定数量。
+- **手动插单**（选档立即提货，`source=manual` + 档位）：加塞买货，不创建自动 run，不记间隔。
+- **新鲜预定**（`source=manual`、无档位）：手动排队，不记间隔。
+
+禁止用手单/预定时间当间隔锚点，禁止把手单写进最近自动订单/最近执行，禁止预定 catch-up 去顶 `schedule_remaining`。
+
+这些字段只允许自动任务写（`customer_auto_replenish_executor.go` 的 release / claim / complete）：
+
+- `next_schedule_at`
+- `schedule_cycle_started_at`
+- `schedule_remaining_quantity`
+- `last_execution_at`
+- `last_order_public_id`
+
+售后把已取消的**自动车**推送加回同一班 remaining 时，必须 `JOIN customer_auto_replenish_runs`，不得按手动单回写。

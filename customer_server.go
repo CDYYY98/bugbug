@@ -226,6 +226,8 @@ func (s *Server) customerCreatePickupOrder(w http.ResponseWriter, r *http.Reques
 		Source:            pickupSourceManual,
 		ImmediateSlotBuy:  request.ExpiryBucketStart != nil && !request.ExpiryBucketStart.IsZero(),
 	}
+	// Customer HTTP pickup is always manual slot-buy or fresh reserve.
+	// It must not write the auto-replenish hard-clock interval.
 	order, err := s.customers.CreatePickupOrderEx(r.Context(), principal, input, time.Now())
 	if errors.Is(err, ErrPickupBalance) {
 		writeError(w, errors.New("可用余额不足"), http.StatusPaymentRequired)

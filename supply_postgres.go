@@ -49,7 +49,9 @@ var requiredSupplyMigrations = []string{
 	"049_customer_pickup_push_jobs.sql",
 	"050_customer_auto_replenish_triggers.sql",
 	"051_agent_contact_info.sql",
-	"052_customer_hub_capacity_insights.sql",
+	"052_agent_announcement.sql",
+	"053_retail_401_recovery_probe.sql",
+	"054_customer_hub_capacity_insights.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -517,6 +519,26 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				WHERE table_schema=current_schema()
 				  AND table_name='customer_organizations' AND column_name='contact_info'
 			)`,
+		},
+		{
+			label: "customer_organizations.announcement",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_organizations' AND column_name='announcement'
+			)`,
+		},
+		{
+			label: "customer_retail_401_probes",
+			query: `SELECT to_regclass('customer_retail_401_probes') IS NOT NULL`,
+		},
+		{
+			label: "customer_retail_401_probes due index",
+			query: `SELECT to_regclass('customer_retail_401_probes_due_idx') IS NOT NULL`,
+		},
+		{
+			label: "customer_retail_401_probes lease index",
+			query: `SELECT to_regclass('customer_retail_401_probes_lease_idx') IS NOT NULL`,
 		},
 	}
 	for _, check := range checks {

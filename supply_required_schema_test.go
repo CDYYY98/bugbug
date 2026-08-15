@@ -105,8 +105,55 @@ func TestAgentContactInfoMigrationContract(t *testing.T) {
 	}
 }
 
+func TestAgentAnnouncementMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/052_agent_announcement.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"ADD COLUMN IF NOT EXISTS announcement TEXT NOT NULL DEFAULT ''",
+		"customer_organizations_announcement_len",
+		"char_length(announcement) <= 2000",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 052 missing %q", required)
+		}
+	}
+}
+
+func TestRetail401RecoveryProbeMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/053_retail_401_recovery_probe.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"CREATE TABLE IF NOT EXISTS customer_retail_401_probes",
+		"'idle', 'suspected_401', 'repairing', 'healthy', 'manual_review'",
+		"consecutive_unauthorized",
+		"repair_count",
+		"next_probe_at",
+		"lease_until",
+		"lease_token",
+		"last_http_status",
+		"last_error",
+		"customer_retail_401_probes_due_idx",
+		"customer_retail_401_probes_lease_idx",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 053 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"access_token", "refresh_token", "id_token"} {
+		if strings.Contains(source, forbidden) {
+			t.Fatalf("migration 053 must not persist %q", forbidden)
+		}
+	}
+}
+
 func TestCustomerHubCapacityInsightsMigrationContract(t *testing.T) {
-	payload, err := os.ReadFile("migrations/052_customer_hub_capacity_insights.sql")
+	payload, err := os.ReadFile("migrations/054_customer_hub_capacity_insights.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +181,7 @@ func TestCustomerHubCapacityInsightsMigrationContract(t *testing.T) {
 		"customer_hub_status_latest_usage_window_check",
 	} {
 		if !strings.Contains(source, required) {
-			t.Fatalf("migration 052 missing %q", required)
+			t.Fatalf("migration 054 missing %q", required)
 		}
 	}
 	for _, forbidden := range []string{
@@ -146,7 +193,7 @@ func TestCustomerHubCapacityInsightsMigrationContract(t *testing.T) {
 		"monitor_group_id",
 	} {
 		if strings.Contains(source, forbidden) {
-			t.Fatalf("migration 052 must not persist %q", forbidden)
+			t.Fatalf("migration 054 must not persist %q", forbidden)
 		}
 	}
 }
@@ -177,7 +224,9 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"049_customer_pickup_push_jobs.sql",
 		"050_customer_auto_replenish_triggers.sql",
 		"051_agent_contact_info.sql",
-		"052_customer_hub_capacity_insights.sql",
+		"052_agent_announcement.sql",
+		"053_retail_401_recovery_probe.sql",
+		"054_customer_hub_capacity_insights.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)

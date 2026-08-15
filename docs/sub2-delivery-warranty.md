@@ -9,7 +9,7 @@
 - 服务进程显式启用 `CODEXFLOW_DELIVERY_WARRANTY_ENABLED=1`；该独立开关默认关闭，且不复用 `CODEXFLOW_HUB_LIVE_PUSH`；
 - 原交付账号仍未超过 `supply_units.expires_at`。
 
-客户只下载 JSON 后导入到未受平台管理的本地程序时，平台无法轮询其状态，不会触发自动修复。
+客户只下载 JSON 后导入到未受平台管理的本地程序时，**不走本 worker**。无成功 Hub `import` 的散户已交付号由独立开关 `CODEXFLOW_RETAIL_401_RECOVERY` 覆盖，见 [`retail-401-recovery-plan.md`](retail-401-recovery-plan.md)。
 
 ## 检测与修复
 

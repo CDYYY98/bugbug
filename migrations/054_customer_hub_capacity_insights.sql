@@ -1,4 +1,4 @@
--- Customer-safe Hub capacity and traffic aggregates.
+-- Migration 054: customer-safe Hub capacity and traffic aggregates.
 --
 -- These are aggregates only: do not retain Hub URLs, monitor group IDs,
 -- account identifiers, raw account expiry records, raw errors, credentials,

@@ -287,6 +287,7 @@ charged_fen + released_fen = quoted_total_fen
 
 | 方法 | 路径 | 成功 | 说明 |
 |---|---|---|---|
+| `POST` | `/api/customer/pickup/orders/{order_id}/aftercare/refresh` | `200` | 浏览器会话即可。只探本单无成功 Hub import 的已交付未过期号；连续两次 401 才换票。关开关返回 `retail_401_recovery_disabled`；组限流 30s 返回 `429`；换票进行中 `retail_401_repair_in_progress`；整单已过期 `retail_401_order_expired` |
 | `GET` | `/api/customer/recoveries?state=&before_id=&limit=` | `200` | 轮询本组织修复记录；`limit` 为 1–100，默认 50 |
 | `POST` | `/api/customer/recoveries/{id}/claim` | `200` | 必须带 `X-Recovery-Ticket` 与 `Idempotency-Key`；返回只含一个账号的标准 Sub2 JSON |
 

@@ -26,6 +26,8 @@
 | `CODEXFLOW_ARTIFACT_KEY_ID` | R2 加解密 | 无 | 密钥版本 id |
 | `CODEXFLOW_ARTIFACT_KEY` | R2 加解密 | 无 | 32-byte key 的 base64/编码材料 |
 | `CODEXFLOW_HUB_LIVE_PUSH` | 客户 Hub 外部写入 | 空（关闭） | 仅值为 `1` 时允许真实 Hub validate/import/propagate；还需客户 Hub 自身 `live_push_enabled=true` |
+| `CODEXFLOW_RETAIL_401_RECOVERY` | 散户已交付 401 巡检 | 空（关闭） | 仅值为 `1` 时启动散户 chatgpt.com probe + 换票 worker，并允许订单「检查 401」；与 `CODEXFLOW_DELIVERY_WARRANTY_ENABLED` 独立 |
+| `CODEXFLOW_CHATGPT_BASE_URL` | 散户/运营扫号 probe | `https://chatgpt.com` | `probeCentralSupplyAccount` 目标；测试可指向 `httptest` |
 | `CODEXFLOW_HUB_LIVE_READ` | 客户 Hub 状态采样 | 跟随 `CODEXFLOW_HUB_LIVE_PUSH` | `1` 强制启用、`0` 强制关闭；未设置时，实时推送已开启则自动进行只读容量采样 |
 | `CODEXFLOW_HUB_ALLOW_INSECURE` | 否 | 空 | `1`/`true`/`yes`/`on` 时允许内网/回环 Hub；公网 `http://` 与 `https://` 均已允许，不再强制 HTTPS |
 | `CODEXFLOW_TEST_DATABASE_URL` | 仅测试 | 无 | 集成测试；生产勿设 |
@@ -160,7 +162,7 @@ go run . -host 127.0.0.1 -port 8000
 
 ### 5.2 正式 Hub 状态读取
 
-客户控制台的 Hub 监控读取的是已绑定 Hub 的**正式在线采样**，不是本机文件快照。先确保数据库已应用 Hub 状态迁移（至少包含 `047_customer_hub_status.sql` 与 `052_customer_hub_capacity_insights.sql`）。若已设置 `CODEXFLOW_HUB_LIVE_PUSH=1`，状态读取会自动启用；只想读取而不启用推送时，显式设置：
+客户控制台的 Hub 监控读取的是已绑定 Hub 的**正式在线采样**，不是本机文件快照。先确保数据库已应用 Hub 状态迁移（至少包含 `047_customer_hub_status.sql` 与 `054_customer_hub_capacity_insights.sql`）。若已设置 `CODEXFLOW_HUB_LIVE_PUSH=1`，状态读取会自动启用；只想读取而不启用推送时，显式设置：
 
 ```text
 CODEXFLOW_HUB_LIVE_READ=1

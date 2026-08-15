@@ -16,6 +16,7 @@ func registerAgentRoutes(server *Server, publicMux, adminMux *http.ServeMux) {
 	publicMux.HandleFunc("POST /api/customer/agent/reset-password", server.customerAgentResetPassword)
 	publicMux.HandleFunc("POST /api/customer/agent/invite", server.customerAgentInvite)
 	publicMux.HandleFunc("POST /api/customer/agent/contact", server.customerAgentContact)
+	publicMux.HandleFunc("POST /api/customer/agent/announcement", server.customerAgentAnnouncement)
 	publicMux.HandleFunc("GET /api/customer/agent/tiers", server.customerAgentTiers)
 	publicMux.HandleFunc("POST /api/customer/agent/cdk/mint", server.customerAgentCDKMint)
 	publicMux.HandleFunc("GET /api/customer/agent/cdk/batches", server.customerAgentCDKBatches)

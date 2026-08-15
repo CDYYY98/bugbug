@@ -215,11 +215,13 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 			CASE WHEN org.invite_code_active THEN org.invite_default_rate::float8 ELSE NULL END,
 			parent.display_name,
 			COALESCE(org.contact_info, ''),
-			COALESCE(parent.contact_info, '')
+			COALESCE(parent.contact_info, ''),
+			COALESCE(org.announcement, ''),
+			COALESCE(parent.announcement, '')
 		FROM customer_organizations org
 		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
 		WHERE org.id=$1`, organizationID).Scan(
-		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate, &parentAgentName, &meta.ContactInfo, &meta.ParentContactInfo)
+		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate, &parentAgentName, &meta.ContactInfo, &meta.ParentContactInfo, &meta.Announcement, &meta.ParentAnnouncement)
 	if err != nil {
 		return AgentOrganizationPortalMeta{}, err
 	}
@@ -636,6 +638,30 @@ func (repository *CustomerRepository) SetOwnContactInfo(ctx context.Context, pri
 		return "", ErrAgentForbidden
 	}
 	return contact, nil
+}
+
+func (repository *CustomerRepository) SetOwnAnnouncement(ctx context.Context, principal CustomerPrincipal, raw string, now time.Time) (string, error) {
+	if !agentSystemEnabled() {
+		return "", ErrAgentDisabled
+	}
+	if repository == nil || repository.database == nil || repository.database.pool == nil || strings.TrimSpace(principal.OrganizationID) == "" {
+		return "", errors.New("customer repository is not initialized")
+	}
+	announcement, err := normalizeAgentContactInfo(raw)
+	if err != nil {
+		return "", err
+	}
+	tag, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_organizations
+		SET announcement=$2, updated_at=$3
+		WHERE id=$1`, principal.OrganizationID, announcement, now.UTC())
+	if err != nil {
+		return "", err
+	}
+	if tag.RowsAffected() != 1 {
+		return "", ErrAgentForbidden
+	}
+	return announcement, nil
 }
 
 func (repository *CustomerRepository) MintAgentRedeemCodes(ctx context.Context, principal CustomerPrincipal, input AdminRedeemCodeInput, now time.Time) (AdminRedeemCodeGeneration, error) {

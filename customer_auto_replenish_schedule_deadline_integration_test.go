@@ -694,3 +694,114 @@ func TestScheduleDeadlineDetachedSettingsCASDoesNotRewriteRolledCycle(t *testing
 			gotCycle, gotRemaining, gotNext, cycle, remaining, next)
 	}
 }
+
+func readScheduleClock(t *testing.T, database *SupplyPostgres, organizationID string) (cycle time.Time, remaining int, next time.Time, exec *time.Time, order string) {
+	t.Helper()
+	var cyclePtr, nextPtr *time.Time
+	if err := database.pool.QueryRow(context.Background(), `
+		SELECT schedule_cycle_started_at, COALESCE(schedule_remaining_quantity, 0),
+		       next_schedule_at, last_execution_at, COALESCE(last_order_public_id, '')
+		FROM customer_auto_replenish_settings
+		WHERE organization_id=$1`, organizationID).Scan(&cyclePtr, &remaining, &nextPtr, &exec, &order); err != nil {
+		t.Fatal(err)
+	}
+	if cyclePtr != nil {
+		cycle = cyclePtr.UTC()
+	}
+	if nextPtr != nil {
+		next = nextPtr.UTC()
+	}
+	return cycle, remaining, next, exec, order
+}
+
+func assertScheduleClockUnchanged(t *testing.T, beforeCycle time.Time, beforeRemaining int, beforeNext time.Time, beforeExec *time.Time, beforeOrder string, afterCycle time.Time, afterRemaining int, afterNext time.Time, afterExec *time.Time, afterOrder, label string) {
+	t.Helper()
+	if afterRemaining != beforeRemaining || !afterNext.Equal(beforeNext) || afterOrder != beforeOrder {
+		t.Fatalf("%s recorded schedule remaining/next/order=%d/%s/%s, want %d/%s/%s",
+			label, afterRemaining, afterNext, afterOrder, beforeRemaining, beforeNext, beforeOrder)
+	}
+	if (beforeExec == nil) != (afterExec == nil) || (beforeExec != nil && afterExec != nil && !beforeExec.Equal(*afterExec)) {
+		t.Fatalf("%s recorded last_execution_at=%v, want %v", label, afterExec, beforeExec)
+	}
+	if !beforeCycle.IsZero() && !afterCycle.Equal(beforeCycle) {
+		t.Fatalf("%s moved schedule_cycle_started_at=%s, want %s", label, afterCycle, beforeCycle)
+	}
+}
+
+func assertAutoSlotIgnoresManualOrder(t *testing.T, database *SupplyPostgres, repository *CustomerRepository, principal CustomerPrincipal, hub *autoReplenishTestHub, manualID string) {
+	t.Helper()
+	due := time.Now().UTC().Add(-time.Second).Truncate(time.Microsecond)
+	forceAutoReplenishScheduleDue(t, database, principal.OrganizationID, due)
+	if _, err := repository.ProcessAutoReplenishRound(context.Background(), due.Add(time.Second), 50, hub.Client()); err != nil {
+		t.Fatal(err)
+	}
+	cycle, _, next, _ := readScheduleDeadlineState(t, database, principal.OrganizationID)
+	if !cycle.Equal(due.UTC()) {
+		t.Fatalf("auto cycle started at %s, want the scheduled slot %s not the manual/reserve time", cycle, due.UTC())
+	}
+	if !next.Equal(due.UTC().Add(20 * time.Minute)) {
+		t.Fatalf("next schedule=%s, want 20m from auto slot %s, not from manual/reserve", next, due.UTC())
+	}
+	var lastOrder string
+	if err := database.pool.QueryRow(context.Background(), `
+		SELECT COALESCE(last_order_public_id, '')
+		FROM customer_auto_replenish_settings
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&lastOrder); err != nil {
+		t.Fatal(err)
+	}
+	if lastOrder == "" || lastOrder == manualID {
+		t.Fatalf("last_order=%q, want the auto task order not the manual/reserve pickup %s", lastOrder, manualID)
+	}
+}
+
+func TestManualPickupDoesNotRecordScheduleInterval(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "manual-interval", 20000)
+	ctx := context.Background()
+	productCode := "auto-replenish-manual-interval"
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 20, 2, 20000), now); err != nil {
+		t.Fatal(err)
+	}
+	beforeCycle, beforeRemaining, beforeNext, beforeExec, beforeOrder := readScheduleClock(t, database, principal.OrganizationID)
+	seedRealSub2Inventory(t, database, repository.store, productCode, "workspace-manual-interval", "manual-interval@example.test", 3600, now.Add(time.Second))
+	manual, err := repository.CreatePickupOrderEx(ctx, principal, CreatePickupOrderInput{
+		ProductCode:    productCode,
+		Quantity:       1,
+		IdempotencyKey: "manual-does-not-record-interval",
+		Source:         pickupSourceManual,
+	}, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manual.Source != pickupSourceManual {
+		t.Fatalf("manual source=%q", manual.Source)
+	}
+	afterCycle, afterRemaining, afterNext, afterExec, afterOrder := readScheduleClock(t, database, principal.OrganizationID)
+	assertScheduleClockUnchanged(t, beforeCycle, beforeRemaining, beforeNext, beforeExec, beforeOrder, afterCycle, afterRemaining, afterNext, afterExec, afterOrder, "manual pickup")
+	assertAutoSlotIgnoresManualOrder(t, database, repository, principal, hub, manual.PublicID)
+}
+
+func TestFreshReserveDoesNotRecordScheduleInterval(t *testing.T) {
+	database, repository, principal, hub, now := setupAutoReplenishIntegrationTest(t, "fresh-reserve", 20000)
+	ctx := context.Background()
+	productCode := "auto-replenish-fresh-reserve"
+	if _, err := repository.SaveAutoReplenishSettings(ctx, principal, scheduleDeadlineSettings(productCode, hub.PublicID, 20, 2, 20000), now); err != nil {
+		t.Fatal(err)
+	}
+	beforeCycle, beforeRemaining, beforeNext, beforeExec, beforeOrder := readScheduleClock(t, database, principal.OrganizationID)
+	reserve, err := repository.CreatePickupOrderEx(ctx, principal, CreatePickupOrderInput{
+		ProductCode:      productCode,
+		Quantity:         1,
+		IdempotencyKey:   "fresh-reserve-does-not-record-interval",
+		Source:           pickupSourceManual,
+		ImmediateSlotBuy: false,
+	}, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reserve.Source != pickupSourceManual || reserve.ExpiryBucketStart != nil {
+		t.Fatalf("fresh reserve source/bucket=%q/%v", reserve.Source, reserve.ExpiryBucketStart)
+	}
+	afterCycle, afterRemaining, afterNext, afterExec, afterOrder := readScheduleClock(t, database, principal.OrganizationID)
+	assertScheduleClockUnchanged(t, beforeCycle, beforeRemaining, beforeNext, beforeExec, beforeOrder, afterCycle, afterRemaining, afterNext, afterExec, afterOrder, "fresh reserve")
+	assertAutoSlotIgnoresManualOrder(t, database, repository, principal, hub, reserve.PublicID)
+}

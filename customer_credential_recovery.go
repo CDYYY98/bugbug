@@ -13,11 +13,13 @@ import (
 )
 
 const (
-	customerRecoveryDefaultLimit = 50
-	customerRecoveryMaxLimit     = 100
-	customerRecoveryTicketTTL    = time.Hour
-	customerRecoveryReplayTTL    = 10 * time.Minute
-	customerRecoveryMaxTickets   = 3
+	customerRecoveryDefaultLimit    = 50
+	customerRecoveryMaxLimit        = 100
+	customerRecoveryTicketTTL       = time.Hour
+	customerRecoveryReplayTTL       = 10 * time.Minute
+	customerRecoveryMaxTickets      = 3
+	customerRecoveryLockTimeout     = 5 * time.Second
+	customerRecoveryRollbackTimeout = 5 * time.Second
 )
 
 var (
@@ -779,6 +781,24 @@ func renderCustomerRecoverySub2(account json.RawMessage, exportedAt time.Time) (
 	return rewriteSub2DocumentAccountType(document, "oauth")
 }
 
+// A canceled lock wait can leave the pgx connection busy until the server
+// finishes processing the cancel request. Keep rollback bounded and discard
+// the underlying connection if cleanup itself fails.
+func rollbackCustomerRecoveryTx(tx pgx.Tx) {
+	if tx == nil {
+		return
+	}
+	rollbackCtx, cancel := context.WithTimeout(context.Background(), customerRecoveryRollbackTimeout)
+	err := tx.Rollback(rollbackCtx)
+	cancel()
+	if err == nil || errors.Is(err, pgx.ErrTxClosed) {
+		return
+	}
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), customerRecoveryRollbackTimeout)
+	defer closeCancel()
+	_ = tx.Conn().Close(closeCtx)
+}
+
 func (repository *CustomerRepository) ClaimCredentialRecovery(
 	ctx context.Context,
 	principal CustomerPrincipal,
@@ -807,7 +827,10 @@ func (repository *CustomerRepository) ClaimCredentialRecovery(
 	if err != nil {
 		return claim, ErrCustomerRecoveryUnavailable
 	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
+	defer rollbackCustomerRecoveryTx(tx)
+	if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, customerRecoveryLockTimeout.String()); err != nil {
+		return claim, ErrCustomerRecoveryUnavailable
+	}
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
 		"customer-recovery-claim:"+principal.OrganizationID+":"+idempotencyDigest); err != nil {
 		return claim, ErrCustomerRecoveryUnavailable

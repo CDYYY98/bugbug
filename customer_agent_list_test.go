@@ -22,10 +22,22 @@ func TestParseAgentChildListQuery(t *testing.T) {
 		t.Fatalf("paged = %+v", paged)
 	}
 
+	single, err := parseAgentChildListQuery(httptestRequest("/api/customer/agent/children?page=1&page_size=1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single.PageSize != 1 {
+		t.Fatalf("page_size=1 = %+v", single)
+	}
+	mid, err := parseAgentChildListQuery(httptestRequest("/api/customer/agent/children?page_size=15"))
+	if err != nil || mid.PageSize != 15 {
+		t.Fatalf("page_size=15 = %+v err=%v", mid, err)
+	}
+
 	for _, raw := range []string{
 		"/api/customer/agent/children?page=0",
 		"/api/customer/agent/children?page=-1",
-		"/api/customer/agent/children?page_size=15",
+		"/api/customer/agent/children?page_size=0",
 		"/api/customer/agent/children?page_size=1000",
 		"/api/customer/agent/children?type=email",
 	} {

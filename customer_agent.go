@@ -86,17 +86,19 @@ type AgentTopupHistoryEntry struct {
 }
 
 type AgentOrganizationPortalMeta struct {
-	Uid               int64    `json:"uid"`
-	ParentUid         *int64   `json:"parent_uid,omitempty"`
-	Rate              float64  `json:"rate"`
-	IsTopAgent        bool     `json:"is_top_agent"`
-	IsSiteAdmin       bool     `json:"is_site_admin"`
-	AllowCrossTopup   bool     `json:"allow_cross_topup"`
-	InviteCode        string   `json:"invite_code"`
-	InviteDefaultRate *float64 `json:"invite_default_rate"`
-	ParentAgentName   *string  `json:"parent_agent_name"`
-	ContactInfo       string   `json:"contact_info"`
-	ParentContactInfo string   `json:"parent_contact_info"`
+	Uid                int64    `json:"uid"`
+	ParentUid          *int64   `json:"parent_uid,omitempty"`
+	Rate               float64  `json:"rate"`
+	IsTopAgent         bool     `json:"is_top_agent"`
+	IsSiteAdmin        bool     `json:"is_site_admin"`
+	AllowCrossTopup    bool     `json:"allow_cross_topup"`
+	InviteCode         string   `json:"invite_code"`
+	InviteDefaultRate  *float64 `json:"invite_default_rate"`
+	ParentAgentName    *string  `json:"parent_agent_name"`
+	ContactInfo        string   `json:"contact_info"`
+	ParentContactInfo  string   `json:"parent_contact_info"`
+	Announcement       string   `json:"announcement"`
+	ParentAnnouncement string   `json:"parent_announcement"`
 }
 
 type CustomerAgentChildrenResponse struct {

@@ -182,6 +182,33 @@ func (s *Server) customerAgentContact(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) customerAgentAnnouncement(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	body, ok := decodeCustomerJSON[struct {
+		Announcement string `json:"announcement"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	announcement, err := s.customers.SetOwnAnnouncement(r.Context(), principal, body.Announcement, time.Now())
+	switch {
+	case errors.Is(err, ErrAgentContactInvalid):
+		writeFieldError(w, errors.New("公告须为不超过 2000 字的文本"), http.StatusBadRequest, "agent_announcement_invalid", "announcement")
+	case errors.Is(err, ErrAgentForbidden):
+		writeError(w, errors.New("无法保存公告"), http.StatusForbidden)
+	case err != nil:
+		writeError(w, errors.New("无法保存公告"), http.StatusBadRequest)
+	default:
+		writeJSON(w, map[string]any{"announcement": announcement}, http.StatusOK)
+	}
+}
+
 func (s *Server) customerAgentCDKMint(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAgentEnabled(w) {
 		return

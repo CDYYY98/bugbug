@@ -111,6 +111,24 @@ func TestCustomerAgentMoneyAndInviteUIContracts(t *testing.T) {
 		`/api/customer/agent/contact`,
 		`contact_info:String($('#agent-contact-input')?.value||'')`,
 		`setAgentUpstreamContact(data.parent_uid?data.parent_contact_info:currentContactInfo)`,
+		`id="agent-announcement-modal-btn"`,
+		`配置公告`,
+		`id="agent-announcement-view-btn"`,
+		`查看上级公告`,
+		`id="agent-announcement-input"`,
+		`id="modal-agent-announcement-view"`,
+		`id="modal-recharge-contact"`,
+		`id="recharge-announcement-box"`,
+		`id="recharge-announcement-dismiss"`,
+		`点击充值`,
+		`/api/customer/agent/announcement`,
+		`announcement:String($('#agent-announcement-input')?.value||'')`,
+		`function visibleUpstreamAnnouncement()`,
+		`function openRechargeContact()`,
+		`await ensureAgentNoticeMeta();openRechargeContact()`,
+		`node.textContent=text||'暂无上级公告'`,
+		`contactNode.textContent=contact||'—'`,
+		`annNode.textContent=announcement`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("agent customer UI missing %q", fragment)
@@ -118,5 +136,19 @@ func TestCustomerAgentMoneyAndInviteUIContracts(t *testing.T) {
 	}
 	if strings.Contains(page, `$('#agent-upstream-contact').innerHTML`) {
 		t.Fatal("upstream contact must use textContent, not innerHTML")
+	}
+	if strings.Contains(page, `$('#agent-announcement-view-text').innerHTML`) ||
+		strings.Contains(page, `$('#recharge-contact-text').innerHTML`) ||
+		strings.Contains(page, `$('#recharge-announcement-text').innerHTML`) {
+		t.Fatal("announcement and recharge text must use textContent, not innerHTML")
+	}
+	if strings.Contains(page, `请联系运营购买兑换码`) {
+		t.Fatal("buy-code action must open recharge modal instead of the old toast")
+	}
+	if strings.Contains(page, `购买兑换码`) || strings.Contains(page, `立即购买`) {
+		t.Fatal("buy-code labels must be 点击充值")
+	}
+	if strings.Contains(page, `id="agent-upstream-announcement"`) {
+		t.Fatal("announcement must not appear on the agent-meta bar")
 	}
 }

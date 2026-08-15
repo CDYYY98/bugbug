@@ -208,6 +208,12 @@ func (repository *CustomerRepository) BeginParallelSupplyUpload(ctx context.Cont
 	if len(filename) > 255 {
 		filename = filename[:255]
 	}
+	if existing, loadErr := repository.loadSupplyUploadBatchByPublicOrID(ctx, "", operator, idempotencyKey); loadErr == nil {
+		checked, _, checkErr := checkExistingIdempotentUploadBatch(existing, productCode, idempotencyKey, input)
+		return checked, checkErr
+	} else if !errors.Is(loadErr, pgx.ErrNoRows) {
+		return SupplyUploadBatch{}, fmt.Errorf("load idempotent upload batch: %w", loadErr)
+	}
 
 	admitBytes := input.DeclaredBytes
 	switch strings.ToLower(strings.TrimSpace(input.ContentEncoding)) {
@@ -283,6 +289,9 @@ func (repository *CustomerRepository) BeginParallelSupplyUpload(ctx context.Cont
 			return nil
 		}
 		if stageErr := repository.stageParallelSupplyStream(lockCtx, store, runtime, batch, input, now); stageErr != nil {
+			if cause := context.Cause(lockCtx); errors.Is(cause, ErrRuntimeLeaseLost) {
+				return cause
+			}
 			failCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = repository.failSupplyUploadBatch(failCtx, batch.ID, "stage_failed", stageErr.Error(), input.ContentSHA256, now)
@@ -309,32 +318,6 @@ func (repository *CustomerRepository) BeginParallelSupplyUpload(ctx context.Cont
 }
 
 func (repository *CustomerRepository) createOrLoadIdempotentUploadBatch(ctx context.Context, operator, productCode, filename, requestHash, idempotencyKey string, input ParallelSupplyStreamInput, now time.Time) (SupplyUploadBatch, bool, error) {
-	checkExisting := func(batch SupplyUploadBatch) (SupplyUploadBatch, bool, error) {
-		if batch.DeclaredCount != input.DeclaredCount ||
-			batch.SourceBytes != input.DeclaredBytes ||
-			batch.ProductCode != productCode ||
-			!batch.ServiceExpiresAt.Equal(input.ServiceExpiresAt.UTC()) {
-			return SupplyUploadBatch{}, false, ErrSupplyUploadIdempotencyConflict
-		}
-		suppliedHash := strings.ToLower(strings.TrimSpace(input.ContentSHA256))
-		if suppliedHash != "" && batch.SourceSHA256 != "" &&
-			batch.State != supplyUploadBatchStateReceiving &&
-			batch.State != supplyUploadBatchStateStaging &&
-			!strings.EqualFold(batch.SourceSHA256, suppliedHash) {
-			return SupplyUploadBatch{}, false, ErrSupplyUploadIdempotencyConflict
-		}
-		switch batch.State {
-		case supplyUploadBatchStateReceiving, supplyUploadBatchStateStaging:
-			return batch, false, nil
-		case supplyUploadBatchStateFailed:
-			return batch, true, nil
-		case supplyUploadBatchStateCompleted, supplyUploadBatchStateCompletedWithRejections, supplyUploadBatchStateProcessing:
-			return batch, true, nil
-		default:
-			return batch, true, nil
-		}
-	}
-
 	var existingID string
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT id::text
@@ -345,7 +328,7 @@ func (repository *CustomerRepository) createOrLoadIdempotentUploadBatch(ctx cont
 		if loadErr != nil {
 			return SupplyUploadBatch{}, false, loadErr
 		}
-		return checkExisting(batch)
+		return checkExistingIdempotentUploadBatch(batch, productCode, idempotencyKey, input)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return SupplyUploadBatch{}, false, fmt.Errorf("load idempotent upload batch: %w", err)
 	}
@@ -355,7 +338,10 @@ func (repository *CustomerRepository) createOrLoadIdempotentUploadBatch(ctx cont
 		return SupplyUploadBatch{}, false, err
 	}
 	publicID := "upl_" + strings.ReplaceAll(batchID, "-", "")
-	provisionalDigest := contentHashHex([]byte("pending|" + idempotencyKey + "|" + batchID))
+	provisionalDigest := strings.ToLower(strings.TrimSpace(input.ContentSHA256))
+	if provisionalDigest == "" {
+		provisionalDigest = contentHashHex([]byte("pending|" + idempotencyKey + "|" + batchID))
+	}
 	_, err = repository.database.pool.Exec(ctx, `
 		INSERT INTO supply_upload_batches(
 			id, public_id, operator_username, product_code, source_filename, source_sha256,
@@ -378,7 +364,7 @@ func (repository *CustomerRepository) createOrLoadIdempotentUploadBatch(ctx cont
 			if loadErr != nil {
 				return SupplyUploadBatch{}, false, loadErr
 			}
-			return checkExisting(batch)
+			return checkExistingIdempotentUploadBatch(batch, productCode, idempotencyKey, input)
 		}
 		return SupplyUploadBatch{}, false, fmt.Errorf("create supply upload batch: %w", err)
 	}
@@ -396,6 +382,25 @@ func (repository *CustomerRepository) createOrLoadIdempotentUploadBatch(ctx cont
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}, false, nil
+}
+
+func checkExistingIdempotentUploadBatch(batch SupplyUploadBatch, productCode, idempotencyKey string, input ParallelSupplyStreamInput) (SupplyUploadBatch, bool, error) {
+	if batch.DeclaredCount != input.DeclaredCount ||
+		batch.SourceBytes != input.DeclaredBytes ||
+		batch.ProductCode != productCode ||
+		!batch.ServiceExpiresAt.Equal(input.ServiceExpiresAt.UTC()) {
+		return SupplyUploadBatch{}, false, ErrSupplyUploadIdempotencyConflict
+	}
+	suppliedHash := strings.ToLower(strings.TrimSpace(input.ContentSHA256))
+	knownSourceHash := strings.ToLower(strings.TrimSpace(batch.SourceSHA256))
+	pendingHash := contentHashHex([]byte("pending|" + idempotencyKey + "|" + batch.ID))
+	if strings.EqualFold(knownSourceHash, pendingHash) {
+		knownSourceHash = ""
+	}
+	if suppliedHash != "" && knownSourceHash != "" && !strings.EqualFold(knownSourceHash, suppliedHash) {
+		return SupplyUploadBatch{}, false, ErrSupplyUploadIdempotencyConflict
+	}
+	return batch, true, nil
 }
 
 func (repository *CustomerRepository) stageParallelSupplyStream(ctx context.Context, store *Store, runtime *supplyIngestRuntime, batch SupplyUploadBatch, input ParallelSupplyStreamInput, now time.Time) error {

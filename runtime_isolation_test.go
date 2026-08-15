@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -284,43 +285,114 @@ func TestClaimPickupPushJobsSkipsSiblingRunningOnSameHub(t *testing.T) {
 	}
 }
 
-func TestMutationLeaseWaitFollowsCallerDeadline(t *testing.T) {
-	payload, err := os.ReadFile("runtime_lease.go")
-	if err != nil {
-		t.Fatal(err)
+func TestMutationLeaseHeartbeatRetriesTransientErrors(t *testing.T) {
+	heartbeatCtx, stopHeartbeat := context.WithCancel(context.Background())
+	var calls atomic.Int32
+	renewed := make(chan struct{})
+	lost := make(chan error, 1)
+	done := runMutationLeaseHeartbeat(
+		heartbeatCtx,
+		200*time.Millisecond,
+		10*time.Millisecond,
+		func(context.Context) error {
+			attempt := calls.Add(1)
+			if attempt <= 2 {
+				return errors.New("temporary database failure")
+			}
+			if attempt == 3 {
+				close(renewed)
+			}
+			return nil
+		},
+		func(err error) { lost <- err },
+	)
+	select {
+	case <-renewed:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat did not recover from transient failures")
 	}
-	source := string(payload)
-	if !strings.Contains(source, "func mutationLeaseWaitDeadline") ||
-		!strings.Contains(source, "ctx.Deadline()") ||
-		strings.Contains(source, "defaultMutationLeaseWait = 30 * time.Second") {
-		t.Fatal("mutation lease wait must follow the caller deadline instead of a 30s cap")
-	}
-	if !strings.Contains(source, "cancelLease()") ||
-		!strings.Contains(source, "mutationLeaseHeld(") ||
-		!strings.Contains(source, "ErrRuntimeLeaseLost") {
-		t.Fatal("mutation lease heartbeat loss must cancel the callback and re-check the row")
+	stopHeartbeat()
+	<-done
+	select {
+	case err := <-lost:
+		t.Fatalf("transient failures lost the lease: %v", err)
+	default:
 	}
 }
 
-func TestPublicStatusUsesRequestContext(t *testing.T) {
-	payload, err := os.ReadFile("server.go")
-	if err != nil {
-		t.Fatal(err)
+func TestMutationLeaseHeartbeatCancelsBeforeUnconfirmedLeaseExpires(t *testing.T) {
+	lossCtx, recordLoss := context.WithCancelCause(context.Background())
+	done := runMutationLeaseHeartbeat(
+		context.Background(),
+		80*time.Millisecond,
+		5*time.Millisecond,
+		func(context.Context) error { return errors.New("database unavailable") },
+		recordLoss,
+	)
+	select {
+	case <-lossCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat did not cancel before the unconfirmed lease could expire")
 	}
-	source := string(payload)
-	start := strings.Index(source, "func (s *Server) publicStatus")
-	if start < 0 {
-		t.Fatal("missing publicStatus")
+	<-done
+	if !errors.Is(context.Cause(lossCtx), ErrRuntimeLeaseLost) {
+		t.Fatalf("loss cause = %v, want ErrRuntimeLeaseLost", context.Cause(lossCtx))
 	}
-	window := source[start:]
-	if end := strings.Index(window, "\nfunc (s *Server) overview"); end > 0 {
-		window = window[:end]
+}
+
+func TestMutationLeaseHeartbeatCancelsImmediatelyWhenRenewalRejectsToken(t *testing.T) {
+	lossCtx, recordLoss := context.WithCancelCause(context.Background())
+	done := runMutationLeaseHeartbeat(
+		context.Background(),
+		200*time.Millisecond,
+		5*time.Millisecond,
+		func(context.Context) error { return ErrRuntimeLeaseLost },
+		recordLoss,
+	)
+	select {
+	case <-lossCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat did not cancel after the lease token was rejected")
 	}
-	if strings.Contains(window, "context.Background()") && !strings.Contains(window, "r.Context()") {
-		t.Fatal("publicStatus must bound worker queries with the request context")
+	<-done
+	if !errors.Is(context.Cause(lossCtx), ErrRuntimeLeaseLost) {
+		t.Fatalf("loss cause = %v, want ErrRuntimeLeaseLost", context.Cause(lossCtx))
 	}
-	if !strings.Contains(window, "r.Context()") || !strings.Contains(window, "context.WithTimeout") {
-		t.Fatal("publicStatus must use a request-scoped timeout")
+}
+
+func TestDetachedOAuthContextStillObservesMutationLeaseLoss(t *testing.T) {
+	lossCtx, recordLoss := context.WithCancelCause(context.Background())
+	sourceBase := context.WithValue(context.Background(), mutationLeaseLossContextKey{}, lossCtx)
+	source, cancelSource := context.WithCancel(sourceBase)
+	detached := context.WithoutCancel(source)
+	guarded, stopGuard := withMutationLeaseLossCancellation(detached, source)
+	defer stopGuard()
+
+	cancelSource()
+	select {
+	case <-guarded.Done():
+		t.Fatal("detached OAuth context followed the caller cancellation")
+	case <-time.After(25 * time.Millisecond):
+	}
+	recordLoss(ErrRuntimeLeaseLost)
+	select {
+	case <-guarded.Done():
+	case <-time.After(time.Second):
+		t.Fatal("detached OAuth context ignored mutation lease loss")
+	}
+	if !errors.Is(context.Cause(guarded), ErrRuntimeLeaseLost) {
+		t.Fatalf("guarded cause = %v, want ErrRuntimeLeaseLost", context.Cause(guarded))
+	}
+
+	alreadyLost, recordEarlierLoss := context.WithCancelCause(context.Background())
+	recordEarlierLoss(ErrRuntimeLeaseLost)
+	alreadyLostSource := context.WithValue(context.Background(), mutationLeaseLossContextKey{}, alreadyLost)
+	alreadyGuarded, stopAlreadyGuarded := withMutationLeaseLossCancellation(context.Background(), alreadyLostSource)
+	defer stopAlreadyGuarded()
+	select {
+	case <-alreadyGuarded.Done():
+	default:
+		t.Fatal("detached OAuth context missed a lease lost before it was created")
 	}
 }
 
@@ -363,6 +435,12 @@ func TestMutationLeaseDoesNotStealLiveOwner(t *testing.T) {
 	}
 	if strings.Contains(source, "hub_workspace_push_leases.owner_id=EXCLUDED.owner_id") {
 		t.Fatal("workspace lease must not let the same owner steal a live token")
+	}
+	if strings.Contains(source, "defaultMutationLeaseWait") {
+		t.Fatal("mutation lease must follow the caller deadline instead of a fixed wait cap")
+	}
+	if !strings.Contains(source, "clock_timestamp()") {
+		t.Fatal("mutation lease operations must use the database clock")
 	}
 }
 

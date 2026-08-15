@@ -89,7 +89,7 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	}
 	server := &Server{
 		store: store, manager: NewJobManager(store), mux: http.NewServeMux(), auth: auth, customers: customers,
-		workerCustomers: workerCustomers,
+		workerCustomers:     workerCustomers,
 		registrationLimiter: newCustomerRegistrationLimiter(), apiLimiter: newCustomerAPILimiter(), hubStatusLimiter: newCustomerAPILimiter(), mailer: NewSMTPMailerFromEnv(),
 		workerContext: workerContext, cancelWorkers: cancelWorkers,
 	}
@@ -152,6 +152,7 @@ func newServer(store *Store, supplyDatabases ...*SupplyPostgres) (*Server, error
 	admin.HandleFunc("POST /api/admin-keys", server.adminCreateAPIKey)
 	admin.HandleFunc("DELETE /api/admin-keys/{id}", server.adminRevokeAPIKey)
 	admin.HandleFunc("POST /api/outbox/process", server.adminProcessOutbox)
+	admin.HandleFunc("GET /api/runtime/status", server.adminRuntimeStatus)
 	admin.HandleFunc("POST /api/auto-replenish/evaluate", server.adminEvaluateAutoReplenish)
 	admin.HandleFunc("POST /api/inventory/seed", server.adminSeedInventory)
 	admin.HandleFunc("POST /api/supply/uploads", server.adminCreateSupplyUpload)
@@ -372,31 +373,47 @@ func (s *Server) writeTemplate(w http.ResponseWriter, filename string) {
 	_, _ = w.Write(data)
 }
 
-func (s *Server) publicStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) publicStatus(w http.ResponseWriter, _ *http.Request) {
 	payload := map[string]any{
 		"status":                      "online",
 		"message":                     "公开交付入口在线；加密存储链路已完成验证。",
 		"register_email_otp_required": customerRegisterEmailOTPRequired(),
 	}
-	if s != nil && s.customers != nil && s.customers.database != nil {
-		for key, value := range s.customers.database.PoolMetrics() {
-			payload[key] = value
-		}
-		req := context.Background()
-		if r != nil && r.Context() != nil {
-			req = r.Context()
-		}
-		ctx, cancel := context.WithTimeout(req, 2*time.Second)
-		defer cancel()
-		if held, err := countHeldWorkspaceLeases(ctx, s.customers.database.Worker()); err == nil {
-			payload["workspace_leases_held"] = held
-		}
-		var running int
-		if err := s.customers.database.Worker().QueryRow(ctx, `
-			SELECT count(*)::int FROM customer_pickup_push_jobs WHERE state='running'`).Scan(&running); err == nil {
-			payload["push_jobs_running"] = running
-		}
-		payload["worker_breaker_open"] = workerBreakerOpenNames()
+	writeJSON(w, payload, http.StatusOK)
+}
+
+func (s *Server) adminRuntimeStatus(w http.ResponseWriter, r *http.Request) {
+	payload := map[string]any{
+		"status":              "online",
+		"worker_breaker_open": workerBreakerOpenNames(),
+	}
+	unavailable := make([]string, 0, 3)
+	if s == nil || s.customers == nil || s.customers.database == nil || s.customers.database.Worker() == nil {
+		payload["status"] = "degraded"
+		payload["metrics_unavailable"] = []string{"runtime_database"}
+		writeJSON(w, payload, http.StatusOK)
+		return
+	}
+	for key, value := range s.customers.database.PoolMetrics() {
+		payload[key] = value
+	}
+	queryCtx, cancel := context.WithTimeout(r.Context(), 750*time.Millisecond)
+	defer cancel()
+	if held, err := countHeldWorkspaceLeases(queryCtx, s.customers.database.Worker()); err == nil {
+		payload["workspace_leases_held"] = held
+	} else {
+		unavailable = append(unavailable, "workspace_leases_held")
+	}
+	var running int
+	if err := s.customers.database.Worker().QueryRow(queryCtx, `
+		SELECT count(*)::int FROM customer_pickup_push_jobs WHERE state='running'`).Scan(&running); err == nil {
+		payload["push_jobs_running"] = running
+	} else {
+		unavailable = append(unavailable, "push_jobs_running")
+	}
+	if len(unavailable) > 0 {
+		payload["status"] = "degraded"
+		payload["metrics_unavailable"] = unavailable
 	}
 	writeJSON(w, payload, http.StatusOK)
 }

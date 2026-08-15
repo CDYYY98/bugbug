@@ -58,9 +58,9 @@ func TestEnqueuePickupPushResultContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, required := range []string{
-		`State:     "accepted"`,
-		`Accepted:  true`,
-		`Message:   "已接受推送，后台导入中"`,
+		`State:    "accepted"`,
+		`Accepted: true`,
+		`Message:  "已接受推送，后台导入中"`,
 	} {
 		if !strings.Contains(string(queue), required) {
 			t.Fatalf("enqueue result missing %q", required)

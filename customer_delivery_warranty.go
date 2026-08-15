@@ -407,14 +407,14 @@ func (repository *CustomerRepository) refreshDeliveryWarrantyCredential(ctx cont
 			}
 		}
 	}
-	result, err = repository.refreshIdentitySessionCredential(ctx, identityID, warranty.Email, warranty.WorkspaceID, refresher, now, warranty.CurrentCredentialFingerprint)
+	result, err = repository.refreshIdentitySessionCredential(ctx, identityID, warranty.Email, warranty.WorkspaceID, refresher, now, warranty.CurrentCredentialFingerprint, warranty.DeliveryItemID)
 	if err != nil {
 		return result, err
 	}
 	return result, nil
 }
 
-func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx context.Context, identityID, expectedEmail, expectedWorkspace string, refresher *CodexRefreshClient, now time.Time, knownFingerprint string) (result credentialRepairResult, err error) {
+func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx context.Context, identityID, expectedEmail, expectedWorkspace string, refresher *CodexRefreshClient, now time.Time, knownFingerprint, deliveryItemID string) (result credentialRepairResult, err error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || repository.store == nil {
 		return result, errors.New("delivery warranty credential stores are not initialized")
 	}
@@ -546,6 +546,11 @@ func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx conte
 	if currentFingerprint != activeFingerprint {
 		return result, errors.New("credential changed while repair was running")
 	}
+	if itemID := strings.TrimSpace(deliveryItemID); itemID != "" {
+		if err := upsertCredentialRecoveryForDeliveryItemTx(commitCtx, tx, itemID, activeFingerprint, now); err != nil && !errors.Is(err, ErrCustomerRecoverySuperseded) {
+			return result, err
+		}
+	}
 	nextSecretRef := sub2PersonSecretRef(expectedWorkspace, expectedEmail)
 	if err := repository.store.UpsertAuthorizedSub2Account(commitCtx, expectedWorkspace, expectedEmail, newAccount, now.UTC().Format(time.RFC3339Nano)); err != nil {
 		return result, fmt.Errorf("store repaired credential: %w", err)
@@ -590,14 +595,12 @@ func (repository *CustomerRepository) refreshIdentitySessionCredential(ctx conte
 		result.IdentityID, result.TargetFingerprint, nextSecretRef, now.UTC()); err != nil {
 		return result, err
 	}
-	// Attach while the mutation lock is still held so concurrent Hub warranty
-	// workers cannot invert lock order with a second recovery transaction.
-	if result.TargetRevisionID != "" && !strings.EqualFold(activeFingerprint, result.TargetFingerprint) {
-		_ = attachCredentialRecoveryTargetsForIdentityTx(
-			commitCtx, tx, result.IdentityID, activeFingerprint,
+	if itemID := strings.TrimSpace(deliveryItemID); itemID != "" && result.TargetRevisionID != "" && !strings.EqualFold(activeFingerprint, result.TargetFingerprint) {
+		_ = attachCredentialRecoveryTargetForDeliveryItemTx(
+			commitCtx, tx, itemID, activeFingerprint,
 			result.TargetRevisionID, result.TargetFingerprint, now,
 		)
-		_ = verifyCredentialRecoveriesForIdentityTx(commitCtx, tx, result.IdentityID, result.TargetFingerprint, now)
+		_ = verifyCredentialRecoveryForDeliveryItemTx(commitCtx, tx, itemID, result.TargetFingerprint, now)
 	}
 	if err := tx.Commit(commitCtx); err != nil {
 		return result, err

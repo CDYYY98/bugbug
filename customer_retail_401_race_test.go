@@ -397,7 +397,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		wait.Add(2)
 		go func() {
 			defer wait.Done()
-			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(time.Second), ""); err != nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(time.Second), "", ""); err != nil {
 				t.Error(err)
 				failed.Add(1)
 			}
@@ -409,7 +409,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 			defer serverB.Close()
 			clientB := serverB.Client()
 			clientB.Timeout = 5 * time.Second
-			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idB, "race-b@example.test", "workspace-retail-c04b", NewCodexRefreshClient(clientB, serverB.URL+"/oauth/token"), now.Add(time.Second), ""); err != nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idB, "race-b@example.test", "workspace-retail-c04b", NewCodexRefreshClient(clientB, serverB.URL+"/oauth/token"), now.Add(time.Second), "", ""); err != nil {
 				t.Error(err)
 				failed.Add(1)
 			}
@@ -456,7 +456,7 @@ func TestRetail401RaceMatrixC04C12C20C22C23C24(t *testing.T) {
 		wait.Add(2)
 		run := func() {
 			defer wait.Done()
-			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(3*time.Second), ""); err == nil {
+			if _, err := repository.refreshIdentitySessionCredential(refreshCtx, idA, "race-a@example.test", "workspace-retail-c04a", refresher, now.Add(3*time.Second), "", ""); err == nil {
 				wins.Add(1)
 			}
 		}

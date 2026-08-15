@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,7 +77,9 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
 	}
 	done := make(chan struct{})
-	t.Cleanup(func() { close(done) })
+	var stopWatchdog sync.Once
+	stop := func() { stopWatchdog.Do(func() { close(done) }) }
+	t.Cleanup(stop)
 	go func() {
 		select {
 		case <-done:
@@ -100,18 +103,9 @@ func openRetail401Repo(t *testing.T) (*SupplyPostgres, *Store, *CustomerReposito
 	}
 	resetCustomerTestData(t, database)
 	resetSupplyTestData(t, database)
-	t.Cleanup(func() {
-		_, _ = database.pool.Exec(context.Background(), `
-			SELECT pg_terminate_backend(pid)
-			FROM pg_stat_activity
-			WHERE datname = current_database()
-			  AND pid <> pg_backend_pid()
-			  AND backend_type = 'client backend'`)
-		resetCustomerTestData(t, database)
-		resetSupplyTestData(t, database)
-	})
 	store := openTestStore(t)
 	t.Cleanup(func() { store.Close() })
+	t.Cleanup(stop)
 	return database, store, NewCustomerRepository(database).WithStore(store), ctx
 }
 

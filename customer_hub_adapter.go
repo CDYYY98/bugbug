@@ -1357,6 +1357,7 @@ func (adapter *CustomerHubHTTPAdapter) forgetCPAAuthFiles(names []string) {
 		delete(adapter.authNames, name)
 		delete(adapter.authLookups, name)
 	}
+	forgetCPAAuthFilePresent(adapter.config.InternalID, names)
 }
 
 func forceCPAAuthFileEnabled(raw []byte) ([]byte, error) {
@@ -1438,6 +1439,7 @@ func (adapter *CustomerHubHTTPAdapter) rememberCPAAuthFile(name string) {
 		adapter.authLookups = map[string]cpaAuthFileLookup{}
 	}
 	adapter.authLookups[name] = cpaAuthFileLookup{present: true, disabled: false, fetchedAt: time.Now()}
+	noteCPAAuthFilePresent(adapter.config.InternalID, name)
 }
 
 func (adapter *CustomerHubHTTPAdapter) lookupCPAAuthFile(ctx context.Context, name string, force bool) (present bool, disabled bool, err error) {

@@ -374,12 +374,15 @@ func TestScanAccountsCachesUsageProbePerWorkspace(t *testing.T) {
 }
 
 func TestSafeManualAccountErrorRedactsReusableTokens(t *testing.T) {
-	raw := `Bearer aaa.bbb.ccc access_token=access-secret refresh_token:refresh-secret {"id_token":"id-secret"}`
+	raw := `Bearer aaa.bbb.ccc access_token=access-secret refresh_token:refresh-secret {"id_token":"id-secret","api_key":"api-secret","password":"pw-secret","client_secret":"client-secret"} cookie: session= cookie-secret; theme=dark`
 	redacted := safeManualAccountError(raw)
-	for _, secret := range []string{"aaa.bbb.ccc", "access-secret", "refresh-secret", "id-secret"} {
+	for _, secret := range []string{"aaa.bbb.ccc", "access-secret", "refresh-secret", "id-secret", "api-secret", "pw-secret", "client-secret", "cookie-secret"} {
 		if strings.Contains(redacted, secret) {
 			t.Fatalf("redacted error leaked %q: %s", secret, redacted)
 		}
+	}
+	if !strings.Contains(redacted, "[REDACTED]") {
+		t.Fatalf("redacted error did not include a visible marker: %s", redacted)
 	}
 }
 

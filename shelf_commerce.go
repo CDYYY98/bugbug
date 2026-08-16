@@ -83,6 +83,11 @@ const sellableUnitPredicate = `
 		SELECT 1 FROM hub_workspace_kill killed
 		WHERE killed.workspace_id = lower(identity.workspace_external_id)
 		  AND killed.state = 'killed'
+	)
+	AND NOT EXISTS (
+		SELECT 1 FROM workspace_supply_suppressions suppression
+		WHERE suppression.workspace_id = lower(btrim(identity.workspace_external_id))
+		  AND suppression.state = 'active'
 	)`
 
 func withDeadlinePlaceholder(sql string, argIndex int) string {
@@ -149,6 +154,53 @@ func bucketBounds(bucketStart time.Time) (time.Time, time.Time) {
 type lockedSupplyUnit struct {
 	ID        string
 	ExpiresAt time.Time
+}
+
+// lockProductSupplyWorkspaces takes the same workspace advisory locks that a
+// suppression transaction takes before it mutates inventory. It deliberately
+// covers every non-terminal unit for the product, rather than only the first
+// page of currently-ready units: SKIP LOCKED can make a concurrent pickup fall
+// through to another workspace while the first candidate is being finalized.
+func lockProductSupplyWorkspaces(ctx context.Context, tx pgx.Tx, productCode string, now time.Time) error {
+	productCode = strings.ToLower(strings.TrimSpace(productCode))
+	if productCode == "" {
+		return nil
+	}
+	// Keep the candidate-workspace enumeration and later unit selection in the
+	// same product critical section. Upload finalisation takes this lock before
+	// inserting supply, so a previously unseen workspace cannot appear between
+	// this query and lockSellableUnits.
+	if err := lockSupplyProductsTx(ctx, tx, []string{productCode}); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT lower(btrim(identity.workspace_external_id))
+		FROM supply_units unit
+		JOIN supply_identities identity ON identity.id=unit.identity_id
+		WHERE unit.capability_code=$1
+		  AND unit.status IN ('verifying','ready','reserved','quarantined')
+		  AND unit.expires_at >= $2
+		  AND NULLIF(btrim(identity.workspace_external_id),'') IS NOT NULL
+		ORDER BY 1`, productCode, minSellableDeadline(now))
+	if err != nil {
+		return fmt.Errorf("load product supply workspaces: %w", err)
+	}
+	defer rows.Close()
+	workspaceIDs := make([]string, 0, 32)
+	for rows.Next() {
+		var workspaceID string
+		if err := rows.Scan(&workspaceID); err != nil {
+			return fmt.Errorf("scan product supply workspace: %w", err)
+		}
+		workspaceIDs = append(workspaceIDs, workspaceID)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read product supply workspaces: %w", err)
+	}
+	if err := lockWorkspaceSuppressionsTx(ctx, tx, workspaceIDs); err != nil {
+		return err
+	}
+	return nil
 }
 
 func lockSellableUnits(ctx context.Context, tx pgx.Tx, productCode string, quantity int, now time.Time, bucketStart *time.Time, freshAfter *time.Time, freshestFirst bool) ([]lockedSupplyUnit, error) {

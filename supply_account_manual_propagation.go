@@ -679,6 +679,18 @@ func (repository *CustomerRepository) setSupplyAccountState(ctx context.Context,
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
+	if state == "healthy" {
+		var workspaceID string
+		if err := tx.QueryRow(ctx, `
+			SELECT lower(btrim(COALESCE(workspace_external_id,'')))
+			FROM supply_identities
+			WHERE id=$1::uuid`, identityID).Scan(&workspaceID); err != nil {
+			return err
+		}
+		if err := lockWorkspaceSuppressionsTx(ctx, tx, []string{workspaceID}); err != nil {
+			return err
+		}
+	}
 	if propagated {
 		if _, err := tx.Exec(ctx, `
 			UPDATE supply_account_health
@@ -706,6 +718,18 @@ func (repository *CustomerRepository) setSupplyAccountState(ctx context.Context,
 		if _, err := tx.Exec(ctx, `
 			UPDATE supply_account_health SET quarantined_unit_ids=ARRAY[]::uuid[], quarantined_at=NULL
 			WHERE identity_id=$1`, identityID); err != nil {
+			return err
+		}
+		var fingerprint string
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(current_fingerprint,'')
+			FROM supply_identities
+			WHERE id=$1::uuid`, identityID).Scan(&fingerprint); err != nil {
+			return err
+		}
+		if _, err := repository.maybeRestoreWorkspaceSuppressionAfterHealthyTx(
+			ctx, tx, identityID, fingerprint, now,
+		); err != nil {
 			return err
 		}
 	}

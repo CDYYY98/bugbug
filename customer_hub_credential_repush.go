@@ -169,6 +169,12 @@ func (repository *CustomerRepository) enqueueCredentialRepushForUpdatedIdentitie
 			  AND warranty.email_normalized IS NOT NULL
 			  AND warranty.warranty_expires_at > $1
 			  AND warranty.state <> 'expired'
+			  AND NOT EXISTS (
+			        SELECT 1
+			        FROM workspace_supply_suppressions suppression
+			        WHERE suppression.workspace_id=lower(btrim(warranty.workspace_external_id))
+			          AND suppression.state='active'
+			  )
 			  AND (
 			        COALESCE(warranty.current_credential_fingerprint, '') <> $2
 			        OR NOT EXISTS (
@@ -570,6 +576,12 @@ func (repository *CustomerRepository) claimCredentialRepushJobsForIdentities(
 		  AND (cardinality($3::uuid[]) = 0 OR job.identity_id = ANY($3::uuid[]))
 		  AND (NOT $4::boolean OR job.manual_requested = TRUE)
 		  AND identity.current_fingerprint = job.fingerprint
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM workspace_supply_suppressions suppression
+			WHERE suppression.workspace_id=lower(btrim(warranty.workspace_external_id))
+			  AND suppression.state='active'
+		  )
 		  AND NOT EXISTS (
 			SELECT 1 FROM chatgpt_workspace_kill killed
 			WHERE killed.workspace_id = lower(warranty.workspace_external_id)
@@ -1080,7 +1092,59 @@ func (repository *CustomerRepository) identityFingerprintCurrent(ctx context.Con
 	return strings.EqualFold(strings.TrimSpace(current), strings.TrimSpace(fingerprint)), nil
 }
 
+func (repository *CustomerRepository) runCredentialRepushWithWorkspaceLease(
+	ctx context.Context,
+	job credentialRepushJob,
+	now time.Time,
+	fn func(context.Context),
+) {
+	workspaceID := normalizeHubWorkspaceID(job.WorkspaceID)
+	hubID := strings.TrimSpace(job.Config.InternalID)
+	if hubID == "" {
+		hubID = strings.TrimSpace(job.HubID)
+	}
+	if hubID == "" || workspaceID == "" {
+		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", job.HubAccountID,
+			"workspace repush lease key is incomplete", now.Add(credentialRepushBackoff(job.AttemptCount)), now)
+		return
+	}
+	ownerID := "repush:" + strings.TrimSpace(job.ID)
+	err := repository.withHubWorkspaceLeases(ctx, hubID, []string{workspaceID}, workspaceLeaseOwnerPush, ownerID, func(lockCtx context.Context) error {
+		// Re-read suppression only after the lease is acquired. This closes the
+		// race where a disabled scan quarantines the workspace between claim and
+		// the outbound credential write.
+		if reason := repository.hubWorkspacePushSkipReason(lockCtx, hubID, job.Config.HubType, workspaceID); reason != "" {
+			_ = repository.finishCredentialRepush(lockCtx, job, "skipped", "none", job.HubAccountID, reason, now, now)
+			return nil
+		}
+		fn(lockCtx)
+		return nil
+	})
+	if err == nil {
+		return
+	}
+	next := now.Add(credentialRepushBackoff(job.AttemptCount))
+	message := err.Error()
+	if errors.Is(err, ErrHubWorkspaceLockBusy) {
+		next = now.Add(2 * time.Second)
+		message = "workspace repush lease busy"
+	}
+	_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", job.HubAccountID, message, next, now)
+}
+
 func (repository *CustomerRepository) applyCredentialRepushJob(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	job credentialRepushJob,
+	accountID int64,
+	now time.Time,
+) {
+	repository.runCredentialRepushWithWorkspaceLease(ctx, job, now, func(lockCtx context.Context) {
+		repository.applyCredentialRepushJobLocked(lockCtx, adapter, job, accountID, now)
+	})
+}
+
+func (repository *CustomerRepository) applyCredentialRepushJobLocked(
 	ctx context.Context,
 	adapter *CustomerHubHTTPAdapter,
 	job credentialRepushJob,
@@ -1124,7 +1188,7 @@ func (repository *CustomerRepository) applyCredentialRepushJob(
 		return
 	}
 	idempotencyKey := "credential-repush:" + job.DeliveryItemID + ":" + job.Fingerprint
-	jobCtx, jobCancel := context.WithTimeout(context.Background(), credentialRepushJobTimeout())
+	jobCtx, jobCancel := context.WithTimeout(ctx, credentialRepushJobTimeout())
 	defer jobCancel()
 	if err := adapter.ApplySub2OAuthCredentials(jobCtx, accountID, credentialJSON, idempotencyKey); err != nil {
 		if isSub2AccountNotFound(err) {
@@ -1166,6 +1230,21 @@ func (repository *CustomerRepository) reimportCredentialRepushSub2Job(
 	job credentialRepushJob,
 	now time.Time,
 ) {
+	repository.runCredentialRepushWithWorkspaceLease(ctx, job, now, func(lockCtx context.Context) {
+		repository.reimportCredentialRepushSub2JobLocked(lockCtx, adapter, job, now)
+	})
+}
+
+func (repository *CustomerRepository) reimportCredentialRepushSub2JobLocked(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	job credentialRepushJob,
+	now time.Time,
+) {
+	if reason := repository.hubWorkspacePushSkipReason(ctx, job.Config.InternalID, job.Config.HubType, job.WorkspaceID); reason != "" {
+		_ = repository.finishCredentialRepush(ctx, job, "skipped", "none", job.HubAccountID, reason, now, now)
+		return
+	}
 	if job.AttemptCount >= credentialRepushMaxAttempts {
 		_ = repository.finishCredentialRepush(ctx, job, "manual_review", "failed", "", "max attempts exceeded", now, now)
 		return
@@ -1253,7 +1332,7 @@ func (repository *CustomerRepository) importCredentialRepushSub2(
 		_ = repository.finishCredentialRepush(ctx, job, "retryable", "none", hubAccountID, err.Error(), now.Add(credentialRepushBackoff(job.AttemptCount)), now)
 		return
 	}
-	verifyCtx, verifyCancel := context.WithTimeout(context.Background(), credentialRepushJobTimeout())
+	verifyCtx, verifyCancel := context.WithTimeout(ctx, credentialRepushJobTimeout())
 	defer verifyCancel()
 	verify, verifyErr := reimport.TestSub2Account(verifyCtx, accountID)
 	if verifyErr != nil || verify.HubUnauthorized || verify.AccountUnauthorized || !verify.OK {
@@ -1274,6 +1353,17 @@ func (repository *CustomerRepository) importCredentialRepushSub2(
 // applyCredentialRepushCPAJob refreshes one CPA auth-file by posting a complete
 // JSON under the stable cpaFilename. CLIProxyAPI writeAuthFile overwrites same path.
 func (repository *CustomerRepository) applyCredentialRepushCPAJob(
+	ctx context.Context,
+	adapter *CustomerHubHTTPAdapter,
+	job credentialRepushJob,
+	now time.Time,
+) {
+	repository.runCredentialRepushWithWorkspaceLease(ctx, job, now, func(lockCtx context.Context) {
+		repository.applyCredentialRepushCPAJobLocked(lockCtx, adapter, job, now)
+	})
+}
+
+func (repository *CustomerRepository) applyCredentialRepushCPAJobLocked(
 	ctx context.Context,
 	adapter *CustomerHubHTTPAdapter,
 	job credentialRepushJob,
@@ -1347,7 +1437,7 @@ func (repository *CustomerRepository) applyCredentialRepushCPAJob(
 		return
 	}
 	idempotencyKey := "credential-repush-cpa:" + job.DeliveryItemID + ":" + job.Fingerprint
-	jobCtx, jobCancel := context.WithTimeout(context.Background(), credentialRepushJobTimeout())
+	jobCtx, jobCancel := context.WithTimeout(ctx, credentialRepushJobTimeout())
 	defer jobCancel()
 	if _, err := adapter.Import(jobCtx, SupplyImportOperation{
 		OrderID:        "credential-repush",

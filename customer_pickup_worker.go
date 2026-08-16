@@ -60,6 +60,12 @@ func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Co
 			             AND unit.expires_at >= clock_timestamp()+interval '10 minutes'
 			             AND identity.status='ready'
 			             AND COALESCE(identity.workspace_external_id,'') <> ''
+			             AND NOT EXISTS (
+			                 SELECT 1
+			                 FROM workspace_supply_suppressions suppression
+			                 WHERE suppression.workspace_id=lower(btrim(identity.workspace_external_id))
+			                   AND suppression.state='active'
+			             )
 			             AND (
 			                 pickup.expiry_bucket_start IS NULL
 			                 OR (

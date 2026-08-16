@@ -63,6 +63,9 @@ var requiredSupplyMigrations = []string{
 	"059_agent_deduct.sql",
 	"060_customer_hub_forecast.sql",
 	"061_agent_order_lookup.sql",
+	"062_workspace_supply_suppression.sql",
+	"063_workspace_supply_suppression_fencing.sql",
+	"064_workspace_supply_suppression_trigger_repair.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -790,6 +793,183 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		{
 			label: "customer_sub2_proxy_failovers due index",
 			query: `SELECT to_regclass('customer_sub2_proxy_failovers_due_idx') IS NOT NULL`,
+		},
+		{
+			label: "workspace_supply_suppressions core columns",
+			query: `SELECT count(*)=15
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='workspace_supply_suppressions'
+				  AND column_name IN (
+				    'workspace_id','state','reason_code','reason','source_hub_id',
+				    'source_hub_type','source_reference','generation','detected_at',
+				    'last_signal_at','cleared_at','cleared_by_identity_id',
+				    'cleared_fingerprint','updated_at','version'
+				  )`,
+		},
+		{
+			label: "workspace_supply_suppressions key column shapes",
+			query: `SELECT count(*)=7
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='workspace_supply_suppressions'
+				  AND (
+				    (column_name='workspace_id' AND data_type='text' AND is_nullable='NO')
+				    OR (column_name='state' AND data_type='text' AND is_nullable='NO')
+				    OR (column_name='reason_code' AND data_type='text' AND is_nullable='NO')
+				    OR (column_name='generation' AND data_type='bigint' AND is_nullable='NO')
+				    OR (column_name='detected_at' AND data_type='timestamp with time zone' AND is_nullable='NO')
+				    OR (column_name='last_signal_at' AND data_type='timestamp with time zone' AND is_nullable='NO')
+				    OR (column_name='version' AND data_type='bigint' AND is_nullable='NO')
+				  )`,
+		},
+		{
+			label: "workspace_hub_cleanup_jobs core columns",
+			query: `SELECT count(*)=15
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='workspace_hub_cleanup_jobs'
+				  AND column_name IN (
+				    'workspace_id','hub_connection_id','suppression_generation','state',
+				    'rerun_requested','attempt_count','next_attempt_at','lease_until',
+				    'lease_token','last_error','deleted_count','created_at','updated_at',
+				    'completed_at','version'
+				  )`,
+		},
+		{
+			label: "workspace_hub_cleanup_jobs fencing column shapes",
+			query: `SELECT count(*)=5
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='workspace_hub_cleanup_jobs'
+				  AND (
+				    (column_name='suppression_generation' AND data_type='bigint' AND is_nullable='NO')
+				    OR (column_name='rerun_requested' AND data_type='boolean' AND is_nullable='NO' AND column_default='false')
+				    OR (column_name='lease_until' AND data_type='timestamp with time zone' AND is_nullable='YES')
+				    OR (column_name='lease_token' AND data_type='uuid' AND is_nullable='YES')
+				    OR (column_name='version' AND data_type='bigint' AND is_nullable='NO')
+				  )`,
+		},
+		{
+			label: "workspace suppression marker columns",
+			query: `SELECT count(*)=4
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name IN ('supply_identities','supply_units')
+				  AND (
+				    (column_name='workspace_suppression_generation' AND data_type='bigint' AND is_nullable='YES')
+				    OR (column_name='workspace_suppression_previous_status' AND data_type='text' AND is_nullable='YES')
+				  )`,
+		},
+		{
+			label: "workspace suppression primary and marker constraints",
+			query: `SELECT count(*)=4
+				FROM pg_constraint constraint_record
+				WHERE constraint_record.convalidated
+				  AND (
+				    (constraint_record.conrelid=to_regclass('workspace_supply_suppressions')
+				      AND constraint_record.conname='workspace_supply_suppressions_pkey'
+				      AND constraint_record.contype='p')
+				    OR (constraint_record.conrelid=to_regclass('workspace_hub_cleanup_jobs')
+				      AND constraint_record.conname='workspace_hub_cleanup_jobs_pkey'
+				      AND constraint_record.contype='p')
+				    OR (constraint_record.conrelid=to_regclass('supply_identities')
+				      AND constraint_record.conname='supply_identities_workspace_suppression_check'
+				      AND constraint_record.contype='c')
+				    OR (constraint_record.conrelid=to_regclass('supply_units')
+				      AND constraint_record.conname='supply_units_workspace_suppression_check'
+				      AND constraint_record.contype='c')
+				  )`,
+		},
+		{
+			label: "workspace suppression state constraints",
+			query: `SELECT count(*)=4
+				FROM pg_constraint constraint_record
+				WHERE constraint_record.conrelid=to_regclass('workspace_supply_suppressions')
+				  AND constraint_record.convalidated
+				  AND constraint_record.conname IN (
+				    'workspace_supply_suppressions_check',
+				    'workspace_supply_suppressions_state_check',
+				    'workspace_supply_suppressions_reason_code_check',
+				    'workspace_supply_suppressions_source_hub_type_check'
+				  )`,
+		},
+		{
+			label: "workspace cleanup state constraints",
+			query: `SELECT count(*)=5
+				FROM pg_constraint constraint_record
+				WHERE constraint_record.conrelid=to_regclass('workspace_hub_cleanup_jobs')
+				  AND constraint_record.convalidated
+				  AND constraint_record.conname IN (
+				    'workspace_hub_cleanup_jobs_suppression_generation_check',
+				    'workspace_hub_cleanup_jobs_state_check',
+				    'workspace_hub_cleanup_jobs_attempt_count_check',
+				    'workspace_hub_cleanup_jobs_deleted_count_check',
+				    'workspace_hub_cleanup_jobs_version_check'
+				  )`,
+		},
+		{
+			label: "workspace cleanup cascade foreign keys",
+			query: `SELECT count(*)=2
+				FROM pg_constraint constraint_record
+				WHERE constraint_record.conrelid=to_regclass('workspace_hub_cleanup_jobs')
+				  AND constraint_record.contype='f'
+				  AND constraint_record.confdeltype='c'
+				  AND constraint_record.conname IN (
+				    'workspace_hub_cleanup_jobs_workspace_id_fkey',
+				    'workspace_hub_cleanup_jobs_hub_connection_id_fkey'
+				  )`,
+		},
+		{
+			label: "workspace suppression guard triggers",
+			query: `SELECT count(*)=2
+				FROM pg_trigger trigger_record
+				JOIN pg_proc function_record ON function_record.oid=trigger_record.tgfoid
+				WHERE NOT trigger_record.tgisinternal
+				  AND trigger_record.tgenabled IN ('O','A')
+				  AND trigger_record.tgtype::integer=23
+				  AND (
+				    (trigger_record.tgrelid=to_regclass('supply_identities')
+				      AND trigger_record.tgname='supply_identities_workspace_suppression_guard'
+				      AND function_record.proname='enforce_workspace_identity_suppression')
+				    OR (trigger_record.tgrelid=to_regclass('supply_units')
+				      AND trigger_record.tgname='supply_units_workspace_suppression_guard'
+				      AND function_record.proname='enforce_workspace_unit_suppression')
+				  )`,
+		},
+		{
+			label: "workspace suppression partial indexes",
+			query: `SELECT count(*)=6
+				FROM (VALUES
+				  ('workspace_supply_suppressions_active_idx','(last_signal_at, workspace_id)'),
+				  ('workspace_hub_cleanup_jobs_due_idx','(next_attempt_at, workspace_id, hub_connection_id)'),
+				  ('customer_delivery_warranties_hub_account_workspace_idx','(hub_id, lower(btrim(hub_account_id)))'),
+				  ('supply_adapter_operations_hub_reference_success_idx','(hub_id, lower(btrim(external_reference)))'),
+				  ('supply_identities_workspace_suppression_idx','(workspace_suppression_generation, workspace_external_id)'),
+				  ('supply_units_workspace_suppression_idx','(workspace_suppression_generation, identity_id)')
+				) AS expected(index_name,key_shape)
+				JOIN pg_class index_class ON index_class.relname=expected.index_name
+				JOIN pg_namespace index_namespace ON index_namespace.oid=index_class.relnamespace
+				JOIN pg_index index_record ON index_record.indexrelid=index_class.oid
+				WHERE index_namespace.nspname=current_schema()
+				  AND index_record.indisvalid AND index_record.indisready
+				  AND index_record.indpred IS NOT NULL
+				  AND position(expected.key_shape in pg_get_indexdef(index_record.indexrelid))>0`,
+		},
+		{
+			label: "workspace cleanup running lease index",
+			query: `SELECT EXISTS(
+				SELECT 1
+				FROM pg_class index_class
+				JOIN pg_namespace index_namespace ON index_namespace.oid=index_class.relnamespace
+				JOIN pg_index index_record ON index_record.indexrelid=index_class.oid
+				WHERE index_namespace.nspname=current_schema()
+				  AND index_class.relname='workspace_hub_cleanup_jobs_running_lease_idx'
+				  AND index_record.indisvalid AND index_record.indisready
+				  AND index_record.indpred IS NOT NULL
+				  AND position('(lease_until, workspace_id, hub_connection_id)' in pg_get_indexdef(index_record.indexrelid))>0
+				  AND position('running' in pg_get_expr(index_record.indpred,index_record.indrelid))>0
+			)`,
 		},
 	}
 	for _, check := range checks {

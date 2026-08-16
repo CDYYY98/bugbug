@@ -212,6 +212,27 @@ func TestCustomerHubProjectionDueLimitsLargeJSONPersistence(t *testing.T) {
 	}
 }
 
+func TestCustomerHubExplicitDisabledScanDue(t *testing.T) {
+	tests := []struct {
+		name          string
+		hubType       string
+		projectionDue bool
+		want          bool
+	}{
+		{name: "CPA between projection samples", hubType: "cpa", want: true},
+		{name: "CPA projection sample", hubType: "CPA", projectionDue: true, want: true},
+		{name: "Sub2 between projection samples", hubType: "sub2api", want: false},
+		{name: "Sub2 projection sample", hubType: "sub2api", projectionDue: true, want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := customerHubExplicitDisabledScanDue(test.hubType, test.projectionDue); got != test.want {
+				t.Fatalf("due=%v want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestScanCustomerHubStatusTargetKeepsCooldownState(t *testing.T) {
 	lastExecution := time.Date(2026, time.August, 16, 11, 55, 0, 0, time.UTC)
 	scanner := customerHubStatusTargetScannerFunc(func(dest ...any) error {
@@ -722,10 +743,11 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	future := now.Add(24 * time.Hour).Unix()
 	var capacityReads atomic.Int32
+	var disabledReads atomic.Int32
 	var usageReads atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch {
-		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
+		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath && request.URL.Query().Get("group") != "":
 			if request.Header.Get("Authorization") != "" {
 				t.Errorf("capacity request unexpectedly used Authorization=%q", request.Header.Get("Authorization"))
 			}
@@ -742,6 +764,23 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 					"status": "active", "schedulable": true, "auto_pause_on_expired": true, "expires_at": future,
 				}},
 				"total": 1, "pages": 1,
+			}})
+		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath:
+			if request.Header.Get("Authorization") != "" {
+				t.Errorf("disabled scan unexpectedly used Authorization=%q", request.Header.Get("Authorization"))
+			}
+			if request.Header.Get("x-api-key") != "status-round-admin-api-key" {
+				t.Errorf("disabled scan API key=%q", request.Header.Get("x-api-key"))
+			}
+			query := request.URL.Query()
+			if query.Get("page") != "1" || query.Get("page_size") != "20" ||
+				query.Get("sort_by") != "id" || query.Get("sort_order") != "asc" {
+				t.Errorf("disabled scan query=%s", request.URL.RawQuery)
+			}
+			disabledReads.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{}, "total": 0, "page": 1, "page_size": 20, "pages": 1,
 			}})
 		case request.Method == http.MethodGet && request.URL.Path == sub2UsageOverviewPath:
 			if request.URL.Query().Get("group_id") != "917" || request.URL.Query().Get("time_range") != "1h" || request.URL.Query().Get("platform") != "openai" {
@@ -792,6 +831,9 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 	}
 	if got := capacityReads.Load(); got != 1 {
 		t.Fatalf("capacity reads=%d want 1", got)
+	}
+	if got := disabledReads.Load(); got != 1 {
+		t.Fatalf("disabled scans=%d want 1", got)
 	}
 	if got := usageReads.Load(); got != 1 {
 		t.Fatalf("usage reads=%d want 1", got)

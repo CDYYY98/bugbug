@@ -696,6 +696,13 @@ func (repository *CustomerRepository) finaliseParallelDelivery(ctx context.Conte
 		return CustomerPickupTakeResult{}, fmt.Errorf("begin parallel finalise: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	workspaceIDs := make([]string, 0, len(batch.Items))
+	for _, item := range batch.Items {
+		workspaceIDs = append(workspaceIDs, item.WorkspaceID)
+	}
+	if err := lockWorkspaceSuppressionsTx(ctx, tx, workspaceIDs); err != nil {
+		return CustomerPickupTakeResult{}, err
+	}
 	var holdID, orderState, requestedBy string
 	var quantity, delivered, outstanding int
 	var chargedTotal, releasedTotal int64
@@ -891,7 +898,18 @@ func (repository *CustomerRepository) finaliseParallelDelivery(ctx context.Conte
 			return CustomerPickupTakeResult{}, err
 		}
 	}
-	command, err = tx.Exec(ctx, `UPDATE supply_units SET status='delivered',updated_at=$2,version=version+1 WHERE id=ANY($1::uuid[]) AND status='reserved'`, unitIDs, now)
+	command, err = tx.Exec(ctx, `
+		UPDATE supply_units unit
+		SET status='delivered',updated_at=$2,version=unit.version+1
+		WHERE unit.id=ANY($1::uuid[]) AND unit.status='reserved'
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM supply_identities identity
+			JOIN workspace_supply_suppressions suppression
+			  ON suppression.workspace_id=lower(btrim(identity.workspace_external_id))
+			 AND suppression.state='active'
+			WHERE identity.id=unit.identity_id
+		  )`, unitIDs, now)
 	if err != nil {
 		return CustomerPickupTakeResult{}, fmt.Errorf("deliver parallel units: %w", err)
 	}

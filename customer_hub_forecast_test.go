@@ -103,6 +103,28 @@ func TestBuildCustomerHubSupplyForecastClampsCurrentExpiryBucket(t *testing.T) {
 	}
 }
 
+func TestBuildCustomerHubSupplyForecastRejectsExpiredOrInexactInputs(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 2, 0, 0, time.UTC)
+	tests := []struct {
+		name   string
+		exact  bool
+		expiry time.Time
+		reason string
+	}{
+		{name: "inexact_precedes_expiry_validation", exact: false, expiry: now.Add(-time.Minute), reason: "expiry_data_incomplete"},
+		{name: "expires_now", exact: true, expiry: now, reason: "expired_schedulable_account"},
+		{name: "expired", exact: true, expiry: now.Add(-time.Minute), reason: "expired_schedulable_account"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			forecast := buildCustomerHubSupplyForecast(now, 30*time.Minute, 1, []time.Time{test.expiry}, test.exact)
+			if forecast.State != "unknown" || forecast.Reason != test.reason || len(forecast.Points) != 0 {
+				t.Fatalf("forecast=%+v", forecast)
+			}
+		})
+	}
+}
+
 func TestCustomerHubSupplyForecastSeparatesCoverageWatermarkAndReplenish(t *testing.T) {
 	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
 	forecast := buildCustomerHubSupplyForecast(now, 30*time.Minute, 2, []time.Time{
@@ -142,7 +164,7 @@ func TestCustomerHubForecastDecisionRequiresCompleteSupplyData(t *testing.T) {
 	}
 	available, triggered := customerHubForecastDecision(CustomerHubCapacitySnapshot{
 		Available: projected, CurrentAvailable: &current, SupplyForecast: unknown,
-	}, 0, 1)
+	}, 0, 1, false)
 	if available != 3 || triggered {
 		t.Fatalf("unknown expiry data selected available=%d trigger=%v", available, triggered)
 	}
@@ -150,9 +172,34 @@ func TestCustomerHubForecastDecisionRequiresCompleteSupplyData(t *testing.T) {
 	unknown.State = "ready"
 	available, triggered = customerHubForecastDecision(CustomerHubCapacitySnapshot{
 		Available: projected, CurrentAvailable: &current, SupplyForecast: unknown,
-	}, 0, 1)
+	}, 0, 1, false)
 	if available != 1 || !triggered {
 		t.Fatalf("ready forecast selected available=%d trigger=%v", available, triggered)
+	}
+}
+
+func TestCustomerHubForecastDecisionUsesWindowMinimumOnlyForProjectedInterruption(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	current := 1
+	projected := 1
+	minimum := 0
+	forecast := &CustomerHubSupplyForecast{
+		State: "ready", AvailableNow: current, ProjectedSchedulableAtLead: &projected,
+		MinimumSchedulableWithinLead: &minimum,
+		Points: []CustomerHubSupplyPoint{
+			{At: now, SchedulableAccounts: 1},
+			{At: now.Add(5 * time.Minute), SchedulableAccounts: 0},
+			{At: now.Add(12 * time.Minute), SchedulableAccounts: 1},
+		},
+	}
+	snapshot := CustomerHubCapacitySnapshot{Available: current, CurrentAvailable: &current, SupplyForecast: forecast}
+	available, triggered := customerHubForecastDecision(snapshot, 0, 0, true)
+	if available != 0 || !triggered {
+		t.Fatalf("projected interruption decision available=%d triggered=%v", available, triggered)
+	}
+	available, triggered = customerHubForecastDecision(snapshot, 0, 0, false)
+	if available != 1 || triggered {
+		t.Fatalf("legacy ETA decision available=%d triggered=%v", available, triggered)
 	}
 }
 
@@ -369,8 +416,10 @@ func TestCustomerHubProjectionSanitizersDownsampleAndKeepEndpoints(t *testing.T)
 		t.Fatalf("usage downsample endpoints=%d first=%s last=%s", len(sanitizedUsage.Points), sanitizedUsage.Points[0].BucketAt, sanitizedUsage.Points[len(sanitizedUsage.Points)-1].BucketAt)
 	}
 
+	minimum := 3
 	supply := &CustomerHubSupplyForecast{
 		State: "ready", ObservedAt: now, PolicyReason: "hub_capacity_approximate",
+		MinimumSchedulableWithinLead: &minimum, QuotaState: "partial", QuotaAccountsObserved: 2,
 		Points: make([]CustomerHubSupplyPoint, 600),
 	}
 	for index := range supply.Points {
@@ -380,7 +429,9 @@ func TestCustomerHubProjectionSanitizersDownsampleAndKeepEndpoints(t *testing.T)
 	if len(sanitizedSupply.Points) != customerHubPersistedSupplyPointLimit ||
 		!sanitizedSupply.Points[0].At.Equal(supply.Points[0].At) ||
 		!sanitizedSupply.Points[len(sanitizedSupply.Points)-1].At.Equal(supply.Points[len(supply.Points)-1].At) ||
-		sanitizedSupply.PolicyReason != "hub_capacity_approximate" {
+		sanitizedSupply.PolicyReason != "hub_capacity_approximate" ||
+		sanitizedSupply.MinimumSchedulableWithinLead == nil || *sanitizedSupply.MinimumSchedulableWithinLead != 3 ||
+		sanitizedSupply.QuotaState != "partial" || sanitizedSupply.QuotaAccountsObserved != 2 {
 		t.Fatalf("supply downsample endpoints=%d first=%s last=%s", len(sanitizedSupply.Points), sanitizedSupply.Points[0].At, sanitizedSupply.Points[len(sanitizedSupply.Points)-1].At)
 	}
 }

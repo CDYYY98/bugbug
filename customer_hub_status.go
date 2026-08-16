@@ -201,12 +201,10 @@ func scanCustomerHubStatusTarget(scanner customerHubStatusTargetScanner, target 
 	return nil
 }
 
-// customerHubCoverageFromExpiry calculates the point at which the current
-// normal, schedulable account count will reach the policy low watermark. It
-// deliberately does not turn token usage into a quota forecast: Sub2 exposes
-// traffic metering, not an upstream OAuth balance. The result is useful only
-// when every account expiry was read exactly and no expired account is being
-// manually kept in the scheduling pool.
+// customerHubCoverageFromExpiry calculates the first point at which the
+// current normal supply reaches the policy low watermark. New Sub2 snapshots
+// include account expiry and quota reset events; legacy callers fall back to
+// their expiry-only list.
 func customerHubCoverageFromExpiry(snapshot CustomerHubCapacitySnapshot, watermark int) (until *time.Time, openEnded, unknown, belowWatermark bool) {
 	if watermark < 0 {
 		watermark = 0
@@ -217,6 +215,28 @@ func customerHubCoverageFromExpiry(snapshot CustomerHubCapacitySnapshot, waterma
 	remaining := snapshot.NormalAvailable
 	if remaining <= watermark {
 		return nil, false, false, true
+	}
+	if snapshot.NormalSupplyEvents != nil {
+		deltas := make(map[time.Time]int, len(snapshot.NormalSupplyEvents))
+		for _, event := range snapshot.NormalSupplyEvents {
+			if event.At.IsZero() || event.At.Before(snapshot.ObservedAt.UTC()) {
+				continue
+			}
+			deltas[event.At.UTC()] += event.Delta
+		}
+		times := make([]time.Time, 0, len(deltas))
+		for at := range deltas {
+			times = append(times, at)
+		}
+		sort.Slice(times, func(left, right int) bool { return times[left].Before(times[right]) })
+		for _, at := range times {
+			remaining = max(0, remaining+deltas[at])
+			if remaining <= watermark {
+				value := at.UTC()
+				return &value, false, false, false
+			}
+		}
+		return nil, true, false, false
 	}
 	expiries := append([]time.Time(nil), snapshot.NormalExpiryTimes...)
 	sort.Slice(expiries, func(left, right int) bool { return expiries[left].Before(expiries[right]) })

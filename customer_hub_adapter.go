@@ -118,6 +118,7 @@ type CustomerHubCapacitySnapshot struct {
 	// These fields only exist while a sanitized aggregate is being assembled.
 	// They are never serialized, persisted, or exposed to a customer.
 	NormalExpiryTimes         []time.Time                `json:"-"`
+	NormalSupplyEvents        []customerHubSupplyEvent   `json:"-"`
 	NonExpiringNormalAccounts int                        `json:"-"`
 	ObservedAt                time.Time                  `json:"observed_at"`
 	Status                    string                     `json:"status"`

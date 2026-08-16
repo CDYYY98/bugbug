@@ -211,6 +211,41 @@ for (const [base, remain, span, want] of cases) {
 	}
 }
 
+func TestCustomerPortalLocksPickupCreateButtonsWhileInFlight(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`function setPickupCreateBusy`,
+		`if(orderActionActive('new-order'))return null`,
+		`setPickupCreateBusy(true)`,
+		`setPickupCreateBusy(false)`,
+		`await createPickupOrder({product,quantity},{successToast:`,
+		`$('#pickup-slot-buy')&&($('#pickup-slot-buy').onclick=async()=>{if(orderActionActive('new-order'))return;`,
+		`$('#pickup-fresh-reserve')&&($('#pickup-fresh-reserve').onclick=async()=>{if(orderActionActive('new-order'))return;`,
+		`$('#create-order').onclick=async()=>{if(orderActionActive('new-order'))return;`,
+		`function rememberCreatedPickupOrder`,
+		`rememberCreatedPickupOrder(order)`,
+		`Promise.all([loadAttentionOrders({allowPageFallback:true,mode:'mutation'}),loadDownloadableOrders({allowPageFallback:true,mode:'mutation'})`,
+		`targets.slice(0,8)`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer pickup create lock missing %q", fragment)
+		}
+	}
+	history := strings.Index(page, `id="pickup-history-list"`)
+	attention := strings.Index(page, `id="manual-order-list"`)
+	if history < 0 || attention < 0 || history > attention {
+		t.Fatal("completed pickup history must render above the attention queue")
+	}
+	for _, stale := range []string{
+		`key='pickup-'+Date.now()+'-'+Math.random()`,
+		`$('#create-order').onclick=async e=>{`,
+	} {
+		if strings.Contains(page, stale) {
+			t.Fatalf("customer pickup create still allows unlocked duplicate submits %q", stale)
+		}
+	}
+}
+
 func TestCustomerPortalQuoteUsesSelectedShelfBucket(t *testing.T) {
 	page := customerPortalPage(t)
 	for _, fragment := range []string{

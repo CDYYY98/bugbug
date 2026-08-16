@@ -20,14 +20,16 @@ const (
 	// The actual per-Hub interval is stored on customer_hub_connections. This
 	// small worker tick only makes the shortest supported five-second interval
 	// observable without turning every connection into a five-second poll.
-	customerHubStatusWorkerTick            = 5 * time.Second
-	customerHubStatusStaleMultiplier       = 3
-	customerHubStatusRequestTimeout        = 15 * time.Second
-	customerHubStatusRoundTimeout          = 45 * time.Second
-	customerHubStatusRoundLimit            = 50
-	customerHubStatusMaxConcurrent         = 4
-	customerHubUsageSampleInterval         = time.Minute
-	customerHubUsageStaleAfter             = 3 * customerHubUsageSampleInterval
+	customerHubStatusWorkerTick      = 5 * time.Second
+	customerHubStatusStaleMultiplier = 3
+	customerHubStatusRequestTimeout  = 15 * time.Second
+	customerHubStatusRoundTimeout    = 45 * time.Second
+	customerHubStatusRoundLimit      = 50
+	customerHubStatusMaxConcurrent   = 4
+	customerHubUsageSampleInterval   = time.Minute
+	customerHubUsageStaleAfter       = 3 * customerHubUsageSampleInterval
+	customerHubProjectionInterval    = time.Minute
+	customerHubProjectionStaleAfter  = 3 * customerHubProjectionInterval
 )
 
 // CustomerHubStatus is the customer-safe projection of a Hub capacity sample.
@@ -35,44 +37,50 @@ const (
 // Hub error text. A nil account/capacity value is different from zero: it means
 // the Hub did not return a usable sample.
 type CustomerHubStatus struct {
-	HubID                  string     `json:"hub_id"`
-	HubType                string     `json:"hub_type"`
-	Label                  string     `json:"label"`
-	LivePushEnabled        bool       `json:"live_push_enabled"`
-	State                  string     `json:"state"`
-	ObservedAt             *time.Time `json:"observed_at,omitempty"`
-	SchedulableAccounts    *int64     `json:"schedulable_accounts,omitempty"`
-	AccountConcurrency     int        `json:"account_concurrency"`
-	ConfiguredCapacity     *int64     `json:"configured_capacity,omitempty"`
-	ExpiredAccounts        int64      `json:"expired_accounts"`
-	ExpiryOverrideAccounts int64      `json:"expiry_override_accounts"`
-	NonNormalAccounts      int64      `json:"non_normal_accounts"`
-	TemporarilyUnavailable int64      `json:"temporarily_unavailable_accounts"`
-	UnknownExpiryAccounts  int64      `json:"unknown_expiry_accounts"`
-	ExpiringWithin24Hours  int64      `json:"expiring_within_24_hours"`
-	CoverageUntilAt        *time.Time `json:"coverage_until_at,omitempty"`
-	CoverageWatermark      int        `json:"coverage_watermark"`
-	CoverageHorizonOpen    bool       `json:"coverage_horizon_open_ended"`
-	CoverageHorizonUnknown bool       `json:"coverage_horizon_unknown"`
-	CoverageBelowWatermark bool       `json:"coverage_below_watermark"`
-	UsageObservedAt        *time.Time `json:"usage_observed_at,omitempty"`
-	UsageWindowStart       *time.Time `json:"usage_window_start,omitempty"`
-	UsageWindowEnd         *time.Time `json:"usage_window_end,omitempty"`
-	UsageRequestCount      *int64     `json:"usage_request_count,omitempty"`
-	UsageTokenConsumed     *int64     `json:"usage_token_consumed,omitempty"`
-	MonitorIntervalSeconds int        `json:"monitor_interval_seconds"`
-	Approximate            bool       `json:"approximate"`
-	ErrorCode              string     `json:"error_code,omitempty"`
-	MonitorGroupConfigured bool       `json:"monitor_group_configured"`
+	HubID                  string                     `json:"hub_id"`
+	HubType                string                     `json:"hub_type"`
+	Label                  string                     `json:"label"`
+	LivePushEnabled        bool                       `json:"live_push_enabled"`
+	State                  string                     `json:"state"`
+	ObservedAt             *time.Time                 `json:"observed_at,omitempty"`
+	SchedulableAccounts    *int64                     `json:"schedulable_accounts,omitempty"`
+	AccountConcurrency     int                        `json:"account_concurrency"`
+	ConfiguredCapacity     *int64                     `json:"configured_capacity,omitempty"`
+	ExpiredAccounts        int64                      `json:"expired_accounts"`
+	ExpiryOverrideAccounts int64                      `json:"expiry_override_accounts"`
+	NonNormalAccounts      int64                      `json:"non_normal_accounts"`
+	TemporarilyUnavailable int64                      `json:"temporarily_unavailable_accounts"`
+	UnknownExpiryAccounts  int64                      `json:"unknown_expiry_accounts"`
+	ExpiringWithin24Hours  int64                      `json:"expiring_within_24_hours"`
+	CoverageUntilAt        *time.Time                 `json:"coverage_until_at,omitempty"`
+	CoverageWatermark      int                        `json:"coverage_watermark"`
+	CoverageHorizonOpen    bool                       `json:"coverage_horizon_open_ended"`
+	CoverageHorizonUnknown bool                       `json:"coverage_horizon_unknown"`
+	CoverageBelowWatermark bool                       `json:"coverage_below_watermark"`
+	UsageObservedAt        *time.Time                 `json:"usage_observed_at,omitempty"`
+	UsageWindowStart       *time.Time                 `json:"usage_window_start,omitempty"`
+	UsageWindowEnd         *time.Time                 `json:"usage_window_end,omitempty"`
+	UsageRequestCount      *int64                     `json:"usage_request_count,omitempty"`
+	UsageTokenConsumed     *int64                     `json:"usage_token_consumed,omitempty"`
+	MonitorIntervalSeconds int                        `json:"monitor_interval_seconds"`
+	Approximate            bool                       `json:"approximate"`
+	ErrorCode              string                     `json:"error_code,omitempty"`
+	MonitorGroupConfigured bool                       `json:"monitor_group_configured"`
+	Usage                  *CustomerHubTokenTrend     `json:"usage,omitempty"`
+	Supply                 *CustomerHubSupplyForecast `json:"supply,omitempty"`
 }
 
 type customerHubStatusTarget struct {
-	ConnectionID      string
-	OrganizationID    string
-	HubID             string
-	APIKeyConfigured  bool
-	UsageCheckedAt    *time.Time
-	CoverageWatermark int
+	ConnectionID        string
+	OrganizationID      string
+	HubID               string
+	APIKeyConfigured    bool
+	UsageCheckedAt      *time.Time
+	ProjectionCheckedAt *time.Time
+	LivePushEnabled     bool
+	CoverageWatermark   int
+	ForecastLeadMinutes int
+	PolicySettings      CustomerAutoReplenishSettings
 }
 
 type customerHubStatusSample struct {
@@ -93,7 +101,10 @@ type customerHubStatusSample struct {
 	CoverageHorizonUnknown bool
 	CoverageBelowWatermark bool
 	UsageCheckedAt         *time.Time
+	ProjectionCheckedAt    *time.Time
 	Usage                  *CustomerHubUsageSnapshot
+	UsageTrend             *CustomerHubTokenTrend
+	Supply                 *CustomerHubSupplyForecast
 	Approximate            bool
 	ErrorCode              string
 }
@@ -137,6 +148,49 @@ func customerHubUsageDue(lastChecked *time.Time, now time.Time) bool {
 		return true
 	}
 	return !now.UTC().Before(lastChecked.UTC().Add(customerHubUsageSampleInterval))
+}
+
+func customerHubProjectionDue(lastChecked *time.Time, now time.Time) bool {
+	if lastChecked == nil {
+		return true
+	}
+	return !now.UTC().Before(lastChecked.UTC().Add(customerHubProjectionInterval))
+}
+
+type customerHubStatusTargetScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanCustomerHubStatusTarget(scanner customerHubStatusTargetScanner, target *customerHubStatusTarget) error {
+	if target == nil {
+		return errors.New("Hub status target is nil")
+	}
+	settings := &target.PolicySettings
+	if err := scanner.Scan(
+		&target.ConnectionID, &target.OrganizationID, &target.HubID, &target.APIKeyConfigured,
+		&target.UsageCheckedAt, &target.ProjectionCheckedAt, &target.LivePushEnabled,
+		&settings.Enabled, &settings.LowWatermark, &settings.TargetWatermark,
+		&settings.ReplenishLimit, &settings.ReplenishMinimum,
+		&settings.ReplenishOnETA, &settings.ForecastLeadMinutes,
+		&settings.ProjectedInterruptionEnabled, &settings.InterruptionLeadMinutes,
+		&settings.UtilizationTriggerEnabled, &settings.UtilizationThresholdPercent,
+		&settings.ReplenishOnSchedule, &settings.ScheduleQuantity,
+		&settings.ScheduleRemaining, &settings.NextScheduleAt,
+		&settings.CooldownMinutes, &settings.LastExecutionAt,
+	); err != nil {
+		return err
+	}
+	target.CoverageWatermark = max(settings.LowWatermark, 0)
+	lead := customerHubForecastLead(*settings)
+	if lead <= 0 {
+		lead = customerHubForecastDefaultLead
+	}
+	target.ForecastLeadMinutes = int(lead / time.Minute)
+	if target.LivePushEnabled {
+		settings.TargetHubIDs = []string{target.HubID}
+	}
+	target.PolicySettings = customerHubSupplyPolicySettingsForTarget(*settings, target.HubID)
+	return nil
 }
 
 // customerHubCoverageFromExpiry calculates the point at which the current
@@ -202,6 +256,18 @@ func snapshotCustomerHubReadOnlyCapacityAtLead(ctx context.Context, adapter *Cus
 	return adapter.SnapshotCapacity(ctx, now, forecastLead)
 }
 
+func snapshotCustomerHubPolicyUtilization(ctx context.Context, adapter *CustomerHubHTTPAdapter, settings CustomerAutoReplenishSettings, projectionDue bool, now time.Time) *int {
+	if adapter == nil || !projectionDue || !settings.Enabled || !settings.UtilizationTriggerEnabled {
+		return nil
+	}
+	concurrency, err := adapter.SnapshotConcurrency(ctx, now)
+	if err != nil {
+		return nil
+	}
+	percent := concurrency.UtilizationPercent
+	return &percent
+}
+
 func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.Context, now time.Time, limit int) ([]customerHubStatusTarget, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return nil, errors.New("customer repository is not initialized")
@@ -212,7 +278,19 @@ func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.C
 	rows, err := repository.database.pool.Query(ctx, `
 		SELECT connection.id::text, connection.organization_id::text, connection.public_id,
 		       connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0,
-		       status.usage_checked_at, COALESCE(settings.low_watermark, 0)
+		       status.usage_checked_at, status.projection_checked_at, connection.live_push_enabled,
+		       COALESCE(settings.enabled, FALSE), COALESCE(settings.low_watermark, 0),
+		       COALESCE(settings.target_watermark, 1), COALESCE(settings.replenish_limit, 1),
+		       COALESCE(settings.replenish_minimum, 1), COALESCE(settings.replenish_on_eta, FALSE),
+		       COALESCE(settings.forecast_lead_minutes, $3),
+		       COALESCE(settings.projected_interruption_enabled, FALSE),
+		       COALESCE(settings.interruption_lead_minutes, $3),
+		       COALESCE(settings.utilization_trigger_enabled, FALSE),
+		       COALESCE(settings.utilization_threshold_percent, 100),
+		       COALESCE(settings.replenish_on_schedule, FALSE),
+		       COALESCE(settings.schedule_quantity, 1),
+		       COALESCE(settings.schedule_remaining_quantity, 0), settings.next_schedule_at,
+		       COALESCE(settings.cooldown_minutes, 0), settings.last_execution_at
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status
 		  ON status.hub_connection_id = connection.id
@@ -227,7 +305,7 @@ func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.C
 			)
 		  )
 		ORDER BY status.observed_at NULLS FIRST, connection.updated_at, connection.id
-		LIMIT $2`, now.UTC(), limit)
+		LIMIT $2`, now.UTC(), limit, int(customerHubForecastDefaultLead/time.Minute))
 	if err != nil {
 		return nil, fmt.Errorf("list due Hub status targets: %w", err)
 	}
@@ -235,10 +313,7 @@ func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.C
 	targets := make([]customerHubStatusTarget, 0)
 	for rows.Next() {
 		var target customerHubStatusTarget
-		if err := rows.Scan(
-			&target.ConnectionID, &target.OrganizationID, &target.HubID, &target.APIKeyConfigured,
-			&target.UsageCheckedAt, &target.CoverageWatermark,
-		); err != nil {
+		if err := scanCustomerHubStatusTarget(rows, &target); err != nil {
 			return nil, fmt.Errorf("scan due Hub status target: %w", err)
 		}
 		targets = append(targets, target)
@@ -254,17 +329,29 @@ func (repository *CustomerRepository) loadCustomerHubStatusTarget(ctx context.Co
 		return customerHubStatusTarget{}, ErrHubNotFound
 	}
 	var target customerHubStatusTarget
-	err := repository.database.pool.QueryRow(ctx, `
+	row := repository.database.pool.QueryRow(ctx, `
 		SELECT connection.id::text, connection.organization_id::text, connection.public_id,
 		       connection.api_key_cipher IS NOT NULL AND length(connection.api_key_cipher) > 0,
-		       status.usage_checked_at, COALESCE(settings.low_watermark, 0)
+		       status.usage_checked_at, status.projection_checked_at, connection.live_push_enabled,
+		       COALESCE(settings.enabled, FALSE), COALESCE(settings.low_watermark, 0),
+		       COALESCE(settings.target_watermark, 1), COALESCE(settings.replenish_limit, 1),
+		       COALESCE(settings.replenish_minimum, 1), COALESCE(settings.replenish_on_eta, FALSE),
+		       COALESCE(settings.forecast_lead_minutes, $3),
+		       COALESCE(settings.projected_interruption_enabled, FALSE),
+		       COALESCE(settings.interruption_lead_minutes, $3),
+		       COALESCE(settings.utilization_trigger_enabled, FALSE),
+		       COALESCE(settings.utilization_threshold_percent, 100),
+		       COALESCE(settings.replenish_on_schedule, FALSE),
+		       COALESCE(settings.schedule_quantity, 1),
+		       COALESCE(settings.schedule_remaining_quantity, 0), settings.next_schedule_at,
+		       COALESCE(settings.cooldown_minutes, 0), settings.last_execution_at
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status ON status.hub_connection_id = connection.id
-		LEFT JOIN customer_auto_replenish_settings AS settings ON settings.organization_id = connection.organization_id
-		WHERE connection.public_id=$1 AND connection.organization_id=$2`, strings.TrimSpace(hubID), principal.OrganizationID).Scan(
-		&target.ConnectionID, &target.OrganizationID, &target.HubID, &target.APIKeyConfigured,
-		&target.UsageCheckedAt, &target.CoverageWatermark,
-	)
+		LEFT JOIN customer_auto_replenish_settings AS settings
+		  ON settings.organization_id = connection.organization_id
+		WHERE connection.public_id=$1 AND connection.organization_id=$2`, strings.TrimSpace(hubID), principal.OrganizationID,
+		int(customerHubForecastDefaultLead/time.Minute))
+	err := scanCustomerHubStatusTarget(row, &target)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return customerHubStatusTarget{}, ErrHubNotFound
 	}
@@ -275,12 +362,17 @@ func (repository *CustomerRepository) loadCustomerHubStatusTarget(ctx context.Co
 }
 
 func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Context, target customerHubStatusTarget, now time.Time, client *http.Client) customerHubStatusSample {
+	projectionDue := customerHubProjectionDue(target.ProjectionCheckedAt, now)
 	sample := customerHubStatusSample{
 		State:              "unavailable",
 		ObservedAt:         now.UTC(),
 		AccountConcurrency: 20,
 		CoverageWatermark:  max(0, target.CoverageWatermark),
 		ErrorCode:          "configuration_error",
+	}
+	if projectionDue {
+		checkedAt := now.UTC()
+		sample.ProjectionCheckedAt = &checkedAt
 	}
 	if !target.APIKeyConfigured {
 		sample.State = "pending"
@@ -300,7 +392,16 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 		sample.ErrorCode = customerHubStatusErrorCode(err)
 		return sample
 	}
-	snapshot, err := snapshotCustomerHubReadOnlyCapacity(requestContext, adapter, now)
+	forecastLead := time.Duration(max(target.ForecastLeadMinutes, 0)) * time.Minute
+	if forecastLead <= 0 {
+		forecastLead = customerHubForecastDefaultLead
+	}
+	var snapshot CustomerHubCapacitySnapshot
+	if config.HubType == "sub2api" {
+		snapshot, err = adapter.snapshotSub2CapacityForStatus(requestContext, now, forecastLead, projectionDue)
+	} else {
+		snapshot, err = snapshotCustomerHubReadOnlyCapacityAtLead(requestContext, adapter, now, forecastLead)
+	}
 	if err != nil {
 		sample.ErrorCode = customerHubStatusErrorCode(err)
 		return sample
@@ -324,6 +425,27 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 		sample.CoverageHorizonUnknown,
 		sample.CoverageBelowWatermark = customerHubCoverageFromExpiry(snapshot, sample.CoverageWatermark)
 	sample.Approximate = snapshot.Approximate
+	if projectionDue {
+		sample.UsageTrend = snapshot.UsageTrend
+		sample.Supply = snapshot.SupplyForecast
+		if sample.Supply != nil {
+			settings := target.PolicySettings
+			capacityReady := !customerHubCapacityRequiredForPolicy(settings) || !customerHubCapacityDataIncomplete(snapshot)
+			utilizationPercent := snapshotCustomerHubPolicyUtilization(requestContext, adapter, settings, projectionDue && capacityReady, now)
+			backlog := 0
+			if settings.Enabled {
+				var backlogErr error
+				backlog, backlogErr = repository.countAutoReplenishPushBacklog(ctx, target.OrganizationID, target.HubID)
+				if backlogErr != nil {
+					sample.Supply.PolicyReason = "push_backlog_unavailable"
+				} else {
+					_, _, _ = applyCustomerHubSupplyPolicy(sample.Supply, settings, backlog, utilizationPercent, now)
+				}
+			} else {
+				_, _, _ = applyCustomerHubSupplyPolicy(sample.Supply, settings, 0, nil, now)
+			}
+		}
+	}
 	sample.ErrorCode = ""
 	sample.State = "healthy"
 	if snapshot.Approximate {
@@ -423,6 +545,14 @@ func (repository *CustomerRepository) saveCustomerHubStatus(ctx context.Context,
 		usageRequestCount = sample.Usage.RequestCount
 		usageTokenConsumed = sample.Usage.TokenConsumed
 	}
+	usageJSON, err := marshalCustomerHubUsage(sample.UsageTrend)
+	if err != nil {
+		return fmt.Errorf("marshal Hub usage trend: %w", err)
+	}
+	supplyJSON, err := marshalCustomerHubSupply(sample.Supply)
+	if err != nil {
+		return fmt.Errorf("marshal Hub supply forecast: %w", err)
+	}
 	if _, err := repository.database.pool.Exec(ctx, `
 		INSERT INTO customer_hub_status_latest(
 			hub_connection_id, organization_id, state, observed_at,
@@ -431,15 +561,17 @@ func (repository *CustomerRepository) saveCustomerHubStatus(ctx context.Context,
 			temporarily_unavailable_accounts, unknown_expiry_accounts, expiring_within_24_hours,
 			coverage_until_at, coverage_watermark, coverage_horizon_open_ended,
 			coverage_horizon_unknown, coverage_below_watermark,
-			usage_checked_at, usage_observed_at, usage_window_start, usage_window_end,
+			usage_checked_at, projection_checked_at,
+			usage_observed_at, usage_window_start, usage_window_end,
 			usage_request_count, usage_token_consumed,
+			usage_json, supply_json,
 			approximate, error_code, updated_at
 		) VALUES (
 			$1::uuid, $2::uuid, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11, $12, $13,
 			$14, $15, $16, $17, $18,
-			$19, $20, $21, $22, $23, $24,
-			$25, $26, $27
+			$19, $20, $21, $22, $23, $24, $25,
+			$26, $27, $28, $29, $30
 		)
 		ON CONFLICT (hub_connection_id) DO UPDATE
 		SET organization_id=EXCLUDED.organization_id,
@@ -460,11 +592,14 @@ func (repository *CustomerRepository) saveCustomerHubStatus(ctx context.Context,
 			coverage_horizon_unknown=EXCLUDED.coverage_horizon_unknown,
 			coverage_below_watermark=EXCLUDED.coverage_below_watermark,
 			usage_checked_at=COALESCE(EXCLUDED.usage_checked_at, customer_hub_status_latest.usage_checked_at),
+			projection_checked_at=COALESCE(EXCLUDED.projection_checked_at, customer_hub_status_latest.projection_checked_at),
 			usage_observed_at=COALESCE(EXCLUDED.usage_observed_at, customer_hub_status_latest.usage_observed_at),
 			usage_window_start=COALESCE(EXCLUDED.usage_window_start, customer_hub_status_latest.usage_window_start),
 			usage_window_end=COALESCE(EXCLUDED.usage_window_end, customer_hub_status_latest.usage_window_end),
 			usage_request_count=COALESCE(EXCLUDED.usage_request_count, customer_hub_status_latest.usage_request_count),
 			usage_token_consumed=COALESCE(EXCLUDED.usage_token_consumed, customer_hub_status_latest.usage_token_consumed),
+			usage_json=COALESCE(EXCLUDED.usage_json, customer_hub_status_latest.usage_json),
+			supply_json=COALESCE(EXCLUDED.supply_json, customer_hub_status_latest.supply_json),
 			approximate=EXCLUDED.approximate,
 			error_code=EXCLUDED.error_code,
 			updated_at=EXCLUDED.updated_at`,
@@ -474,8 +609,10 @@ func (repository *CustomerRepository) saveCustomerHubStatus(ctx context.Context,
 		sample.TemporarilyUnavailable, sample.UnknownExpiryAccounts, sample.ExpiringWithin24Hours,
 		sample.CoverageUntilAt, sample.CoverageWatermark, sample.CoverageHorizonOpen,
 		sample.CoverageHorizonUnknown, sample.CoverageBelowWatermark,
-		sample.UsageCheckedAt, usageObservedAt, usageWindowStart, usageWindowEnd,
+		sample.UsageCheckedAt, sample.ProjectionCheckedAt,
+		usageObservedAt, usageWindowStart, usageWindowEnd,
 		usageRequestCount, usageTokenConsumed,
+		usageJSON, supplyJSON,
 		sample.Approximate, sample.ErrorCode, now.UTC()); err != nil {
 		return fmt.Errorf("save Hub status: %w", err)
 	}
@@ -585,6 +722,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 		       COALESCE(status.coverage_below_watermark, FALSE),
 		       status.usage_observed_at, status.usage_window_start, status.usage_window_end,
 		       status.usage_request_count, status.usage_token_consumed,
+		       status.usage_json, status.supply_json,
 		       COALESCE(status.approximate, FALSE), COALESCE(status.error_code, '')
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status
@@ -602,6 +740,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 		var monitorGroupID int
 		var savedState, savedError *string
 		var savedConcurrency *int
+		var usageJSON, supplyJSON []byte
 		if err := rows.Scan(
 			&item.HubID, &item.HubType, &item.Label, &item.LivePushEnabled, &configured,
 			&item.AccountConcurrency, &item.MonitorIntervalSeconds, &monitorGroupID,
@@ -614,6 +753,7 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 			&item.CoverageHorizonOpen, &item.CoverageHorizonUnknown, &item.CoverageBelowWatermark,
 			&item.UsageObservedAt, &item.UsageWindowStart, &item.UsageWindowEnd,
 			&item.UsageRequestCount, &item.UsageTokenConsumed,
+			&usageJSON, &supplyJSON,
 			&item.Approximate, &savedError,
 		); err != nil {
 			return nil, fmt.Errorf("scan Hub status: %w", err)
@@ -622,6 +762,16 @@ func (repository *CustomerRepository) ListCustomerHubStatuses(ctx context.Contex
 		item.MonitorIntervalSeconds = normalizeCustomerHubMonitorInterval(item.MonitorIntervalSeconds)
 		if savedConcurrency != nil && *savedConcurrency > 0 {
 			item.AccountConcurrency = *savedConcurrency
+		}
+		item.Usage = unmarshalCustomerHubUsage(usageJSON)
+		item.Supply = unmarshalCustomerHubSupply(supplyJSON)
+		if item.Usage != nil && item.Usage.State == "ready" && !item.Usage.ObservedAt.IsZero() &&
+			now.UTC().Sub(item.Usage.ObservedAt.UTC()) > customerHubUsageStaleAfter {
+			item.Usage.State = "stale"
+		}
+		if item.Supply != nil && item.Supply.State == "ready" && !item.Supply.ObservedAt.IsZero() &&
+			now.UTC().Sub(item.Supply.ObservedAt.UTC()) > customerHubProjectionStaleAfter {
+			item.Supply.State = "stale"
 		}
 		item.MonitorGroupConfigured = item.HubType != "sub2api" || monitorGroupID > 0
 		switch {

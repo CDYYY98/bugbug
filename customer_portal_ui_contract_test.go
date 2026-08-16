@@ -623,3 +623,77 @@ func TestCustomerPortalHubPriorityWithoutSchedulableControl(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomerPortalHubForecastUsesSingleWeakestSelectedRenderer(t *testing.T) {
+	page := customerPortalPage(t)
+	if count := strings.Count(page, "function renderHubStatus("); count != 1 {
+		t.Fatalf("Hub status renderer count=%d want 1", count)
+	}
+	for _, fragment := range []string{
+		"renderHubOverview();hubRenderInsights(payload);renderHubConnectionConfidence()",
+		"const context=selectedHubStatusContext();",
+		"function chooseWeakestForecastHub(items)",
+		"'effective_available','projected_schedulable_at_lead','available_now'",
+		"hubState==='stale'||hubState==='degraded'||hub?.approximate",
+		"const weakest=chooseWeakestForecastHub(context.items);",
+		"当前采样窗口请求",
+		"当前采样窗口 Tokens",
+		"function hubUsageWindowText",
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("Hub forecast UI missing %q", fragment)
+		}
+	}
+	for _, stale := range []string{"过去 1 小时请求", "过去 1 小时 Tokens", "最近 1 小时服务端聚合"} {
+		if strings.Contains(page, stale) {
+			t.Fatalf("Hub forecast UI still claims a complete one-hour window: %q", stale)
+		}
+	}
+}
+
+func TestCustomerPortalSelectsWeakestEffectiveHub(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	page := customerPortalPage(t)
+	lines := make([]string, 0, 3)
+	for _, prefix := range []string{
+		"function hubSupplyInsight(",
+		"function hubForecastSelectionCount(",
+		"function chooseWeakestForecastHub(",
+	} {
+		start := strings.Index(page, prefix)
+		if start < 0 {
+			t.Fatalf("customer portal missing %s", prefix)
+		}
+		end := strings.IndexByte(page[start:], '\n')
+		if end < 0 {
+			t.Fatalf("customer portal function %s is not line-delimited", prefix)
+		}
+		lines = append(lines, page[start:start+end])
+	}
+	script := strings.Join(lines, "\n") + `
+function hubStatusAccountCount(item){const value=Number(item?.schedulable_accounts);return Number.isFinite(value)&&value>=0?Math.floor(value):null}
+function hubInsightState(insight,hub){if(!insight||hub?.state==='degraded'||hub?.approximate)return 'unknown';return String(insight.state||'unknown')}
+function hubSupplyDepletionAt(supply){const value=supply?.depletion_at;if(!value)return null;const date=new Date(value);return Number.isFinite(date.getTime())?date:null}
+function hubStatusName(item){return String(item?.label||item?.hub_id||'')}
+function assert(condition,message){if(!condition)throw new Error(message)}
+const projectedRisk=[
+  {hub_id:'current-low',schedulable_accounts:40,state:'healthy',supply:{state:'ready',projected_schedulable_at_lead:30}},
+  {hub_id:'future-zero',schedulable_accounts:50,state:'healthy',supply:{state:'ready',projected_schedulable_at_lead:0}},
+];
+assert(chooseWeakestForecastHub(projectedRisk).hub_id==='future-zero','did not select the lowest projected supply');
+const effectiveRisk=[
+  {hub_id:'raw-low',schedulable_accounts:40,state:'healthy',supply:{state:'ready',projected_schedulable_at_lead:0,effective_available:15}},
+  {hub_id:'effective-low',schedulable_accounts:50,state:'healthy',supply:{state:'ready',projected_schedulable_at_lead:1,effective_available:1}},
+];
+assert(chooseWeakestForecastHub(effectiveRisk).hub_id==='effective-low','did not select the worker-aligned effective supply');
+const unknown={hub_id:'unknown',schedulable_accounts:100,state:'degraded',approximate:true,supply:null};
+assert(chooseWeakestForecastHub([projectedRisk[0],unknown]).hub_id==='unknown','unknown target did not fail closed');
+assert(hubForecastSelectionCount({schedulable_accounts:12,supply:{state:'ready',projected_schedulable_at_lead:null,effective_available:7}})===7,'null projected supply became zero');
+`
+	if output, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("weakest projected Hub selection failed: %v\n%s", err, output)
+	}
+}

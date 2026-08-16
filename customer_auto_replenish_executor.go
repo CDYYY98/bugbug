@@ -129,6 +129,7 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 		currentSet                bool
 		projectedSet              bool
 		limitingDecisionAvailable int
+		forecastTriggered         bool
 		utilizationPercent        *int
 	)
 	for _, config := range configs {
@@ -137,27 +138,38 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 			result.Reason = "hub_not_available"
 			return result, nil
 		}
-		// Preview is GET-only and must never bootstrap a monitor group.
-		snapshot, err := snapshotCustomerHubReadOnlyCapacity(ctx, adapter, now)
+		// Preview is GET-only and must never bootstrap a monitor group. Use the
+		// same forecast lead and decision helper as the live worker so a preview
+		// cannot disagree with the eventual replenishment decision.
+		forecastLead := customerHubForecastLead(settings)
+		var snapshot CustomerHubCapacitySnapshot
+		if config.HubType == "sub2api" {
+			// Token trends are sampled by the status worker. A policy preview only
+			// needs capacity and expiry data, so it must not add another metrics
+			// request to the customer-facing test action.
+			snapshot, err = adapter.snapshotSub2CapacityForStatus(ctx, now, forecastLead, false)
+		} else {
+			snapshot, err = snapshotCustomerHubReadOnlyCapacityAtLead(ctx, adapter, now, forecastLead)
+		}
 		if err != nil {
 			result.Reason = "hub_capacity_unavailable"
 			return result, nil
 		}
-		if !currentSet || snapshot.Available < result.HubSchedulable {
-			result.HubSchedulable = snapshot.Available
+		if customerHubCapacityRequiredForPolicy(settings) && customerHubCapacityDataIncomplete(snapshot) {
+			result.Reason = "hub_capacity_approximate"
+			return result, nil
+		}
+		currentAvailable := snapshot.Available
+		if snapshot.CurrentAvailable != nil {
+			currentAvailable = *snapshot.CurrentAvailable
+		}
+		if !currentSet || currentAvailable < result.HubSchedulable {
+			result.HubSchedulable = currentAvailable
 			currentSet = true
 		}
-		decisionAvailable := snapshot.Available
-		if settings.ProjectedInterruptionEnabled {
-			lead := time.Duration(settings.InterruptionLeadMinutes) * time.Minute
-			projected, projectedErr := snapshotCustomerHubReadOnlyCapacityAtLead(ctx, adapter, now, lead)
-			if projectedErr != nil {
-				result.Reason = "hub_capacity_unavailable"
-				return result, nil
-			}
-			decisionAvailable = projected.Available
-			if !projectedSet || projected.Available < *result.ProjectedSchedulable {
-				projectedAvailable := projected.Available
+		if snapshot.SupplyForecast != nil && snapshot.SupplyForecast.ProjectedSchedulableAtLead != nil {
+			projectedAvailable := *snapshot.SupplyForecast.ProjectedSchedulableAtLead
+			if !projectedSet || projectedAvailable < *result.ProjectedSchedulable {
 				result.ProjectedSchedulable = &projectedAvailable
 				projectedSet = true
 			}
@@ -171,7 +183,11 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 			result.Reason = "push_backlog_limit"
 			return result, nil
 		}
-		targetAvailable := decisionAvailable + pushBacklog
+		decisionAvailable, hubForecastTriggered := customerHubForecastDecision(
+			snapshot, pushBacklog, customerHubForecastThreshold(settings),
+		)
+		forecastTriggered = forecastTriggered || hubForecastTriggered
+		targetAvailable := decisionAvailable
 		if !effectiveSet || targetAvailable < result.EffectiveAvailable {
 			result.EffectiveAvailable = targetAvailable
 			result.PendingPushBacklog = pushBacklog
@@ -203,6 +219,9 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 		return result, nil
 	}
 	quantity, reason := calculateAutoReplenishQuantityWithUtilization(settings, result.EffectiveAvailable, now, utilizationPercent)
+	if forecastTriggered && reason == "low_watermark" {
+		reason = "forecast_watermark"
+	}
 	result.WouldTrigger = quantity > 0
 	result.SuggestedQuantity = quantity
 	if quantity == 0 {
@@ -845,17 +864,26 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		repository.setAutoReplenishPolicyStatusForHubLiveState(ctx, policy, "blocked_hub", "hub_not_live_enabled", redactedAutoReplenishError(err, "Hub 未启用实时推送"), nil, now, nil)
 		return false, nil
 	}
-	lead := time.Duration(0)
-	if policy.ProjectedInterruptionEnabled {
-		lead = time.Duration(policy.InterruptionLeadMinutes) * time.Minute
-	} else if policy.ReplenishOnETA {
-		// Compatibility for policies created before migration 050.
-		lead = time.Duration(policy.ForecastLeadMinutes) * time.Minute
+	settings := CustomerAutoReplenishSettings{
+		ReplenishOnETA: policy.ReplenishOnETA, ReplenishOnSchedule: policy.ReplenishOnSchedule,
+		ProjectedInterruptionEnabled: policy.ProjectedInterruptionEnabled,
+		InterruptionLeadMinutes:      policy.InterruptionLeadMinutes,
+		ForecastLeadMinutes:          policy.ForecastLeadMinutes,
+		UtilizationTriggerEnabled:    policy.UtilizationTriggerEnabled,
+		UtilizationThresholdPercent:  policy.UtilizationThresholdPercent,
+		LowWatermark:                 policy.LowWatermark, TargetWatermark: policy.TargetWatermark,
+		ReplenishLimit: policy.ReplenishLimit, ReplenishMinimum: policy.ReplenishMinimum,
+		ScheduleIntervalMinutes: policy.ScheduleIntervalMinutes,
+		ScheduleQuantity:        policy.ScheduleQuantity, ScheduleRemaining: policy.ScheduleRemaining,
+		NextScheduleAt: policy.NextScheduleAt, LastExecutionAt: policy.LastExecutionAt,
 	}
+	lead := customerHubForecastLead(settings)
+	forecastThreshold := customerHubForecastThreshold(settings)
 	available := 0
 	availableSet := false
 	capacityUnavailable := false
 	approximate := false
+	forecastTriggered := false
 	proxyFallbackDirect := false
 	var utilizationPercent *int
 	for _, config := range configs {
@@ -879,7 +907,16 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 				repository.observeSub2ProxyFailureForOrder(ctx, policy.Principal, config, *config.Sub2ProxyID, now)
 			}
 		}
-		snapshot, snapshotErr := adapter.SnapshotCapacity(ctx, now, lead)
+		var snapshot CustomerHubCapacitySnapshot
+		var snapshotErr error
+		if config.HubType == "sub2api" {
+			// The live worker may bootstrap legacy monitor groups. Token trends are
+			// observational and belong to the minute-limited status sampler, not
+			// the replenishment decision loop.
+			snapshot, snapshotErr = adapter.snapshotSub2CapacityForWorker(ctx, now, lead, false)
+		} else {
+			snapshot, snapshotErr = adapter.SnapshotCapacity(ctx, now, lead)
+		}
 		if snapshotErr != nil {
 			capacityUnavailable = true
 			approximate = true
@@ -894,6 +931,13 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 				Note: redactedAutoReplenishError(snapshotErr, "Hub 水位读取失败"), Approximate: true,
 			}
 		}
+		if customerHubCapacityRequiredForPolicy(settings) && customerHubCapacityDataIncomplete(snapshot) {
+			repository.setAutoReplenishPolicyStatus(
+				ctx, policy, "blocked_hub", "hub_capacity_approximate",
+				"Hub 容量或账号有效期数据不完整，已暂停容量预测型补池", nil, now,
+			)
+			return false, nil
+		}
 		pushBacklog, backlogErr := repository.countAutoReplenishPushBacklog(ctx, policy.Principal.OrganizationID, config.HubID)
 		if backlogErr != nil {
 			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "push_backlog_unavailable", redactedAutoReplenishError(backlogErr, "待推送库存统计失败"), &available, now)
@@ -903,7 +947,11 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "push_backlog_limit", fmt.Sprintf("Hub %s 待推送账号 %d 个达到安全上限", config.HubID, pushBacklog), &available, now)
 			return false, nil
 		}
-		targetAvailable := snapshot.Available + pushBacklog
+		decisionAvailable, hubForecastTriggered := customerHubForecastDecision(
+			snapshot, pushBacklog, forecastThreshold,
+		)
+		forecastTriggered = forecastTriggered || hubForecastTriggered
+		targetAvailable := decisionAvailable
 		if !availableSet || targetAvailable < available {
 			available = targetAvailable
 			availableSet = true
@@ -923,19 +971,10 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		repository.setAutoReplenishPolicyStatus(ctx, policy, "cooldown", "cooldown_active", "", &available, now)
 		return false, nil
 	}
-	settings := CustomerAutoReplenishSettings{
-		ReplenishOnETA: policy.ReplenishOnETA, ReplenishOnSchedule: policy.ReplenishOnSchedule,
-		ProjectedInterruptionEnabled: policy.ProjectedInterruptionEnabled,
-		InterruptionLeadMinutes:      policy.InterruptionLeadMinutes,
-		UtilizationTriggerEnabled:    policy.UtilizationTriggerEnabled,
-		UtilizationThresholdPercent:  policy.UtilizationThresholdPercent,
-		LowWatermark:                 policy.LowWatermark, TargetWatermark: policy.TargetWatermark,
-		ReplenishLimit: policy.ReplenishLimit, ReplenishMinimum: policy.ReplenishMinimum,
-		ScheduleIntervalMinutes: policy.ScheduleIntervalMinutes,
-		ScheduleQuantity:        policy.ScheduleQuantity, ScheduleRemaining: policy.ScheduleRemaining,
-		NextScheduleAt: policy.NextScheduleAt, LastExecutionAt: policy.LastExecutionAt,
-	}
 	quantity, reason := calculateAutoReplenishQuantityWithUtilization(settings, available, now, utilizationPercent)
+	if forecastTriggered && reason == "low_watermark" {
+		reason = "forecast_watermark"
+	}
 	if capacityUnavailable && quantity >= 1 {
 		reason = reason + "_capacity_soft"
 	}

@@ -139,6 +139,9 @@ func TestAutoReplenishPreviewUsesHubCapacityWhenPolicyIsShadow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := hub.trendReads.Load(); got != 0 {
+		t.Fatalf("policy preview usage trend reads=%d want 0", got)
+	}
 	if preview.ExecutionMode != "preview" || preview.ConfiguredExecutionMode != "shadow" || preview.AvailableSource != "customer_hub" {
 		t.Fatalf("preview source/mode=%q/%q/%q, want preview/shadow/customer_hub", preview.ExecutionMode, preview.ConfiguredExecutionMode, preview.AvailableSource)
 	}
@@ -176,6 +179,9 @@ func TestAutoReplenishBudgetBlockCreatesNoOrderOrWalletMutation(t *testing.T) {
 	}
 	if progressed != 0 {
 		t.Fatalf("budget-blocked round progressed=%d, want 0", progressed)
+	}
+	if got := hub.trendReads.Load(); got != 0 {
+		t.Fatalf("live policy usage trend reads=%d want 0", got)
 	}
 
 	after, err := repository.Dashboard(ctx, principal)
@@ -1052,6 +1058,7 @@ type autoReplenishTestHub struct {
 	PublicID     string
 	imports      *atomic.Int32
 	importStatus *atomic.Int32
+	trendReads   *atomic.Int32
 }
 
 func TestKillWorkspaceKeepsMixedAutoReplenishPushRun(t *testing.T) {
@@ -1743,9 +1750,16 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 
 	imports := &atomic.Int32{}
 	importStatus := &atomic.Int32{}
+	trendReads := &atomic.Int32{}
 	importStatus.Store(http.StatusOK)
 	hubServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
+		if r.Method == http.MethodGet && (r.URL.Path == sub2DashboardSnapshotV2Path || r.URL.Path == sub2DashboardTrendPath) {
+			trendReads.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"trend":[]}}`))
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == sub2HealthPath {
@@ -1790,7 +1804,7 @@ func setupAutoReplenishIntegrationTest(t *testing.T, suffix string, balanceFen i
 	}
 	hub := &autoReplenishTestHub{
 		Server: hubServer, PublicID: connection.PublicID,
-		imports: imports, importStatus: importStatus,
+		imports: imports, importStatus: importStatus, trendReads: trendReads,
 	}
 
 	t.Cleanup(func() {

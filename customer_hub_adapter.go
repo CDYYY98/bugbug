@@ -1041,18 +1041,32 @@ func (adapter *CustomerHubHTTPAdapter) recoverSub2AccountState(ctx context.Conte
 	if err != nil {
 		return err
 	}
-	response, _, err := adapter.do(request)
+	response, body, err := adapter.do(request)
 	if err != nil {
-		return nil
+		return fmt.Errorf("%w: sub2 account recover_state request failed", ErrSupplyOperationUncertain)
 	}
+	// Older Sub2 builds lack recover-state. Missing endpoint is not a 429 leftover.
 	if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed {
 		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("%w: sub2 account recover_state http_%d", ErrSupplyOperationUncertain, response.StatusCode)
+	}
+	if message := sub2ManagementEnvelopeError(body); message != "" {
+		return &CustomerHubManagementError{Operation: "recover_state", StatusCode: response.StatusCode, Message: message}
 	}
 	return nil
 }
 
 func (adapter *CustomerHubHTTPAdapter) forceEnableSub2Account(ctx context.Context, accountID int64) error {
-	_ = adapter.recoverSub2AccountState(ctx, accountID)
+	// recover-state clears rate_limit_reset_at / error / temp-unsched on the
+	// imported row. POST /schedulable cannot. Official import has no fat
+	// contents[] or bulk clear-rate-limit field; do not scan sibling
+	// workspace rows (that would be N extra admin calls and would unstick
+	// unrelated members).
+	if err := adapter.recoverSub2AccountState(ctx, accountID); err != nil {
+		return err
+	}
 	return adapter.enableSub2AccountScheduling(ctx, accountID)
 }
 

@@ -286,6 +286,89 @@ func TestSub2HTTPAdapterRejectsUpdatedAccountWithoutID(t *testing.T) {
 	}
 }
 
+func TestForceEnableSub2AccountRequiresRecoverState(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 17, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-recover-502", "item-recover-502", "identity-recover-502", "recover-502@example.com", "workspace-recover-502", 1, now)
+	var schedulableCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/recover-state") {
+			http.Error(w, "recover failed", http.StatusBadGateway)
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/schedulable") {
+			schedulableCalls.Add(1)
+			_, _ = w.Write([]byte(`{"success":true}`))
+			return
+		}
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
+		if r.URL.Path == sub2ImportPath {
+			_, _ = w.Write([]byte(`{"created":0,"updated":1,"failed":0,"account_id":321}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, sub2HealthPath+"/321") {
+			_, _ = w.Write([]byte(`{"data":{"id":321,"group_ids":[12]}}`))
+			return
+		}
+		t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_recover_502", BaseURL: server.URL, APIKey: "sub2-secret", UpdateExisting: true}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-recover-502", DeliveryItemID: item.ID, IdempotencyKey: "idem-recover-502", Item: item})
+	if err == nil || !errors.Is(err, ErrSupplyOperationUncertain) || !strings.Contains(err.Error(), "recover_state") {
+		t.Fatalf("recover-state 502 error = %v", err)
+	}
+	if schedulableCalls.Load() != 0 {
+		t.Fatalf("schedulable calls = %d, want 0 after recover-state failure", schedulableCalls.Load())
+	}
+}
+
+func TestForceEnableSub2AccountAllowsMissingRecoverStateEndpoint(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 17, 1, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-recover-404", "item-recover-404", "identity-recover-404", "recover-404@example.com", "workspace-recover-404", 1, now)
+	var schedulableCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/recover-state") {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/schedulable") {
+			schedulableCalls.Add(1)
+			_, _ = w.Write([]byte(`{"success":true}`))
+			return
+		}
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
+		if r.URL.Path == sub2ImportPath {
+			_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0,"account_id":321}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, sub2HealthPath+"/321") {
+			_, _ = w.Write([]byte(`{"data":{"id":321,"group_ids":[12]}}`))
+			return
+		}
+		t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "sub2api", HubID: "hub_recover_404", BaseURL: server.URL, APIKey: "sub2-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Import(t.Context(), SupplyImportOperation{OrderID: "order-recover-404", DeliveryItemID: item.ID, IdempotencyKey: "idem-recover-404", Item: item}); err != nil {
+		t.Fatal(err)
+	}
+	if schedulableCalls.Load() != 1 {
+		t.Fatalf("schedulable calls = %d, want 1 when recover-state is missing", schedulableCalls.Load())
+	}
+}
+
 func TestFlattenSub2AccountForImportUsesTokenIdentityAndStrictAllowlist(t *testing.T) {
 	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, time.UTC)
 	item := sub2AdapterFixtureItem(t, "order-flat", "item-flat", "identity-flat", "flat@example.com", "workspace-token", 1, now)

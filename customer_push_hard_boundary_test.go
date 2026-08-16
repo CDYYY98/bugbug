@@ -110,6 +110,19 @@ func TestSub2Adapt_B_S2_01_04_05_06_09(t *testing.T) {
 	if !strings.Contains(importFn, "forceEnableSub2Account") {
 		t.Fatal("B-S2-06/R-PUSH-05: import must recover-state + POST schedulable")
 	}
+	recoverFn := adapter[strings.Index(adapter, "func (adapter *CustomerHubHTTPAdapter) recoverSub2AccountState"):]
+	recoverFn = recoverFn[:strings.Index(recoverFn, "\nfunc (adapter *CustomerHubHTTPAdapter) forceEnableSub2Account")]
+	if strings.Contains(recoverFn, "if err != nil {\n\t\treturn nil") {
+		t.Fatal("B-S2-06: recover-state transport errors must not be swallowed")
+	}
+	if !strings.Contains(recoverFn, "ErrSupplyOperationUncertain") {
+		t.Fatal("B-S2-06: recover-state 5xx must fail the import as uncertain")
+	}
+	enableFn := adapter[strings.Index(adapter, "func (adapter *CustomerHubHTTPAdapter) forceEnableSub2Account"):]
+	enableFn = enableFn[:strings.Index(enableFn, "\nfunc (adapter *CustomerHubHTTPAdapter) enableSub2AccountScheduling")]
+	if strings.Contains(enableFn, "_ = adapter.recoverSub2AccountState") {
+		t.Fatal("B-S2-06: schedulable must not run after a failed recover-state")
+	}
 	if !strings.Contains(adapter, "outcome.Created+outcome.Updated+outcome.Skipped < 1") {
 		t.Fatal("B-S2-04/R-PUSH-09: skipped must count as success")
 	}

@@ -676,6 +676,13 @@ paths:
           schema:
             type: string
             pattern: "^[0-9]+$"
+        - name: downloadable
+          in: query
+          description: When 1, only orders with delivered_quantity > 0. Fresh reservations do not displace downloadable history.
+          schema:
+            type: integer
+            enum: [0, 1]
+            default: 0
       responses:
         "200":
           content:
@@ -683,7 +690,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/CustomerOrderHistoryPage"
         "400":
-          description: Invalid page, page_size, or snapshot; out-of-range pages use code `order_page_out_of_range` and include `total_pages`.
+          description: Invalid page, page_size, snapshot, or downloadable; out-of-range pages use code `order_page_out_of_range` and include `total_pages`.
           content:
             application/json:
               schema:

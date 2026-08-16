@@ -75,11 +75,26 @@ func (repository *CustomerRepository) latestCustomerOrderSequence(ctx context.Co
 	return sequence, nil
 }
 
+type customerOrderHistoryQuery struct {
+	Page             int
+	PageSize         int
+	Snapshot         *int64
+	DownloadableOnly bool
+}
+
 func (repository *CustomerRepository) ListPickupOrderHistory(ctx context.Context, principal CustomerPrincipal, page, pageSize int, requestedSnapshot *int64) (CustomerOrderHistoryPage, error) {
+	return repository.listCustomerOrderHistory(ctx, principal, customerOrderHistoryQuery{Page: page, PageSize: pageSize, Snapshot: requestedSnapshot})
+}
+
+func (repository *CustomerRepository) ListDownloadablePickupOrders(ctx context.Context, principal CustomerPrincipal, page, pageSize int) (CustomerOrderHistoryPage, error) {
+	return repository.listCustomerOrderHistory(ctx, principal, customerOrderHistoryQuery{Page: page, PageSize: pageSize, DownloadableOnly: true})
+}
+
+func (repository *CustomerRepository) listCustomerOrderHistory(ctx context.Context, principal CustomerPrincipal, query customerOrderHistoryQuery) (CustomerOrderHistoryPage, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
 		return CustomerOrderHistoryPage{}, errors.New("customer repository is not initialized")
 	}
-	if page < 1 || pageSize < 1 || pageSize > 100 || (requestedSnapshot != nil && *requestedSnapshot < 0) {
+	if query.Page < 1 || query.PageSize < 1 || query.PageSize > 100 || (query.Snapshot != nil && *query.Snapshot < 0) {
 		return CustomerOrderHistoryPage{}, errors.New("invalid customer order history parameters")
 	}
 
@@ -88,8 +103,8 @@ func (repository *CustomerRepository) ListPickupOrderHistory(ctx context.Context
 		return CustomerOrderHistoryPage{}, err
 	}
 	snapshot := latest
-	if requestedSnapshot != nil {
-		snapshot = *requestedSnapshot
+	if query.Snapshot != nil {
+		snapshot = *query.Snapshot
 		if snapshot > latest {
 			return CustomerOrderHistoryPage{}, ErrOrderSnapshotOutOfRange
 		}
@@ -97,27 +112,28 @@ func (repository *CustomerRepository) ListPickupOrderHistory(ctx context.Context
 
 	var totalItems, newerCount int64
 	if err := repository.database.pool.QueryRow(ctx, `
-		SELECT count(*) FILTER (WHERE order_sequence <= $2)::bigint,
-		       count(*) FILTER (WHERE order_sequence > $2)::bigint
+		SELECT count(*) FILTER (WHERE order_sequence <= $2 AND (NOT $3 OR delivered_quantity > 0))::bigint,
+		       count(*) FILTER (WHERE order_sequence > $2 AND (NOT $3 OR delivered_quantity > 0))::bigint
 		FROM customer_pickup_orders
-		WHERE organization_id=$1`, principal.OrganizationID, snapshot).Scan(&totalItems, &newerCount); err != nil {
+		WHERE organization_id=$1`, principal.OrganizationID, snapshot, query.DownloadableOnly).Scan(&totalItems, &newerCount); err != nil {
 		return CustomerOrderHistoryPage{}, fmt.Errorf("count customer order history: %w", err)
 	}
-	totalPages := customerOrderTotalPages(totalItems, pageSize)
-	if (totalPages == 0 && page != 1) || (totalPages > 0 && page > totalPages) {
+	totalPages := customerOrderTotalPages(totalItems, query.PageSize)
+	if (totalPages == 0 && query.Page != 1) || (totalPages > 0 && query.Page > totalPages) {
 		return CustomerOrderHistoryPage{}, &CustomerOrderPageOutOfRangeError{TotalPages: totalPages}
 	}
 
-	orders := make([]CustomerPickupOrder, 0, pageSize)
+	orders := make([]CustomerPickupOrder, 0, query.PageSize)
 	if totalItems > 0 {
-		offset := int64(page-1) * int64(pageSize)
+		offset := int64(query.Page-1) * int64(query.PageSize)
 		rows, queryErr := repository.database.pool.Query(ctx, `
 			SELECT `+customerPickupOrderSelectColumns+`
 			FROM customer_pickup_orders pickup
 			JOIN customer_products product ON product.id=pickup.product_id
 			WHERE pickup.organization_id=$1 AND pickup.order_sequence <= $2
+			  AND (NOT $3 OR pickup.delivered_quantity > 0)
 			ORDER BY pickup.order_sequence DESC
-			LIMIT $3 OFFSET $4`, principal.OrganizationID, snapshot, pageSize, offset)
+			LIMIT $4 OFFSET $5`, principal.OrganizationID, snapshot, query.DownloadableOnly, query.PageSize, offset)
 		if queryErr != nil {
 			return CustomerOrderHistoryPage{}, fmt.Errorf("list customer order history: %w", queryErr)
 		}
@@ -140,7 +156,7 @@ func (repository *CustomerRepository) ListPickupOrderHistory(ctx context.Context
 	}
 
 	return CustomerOrderHistoryPage{
-		Orders: orders, Page: page, PageSize: pageSize,
+		Orders: orders, Page: query.Page, PageSize: query.PageSize,
 		TotalItems: totalItems, TotalPages: totalPages,
 		Snapshot: strconv.FormatInt(snapshot, 10), NewerCount: newerCount,
 	}, nil

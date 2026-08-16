@@ -58,6 +58,9 @@ func TestCustomerPortalDownloadsWithAuthenticatedFetchAndBlob(t *testing.T) {
 		`const blob=await response.blob()`,
 		`URL.createObjectURL(blob)`,
 		`下载失败`,
+		`id="pickup-history-list"`,
+		`downloadable:'1'`,
+		`<th>下载</th>`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("customer download UI missing %q", fragment)
@@ -272,8 +275,10 @@ func TestCustomerPortalStableOrderPaginationAndRefreshCoordinator(t *testing.T) 
 	page := customerPortalPage(t)
 	for _, fragment := range []string{
 		`const attentionOrders={items:[],page:1,pageSize:5`,
+		`const downloadableOrders={items:[],page:1,pageSize:5`,
 		`const orderHistory={items:[],page:1,pageSize:20`,
 		`/api/customer/orders/history?`,
+		`id="pickup-history-jump-form"`,
 		`/api/customer/orders/attention?`,
 		`/api/customer/orders/statuses?ids=`,
 		`function orderPageWindow`,

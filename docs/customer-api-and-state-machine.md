@@ -121,7 +121,7 @@ synthetic email   = "<account>@customer.invalid"   # 仅内部兼容，不作为
 | `POST` | `/api/customer/pickup/orders` | `201` | 必须带 `Idempotency-Key`（8–256 字符）；返回 `reservation_expires_at`，订单创建后由 worker 自动履约 |
 | `GET` | `/api/customer/pickup/orders/{id}` | `200` | 仅本组织订单 |
 | `GET` | `/api/customer/orders` | `200` | 兼容接口：cursor 分页，默认最多 50；非法 `limit/cursor` 明确返回 `400` |
-| `GET` | `/api/customer/orders/history` | `200` | 全部历史的稳定页码分页；首次省略 `snapshot`，后续翻页原样回传 |
+| `GET` | `/api/customer/orders/history` | `200` | 全部历史的稳定页码分页；首次省略 `snapshot`，后续翻页原样回传；`downloadable=1` 只返回已交付订单 |
 | `GET` | `/api/customer/orders/attention` | `200` | 实时待处理队列；覆盖订单、Hub 推送与 401 售后状态 |
 | `GET` | `/api/customer/orders/statuses` | `200` | 批量刷新最多 50 个可见订单；任一跨租户/不存在 ID 整体 `404` |
 | `POST` | `/api/customer/pickup/orders/{id}/take` | `200` / `202` | 兼容保留的幂等手动触发接口；网页端和普通 API 客户无需调用 |
@@ -182,12 +182,13 @@ kill 后的补货缺口是组织级排程，尚无可靠的原订单归属，因
 **订单列表与实时刷新**
 
 - `history` 默认 `page=1&page_size=20`，`page_size` 范围 1–100；响应包含 `total_items/total_pages/snapshot/newer_count`。
+- `downloadable=1` 只返回 `delivered_quantity > 0` 的订单。新鲜预定不会占用该列表，已交付历史仍可翻页下载。
 - `snapshot` 是组织内 `order_sequence` 的十进制字符串。首次读取时固定列表成员；新订单只增加 `newer_count`，不会挤动当前页。订单状态仍显示最新值。
 - `attention` 默认每页 5 笔，不使用 snapshot。主状态 `waiting_inventory/ready/partial/uncertain`，Hub 状态 `pushing/verifying/retryable/partial`，或售后状态 `pending/manual` 时进入队列。
 - `statuses?ids=...` 对 ID 去重并保持请求顺序；任一订单不属于当前组织时不返回部分结果，统一 `404 order_not_found`。
 - 页码超过最后一页返回 `400 order_page_out_of_range` 并携带 `total_pages`；空集合只允许请求第 1 页。
-- `page/page_size/snapshot/limit/cursor` 均严格校验，非法输入不会静默回到默认值。
-- 客户页只有一个订单刷新协调器：预定提货刷新当前 attention 页；订单历史用一次 statuses 请求刷新当前页。页面隐藏时暂停，失败按 3/6/12/24/30 秒退避，不再每 3 秒刷新完整 dashboard，也不逐订单发 N+1 请求。
+- `page/page_size/snapshot/downloadable/limit/cursor` 均严格校验，非法输入不会静默回到默认值。
+- 客户页只有一个订单刷新协调器：预定提货刷新当前 attention 页和已交付历史页；订单与余额用一次 statuses 请求刷新当前页。页面隐藏时暂停，失败按 3/6/12/24/30 秒退避，不再每 3 秒刷新完整 dashboard，也不逐订单发 N+1 请求。
 
 `order_sequence` 仅是数据库内部组织序号，不进入客户 JSON，不替代 `order_id`。migration `056_customer_order_history_pagination.sql` 负责历史回填、组织唯一索引和 `BEFORE INSERT` 自动分配；建单事务回滚时钱包序号同时回滚。
 

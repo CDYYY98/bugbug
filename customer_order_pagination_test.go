@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -74,6 +75,27 @@ func TestParseCustomerOrderIntegerQueries(t *testing.T) {
 	}
 	if _, queryErr := parseCustomerOrderIntQuery(url.Values{"page": {"1", "2"}}, "page", 1, 1, 100, "invalid_order_page"); queryErr == nil {
 		t.Fatal("duplicate page parameter was accepted")
+	}
+}
+
+func TestParseCustomerOrderFlagQuery(t *testing.T) {
+	value, queryErr := parseCustomerOrderFlagQuery(url.Values{}, "downloadable", "invalid_order_downloadable")
+	if queryErr != nil || value {
+		t.Fatalf("default downloadable=%v error=%#v", value, queryErr)
+	}
+	for raw, want := range map[string]bool{"0": false, "1": true} {
+		value, queryErr := parseCustomerOrderFlagQuery(url.Values{"downloadable": {raw}}, "downloadable", "invalid_order_downloadable")
+		if queryErr != nil || value != want {
+			t.Fatalf("downloadable %q parsed=%v error=%#v", raw, value, queryErr)
+		}
+	}
+	for _, raw := range []string{"", "true", "2", "-1", " 1"} {
+		if _, queryErr := parseCustomerOrderFlagQuery(url.Values{"downloadable": {raw}}, "downloadable", "invalid_order_downloadable"); queryErr == nil || queryErr.Code != "invalid_order_downloadable" || queryErr.Field != "downloadable" {
+			t.Fatalf("downloadable %q error=%#v", raw, queryErr)
+		}
+	}
+	if _, queryErr := parseCustomerOrderFlagQuery(url.Values{"downloadable": {"1", "0"}}, "downloadable", "invalid_order_downloadable"); queryErr == nil {
+		t.Fatal("duplicate downloadable parameter was accepted")
 	}
 }
 
@@ -164,6 +186,22 @@ func TestWriteCustomerOrderPageOutOfRange(t *testing.T) {
 	}
 	if recorder.Code != http.StatusBadRequest || payload.Code != "order_page_out_of_range" || payload.Status != http.StatusBadRequest || payload.Field != "page" || len(payload.Fields) != 1 || payload.Fields[0] != "page" || payload.TotalPages != 7 {
 		t.Fatalf("out-of-range response status=%d payload=%#v", recorder.Code, payload)
+	}
+}
+
+func TestCustomerOrderHistorySQLKeepsDownloadableFilter(t *testing.T) {
+	source, err := os.ReadFile("customer_order_pagination.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{
+		"NOT $3 OR delivered_quantity > 0",
+		"NOT $3 OR pickup.delivered_quantity > 0",
+		"DownloadableOnly: true",
+	} {
+		if !strings.Contains(string(source), fragment) {
+			t.Fatalf("order history query missing %q", fragment)
+		}
 	}
 }
 

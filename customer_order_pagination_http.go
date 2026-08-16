@@ -41,6 +41,17 @@ func isUnsignedDecimal(value string) bool {
 	return true
 }
 
+func parseCustomerOrderFlagQuery(query url.Values, name, code string) (bool, *customerOrderQueryError) {
+	values, exists := query[name]
+	if !exists {
+		return false, nil
+	}
+	if len(values) != 1 || (values[0] != "0" && values[0] != "1") {
+		return false, &customerOrderQueryError{Code: code, Field: name, Message: name + " 参数无效"}
+	}
+	return values[0] == "1", nil
+}
+
 func parseCustomerOrderSnapshot(query url.Values) (*int64, *customerOrderQueryError) {
 	values, exists := query["snapshot"]
 	if !exists {
@@ -153,7 +164,14 @@ func (s *Server) customerListOrderHistory(w http.ResponseWriter, r *http.Request
 		writeCustomerOrderQueryError(w, queryErr)
 		return
 	}
-	result, err := s.customers.ListPickupOrderHistory(r.Context(), principal, page, pageSize, snapshot)
+	downloadableOnly, queryErr := parseCustomerOrderFlagQuery(r.URL.Query(), "downloadable", "invalid_order_downloadable")
+	if queryErr != nil {
+		writeCustomerOrderQueryError(w, queryErr)
+		return
+	}
+	result, err := s.customers.listCustomerOrderHistory(r.Context(), principal, customerOrderHistoryQuery{
+		Page: page, PageSize: pageSize, Snapshot: snapshot, DownloadableOnly: downloadableOnly,
+	})
 	var pageErr *CustomerOrderPageOutOfRangeError
 	switch {
 	case errors.As(err, &pageErr):

@@ -291,6 +291,26 @@ func TestCustomerOrderHistoryPaginationPostgresIntegration(t *testing.T) {
 	if _, err := repository.PickupOrdersByPublicIDs(ctx, first, []string{orders[0].PublicID, secondOrder.PublicID}); !errors.Is(err, ErrPickupNotFound) {
 		t.Fatalf("mixed-tenant status query error=%v want not found", err)
 	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_pickup_orders
+		SET delivered_quantity=1
+		WHERE organization_id=$1 AND public_id <> $2`, first.OrganizationID, newOrder.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	unfiltered, err := repository.ListPickupOrderHistory(ctx, first, 1, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unfiltered.Orders) != 2 || unfiltered.Orders[0].PublicID != newOrder.PublicID {
+		t.Fatalf("unfiltered history should start with the new reservation: %#v", unfiltered)
+	}
+	downloadable, err := repository.ListDownloadablePickupOrders(ctx, first, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if downloadable.TotalItems != 5 || len(downloadable.Orders) != 2 || downloadable.Orders[0].PublicID == newOrder.PublicID || downloadable.Orders[0].PublicID != orders[4].PublicID || downloadable.Orders[1].PublicID != orders[3].PublicID {
+		t.Fatalf("new reservation displaced downloadable history: %#v", downloadable)
+	}
 
 	var productID string
 	if err := database.pool.QueryRow(ctx, `SELECT id::text FROM customer_products WHERE code=$1`, productCode).Scan(&productID); err != nil {

@@ -578,9 +578,8 @@ func TestHubWorkspaceLockCoversRemotePushAndLocalFinalize(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Hub import POST did not start")
 	}
-	assertHubWorkspaceAdvisoryLockHeld(t, database, hub.PublicID, workspaceID)
+	assertHubWorkspaceLeaseReleased(t, database, hub.PublicID, workspaceID)
 	assertPickupOrderAdvisoryLockReleased(t, database, order.PublicID)
-	assertHubWorkspaceKillBlocked(t, repository, database, hubID, hub.PublicID, workspaceID, now.Add(5*time.Second))
 
 	releasePostOnce.Do(func() { close(releasePost) })
 	select {
@@ -588,8 +587,7 @@ func TestHubWorkspaceLockCoversRemotePushAndLocalFinalize(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("local push finalize did not start")
 	}
-	assertHubWorkspaceAdvisoryLockHeld(t, database, hub.PublicID, workspaceID)
-	assertHubWorkspaceKillBlocked(t, repository, database, hubID, hub.PublicID, workspaceID, now.Add(6*time.Second))
+	assertHubWorkspaceLeaseReleased(t, database, hub.PublicID, workspaceID)
 
 	releaseFinishOnce.Do(func() { close(releaseFinish) })
 	select {
@@ -605,7 +603,7 @@ func TestHubWorkspaceLockCoversRemotePushAndLocalFinalize(t *testing.T) {
 		WorkspaceID: workspaceID, Class: probeClassWorkspaceDead,
 		Reason: hubWorkspaceKilledReason("sub2api"), Now: now.Add(7 * time.Second),
 	}); err != nil {
-		t.Fatalf("kill after push released workspace lock: %v", err)
+		t.Fatalf("kill after push: %v", err)
 	}
 	var state string
 	if err := database.pool.QueryRow(ctx, `
@@ -690,7 +688,7 @@ func TestKillHubWorkspaceReentersExactHeldWorkspaceLock(t *testing.T) {
 	}
 }
 
-func assertHubWorkspaceAdvisoryLockHeld(t *testing.T, database *SupplyPostgres, hubPublicID, workspaceID string) {
+func assertHubWorkspaceLeaseReleased(t *testing.T, database *SupplyPostgres, hubPublicID, workspaceID string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -706,8 +704,8 @@ func assertHubWorkspaceAdvisoryLockHeld(t *testing.T, database *SupplyPostgres, 
 		hubID, normalizeHubWorkspaceID(workspaceID)).Scan(&held); err != nil {
 		t.Fatal(err)
 	}
-	if held != 1 {
-		t.Fatalf("workspace lease was not held by the active push: held=%d", held)
+	if held != 0 {
+		t.Fatalf("pickup push must not hold a workspace lease during Hub HTTP: held=%d", held)
 	}
 }
 
@@ -731,29 +729,6 @@ func assertPickupOrderAdvisoryLockReleased(t *testing.T, database *SupplyPostgre
 		t.Fatalf("caller unexpectedly holds session advisory locks during Hub I/O: %d", sessionLocks)
 	}
 	_ = orderPublicID
-}
-
-func assertHubWorkspaceKillBlocked(t *testing.T, repository *CustomerRepository, database *SupplyPostgres, hubID, hubPublicID, workspaceID string, now time.Time) {
-	t.Helper()
-	killCtx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
-	defer cancel()
-	err := repository.KillHubWorkspace(killCtx, KillHubWorkspaceInput{
-		HubID: hubID, HubPublicID: hubPublicID, HubType: "sub2api",
-		WorkspaceID: workspaceID, Class: probeClassWorkspaceDead,
-		Reason: hubWorkspaceKilledReason("sub2api"), Now: now,
-	})
-	if !errors.Is(err, ErrHubWorkspaceLockBusy) {
-		t.Fatalf("kill while push held workspace lease err=%v, want busy", err)
-	}
-	var rows int
-	if err := database.pool.QueryRow(context.Background(), `
-		SELECT count(*)::int FROM hub_workspace_kill
-		WHERE hub_connection_id=$1::uuid AND workspace_id=$2`, hubID, workspaceID).Scan(&rows); err != nil {
-		t.Fatal(err)
-	}
-	if rows != 0 {
-		t.Fatalf("workspace kill persisted while push held lock: rows=%d", rows)
-	}
 }
 
 func TestSweepSkipsKilledReasonR7(t *testing.T) {

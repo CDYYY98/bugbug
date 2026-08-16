@@ -14,15 +14,16 @@ func TestProratedChargeFen(t *testing.T) {
 		baseSeconds      int
 		want             int64
 	}{
-		{name: "fifty minutes of one hour", basePriceFen: 500, remainingSeconds: 3000, baseSeconds: 3600, want: 417},
-		{name: "half lifetime", basePriceFen: 500, remainingSeconds: 1800, baseSeconds: 3600, want: 250},
-		{name: "full lifetime", basePriceFen: 500, remainingSeconds: 3600, baseSeconds: 3600, want: 500},
-		{name: "caps excess lifetime", basePriceFen: 500, remainingSeconds: 7200, baseSeconds: 3600, want: 500},
-		{name: "half fen rounds up", basePriceFen: 1, remainingSeconds: 1800, baseSeconds: 3600, want: 1},
+		{name: "3r fifty minutes", basePriceFen: 300, remainingSeconds: 3000, baseSeconds: 3600, want: 300},
+		{name: "3r exactly thirty minutes", basePriceFen: 300, remainingSeconds: 1800, baseSeconds: 3600, want: 300},
+		{name: "2r just under thirty minutes", basePriceFen: 300, remainingSeconds: 1799, baseSeconds: 3600, want: 200},
+		{name: "2r twenty minutes", basePriceFen: 300, remainingSeconds: 1200, baseSeconds: 3600, want: 200},
+		{name: "3r full hour still full price", basePriceFen: 500, remainingSeconds: 3600, baseSeconds: 3600, want: 500},
+		{name: "3r caps excess lifetime", basePriceFen: 500, remainingSeconds: 7200, baseSeconds: 3600, want: 500},
+		{name: "2r two thirds of five yuan", basePriceFen: 500, remainingSeconds: 600, baseSeconds: 3600, want: 333},
 		{name: "expired is free", basePriceFen: 500, remainingSeconds: 0, baseSeconds: 3600, want: 0},
-		{name: "default one hour baseline", basePriceFen: 500, remainingSeconds: 3000, baseSeconds: 0, want: 417},
-		{name: "custom ninety minute baseline", basePriceFen: 1200, remainingSeconds: 2700, baseSeconds: 5400, want: 600},
-		{name: "full lifetime avoids overflow", basePriceFen: math.MaxInt64, remainingSeconds: 3600, baseSeconds: 3600, want: math.MaxInt64},
+		{name: "3r ignores unused billing base", basePriceFen: 300, remainingSeconds: 3000, baseSeconds: 0, want: 300},
+		{name: "3r avoids overflow", basePriceFen: math.MaxInt64, remainingSeconds: 3600, baseSeconds: 3600, want: math.MaxInt64},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -34,13 +35,13 @@ func TestProratedChargeFen(t *testing.T) {
 }
 
 func TestProratedChargeFenMultipleItems(t *testing.T) {
-	remaining := []int{3000, 1800, 3600}
+	remaining := []int{3000, 1800, 1200}
 	var total int64
 	for _, seconds := range remaining {
-		total += proratedChargeFen(500, seconds, 3600)
+		total += proratedChargeFen(300, seconds, 3600)
 	}
-	if total != 1167 {
-		t.Fatalf("mixed remaining-time total = %d, want 1167", total)
+	if total != 800 {
+		t.Fatalf("mixed remaining-time total = %d, want 800", total)
 	}
 }
 

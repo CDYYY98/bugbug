@@ -6,6 +6,9 @@ const (
 	defaultBillingBaseSeconds = 3600
 	minimumBillingBaseSeconds = 60
 	maximumBillingBaseSeconds = 86400
+	// remainingHighTierSeconds is the 3r cutoff: remaining >= 30 minutes
+	// charges the full unit price. Below that (and still sellable) is 2r.
+	remainingHighTierSeconds = 30 * 60
 )
 
 func normalizeBillingBaseSeconds(value int) int {
@@ -30,23 +33,33 @@ func remainingBillableSeconds(expiresAt, now time.Time, billingBaseSeconds int) 
 	return remaining
 }
 
-// proratedChargeFen prices the remaining lifetime against the product's full-price
-// lifetime. The result uses commercial half-up rounding to the nearest fen.
+// proratedChargeFen is the customer settlement price for one delivered account.
+// It is no longer a continuous remaining-time ratio. 3r is remaining >= 30
+// minutes (full unit price). 2r is remaining below 30 minutes (two-thirds of
+// that price, commercial half-up). billingBaseSeconds is kept so callers and
+// the portal helper stay aligned; remaining time is already capped upstream.
 func proratedChargeFen(basePriceFen int64, remainingSeconds, billingBaseSeconds int) int64 {
-	billingBaseSeconds = normalizeBillingBaseSeconds(billingBaseSeconds)
-	if basePriceFen <= 0 || remainingSeconds <= 0 || billingBaseSeconds <= 0 {
+	_ = billingBaseSeconds
+	if basePriceFen <= 0 || remainingSeconds <= 0 {
 		return 0
 	}
-	if remainingSeconds >= billingBaseSeconds {
+	if remainingSeconds >= remainingHighTierSeconds {
 		return basePriceFen
 	}
+	return remainingLowTierChargeFen(basePriceFen)
+}
 
-	denominator := int64(billingBaseSeconds)
-	numeratorFactor := int64(remainingSeconds)
-	whole := (basePriceFen / denominator) * numeratorFactor
-	remainderNumerator := (basePriceFen % denominator) * numeratorFactor
-	roundedRemainder := (2*remainderNumerator + denominator) / (2 * denominator)
-	return whole + roundedRemainder
+func remainingLowTierChargeFen(highFen int64) int64 {
+	if highFen <= 0 {
+		return 0
+	}
+	numerator := highFen * 2
+	whole := numerator / 3
+	remainder := numerator % 3
+	if remainder*2 >= 3 {
+		whole++
+	}
+	return whole
 }
 
 func roundedAverageFen(totalFen int64, quantity int) int64 {

@@ -12,15 +12,17 @@ import (
 )
 
 const (
-	cpaMissingFileReconcileInterval  = 30 * time.Second
-	cpaMissingFileReconcileNameLimit = 20
-	cpaMissingFileReconcileBudget    = 15 * time.Second
+	cpaMissingFileReconcileInterval  = 2 * time.Minute
+	cpaMissingFileReconcileNameLimit = 8
+	cpaMissingFileReconcileBudget    = 8 * time.Second
+	cpaMissingFilePresentSkipTTL     = 12 * time.Hour
 )
 
 var (
 	cpaMissingFileReconcileMu     sync.Mutex
 	cpaMissingFileReconcileAt     time.Time
 	cpaMissingFileReconcileCursor sync.Map // hubID -> next start index
+	cpaMissingFilePresentSkip     sync.Map // hubID\x00filename -> expiry time
 )
 
 type missingCPAAuthFileRow struct {
@@ -45,6 +47,42 @@ func resetCPAMissingFileReconcileForTest() {
 		cpaMissingFileReconcileCursor.Delete(key)
 		return true
 	})
+	cpaMissingFilePresentSkip.Range(func(key, _ any) bool {
+		cpaMissingFilePresentSkip.Delete(key)
+		return true
+	})
+}
+
+func cpaMissingFilePresentKey(hubID, name string) string {
+	return hubID + "\x00" + normalizeCPAAuthFileName(name)
+}
+
+func cpaAuthFileRecentlyPresent(hubID, name string, now time.Time) bool {
+	raw, ok := cpaMissingFilePresentSkip.Load(cpaMissingFilePresentKey(hubID, name))
+	if !ok {
+		return false
+	}
+	until, _ := raw.(time.Time)
+	return !until.IsZero() && now.Before(until)
+}
+
+func noteCPAAuthFilePresent(hubID, name string) {
+	hubID = strings.TrimSpace(hubID)
+	name = normalizeCPAAuthFileName(name)
+	if hubID == "" || name == "" {
+		return
+	}
+	cpaMissingFilePresentSkip.Store(cpaMissingFilePresentKey(hubID, name), time.Now().UTC().Add(cpaMissingFilePresentSkipTTL))
+}
+
+func forgetCPAAuthFilePresent(hubID string, names []string) {
+	hubID = strings.TrimSpace(hubID)
+	if hubID == "" {
+		return
+	}
+	for _, name := range names {
+		cpaMissingFilePresentSkip.Delete(cpaMissingFilePresentKey(hubID, name))
+	}
 }
 
 func nextCPAMissingFileReconcileStart(hubID string, n int) int {
@@ -206,15 +244,20 @@ func (repository *CustomerRepository) enqueueMissingCPAAuthFilesForHub(
 	n := len(targets)
 	start := nextCPAMissingFileReconcileStart(hubID, n)
 	checked := 0
-	defer func() { advanceCPAMissingFileReconcileCursor(hubID, start, checked, n) }()
+	examined := 0
+	defer func() { advanceCPAMissingFileReconcileCursor(hubID, start, examined, n) }()
 	lookupCtx, cancelLookup := context.WithTimeout(ctx, cpaMissingFileReconcileBudget)
 	defer cancelLookup()
 	for i := 0; i < n && checked < cpaMissingFileReconcileNameLimit; i++ {
+		examined = i + 1
 		if lookupCtx.Err() != nil {
 			break
 		}
 		row := targets[(start+i)%n]
 		if cpaWorkspaceIsKilled(row.WorkspaceID) {
+			continue
+		}
+		if cpaAuthFileRecentlyPresent(hubID, row.Filename, now) {
 			continue
 		}
 		checked++
@@ -226,6 +269,7 @@ func (repository *CustomerRepository) enqueueMissingCPAAuthFilesForHub(
 			return 0, lookupErr
 		}
 		if present {
+			noteCPAAuthFilePresent(hubID, row.Filename)
 			continue
 		}
 		key := row.IdentityID + "\x00" + row.Fingerprint

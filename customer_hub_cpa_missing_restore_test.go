@@ -72,6 +72,36 @@ func TestCPAMissingFileReconcileCursorAdvances(t *testing.T) {
 	}
 }
 
+func TestCPAAuthFilePresentSkipRemembersAndForgets(t *testing.T) {
+	resetCPAMissingFileReconcileForTest()
+	now := time.Now().UTC()
+	noteCPAAuthFilePresent("hub-a", "Seat.JSON")
+	if !cpaAuthFileRecentlyPresent("hub-a", "seat.json", now) {
+		t.Fatal("present skip must match normalized name")
+	}
+	if cpaAuthFileRecentlyPresent("hub-b", "seat.json", now) {
+		t.Fatal("present skip must be per hub")
+	}
+	forgetCPAAuthFilePresent("hub-a", []string{"seat.json"})
+	if cpaAuthFileRecentlyPresent("hub-a", "seat.json", now) {
+		t.Fatal("delete/forget must allow the next named GET")
+	}
+}
+
+func TestCPAMissingFileReconcileCursorSkipsPresentWithoutGET(t *testing.T) {
+	resetCPAMissingFileReconcileForTest()
+	now := time.Now().UTC()
+	for i := 0; i < 20; i++ {
+		noteCPAAuthFilePresent("hub-a", "keep.json")
+	}
+	if !cpaAuthFileRecentlyPresent("hub-a", "keep.json", now.Add(time.Hour)) {
+		t.Fatal("fresh present skip should still be valid an hour later")
+	}
+	if cpaAuthFileRecentlyPresent("hub-a", "keep.json", now.Add(cpaMissingFilePresentSkipTTL+time.Minute)) {
+		t.Fatal("present skip must expire")
+	}
+}
+
 func TestApplyCentralUsageProbeWorkspaceLatch(t *testing.T) {
 	ws := "ffffffff-0000-4111-8222-444444444444"
 	t.Cleanup(func() { clearCPAWorkspaceKilled(ws) })

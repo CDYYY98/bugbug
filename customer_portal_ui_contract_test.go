@@ -187,11 +187,12 @@ func TestCustomerPortalProratedChargeFenMatchesGo(t *testing.T) {
 	}
 	script := page[start:start+end] + `
 const cases = [
-  [500, 3000, 3600, 417],
-  [500, 1800, 3600, 250],
+  [300, 3000, 3600, 300],
+  [300, 1800, 3600, 300],
+  [300, 1799, 3600, 200],
+  [300, 1200, 3600, 200],
   [500, 3600, 3600, 500],
-  [500, 7200, 3600, 500],
-  [1, 1800, 3600, 1],
+  [500, 600, 3600, 333],
   [500, 0, 3600, 0],
 ];
 for (const [base, remain, span, want] of cases) {
@@ -538,7 +539,7 @@ func TestCustomerPortalModuleHelpFirstVisit(t *testing.T) {
 		`BEIJING_TZ='Asia/Shanghai'`,
 		`function formatBeijingTime`,
 		`timeZone:BEIJING_TZ`,
-		`发车时间为北京时间`,
+		`满 30 分钟 3r，不足 30 分钟 2r`,
 		`id="reset-form"`,
 		`id="show-reset"`,
 	} {

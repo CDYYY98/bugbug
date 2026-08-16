@@ -74,7 +74,7 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if quote.EstimatedUnitPriceFen != 417 || quote.EstimatedTotalFen != 417 || quote.HoldTotalFen != 500 || quote.MinimumRemainingSeconds != 3000 || quote.MaximumRemainingSeconds != 3000 {
+	if quote.EstimatedUnitPriceFen != 500 || quote.EstimatedTotalFen != 500 || quote.HoldTotalFen != 500 || quote.MinimumRemainingSeconds != 3000 || quote.MaximumRemainingSeconds != 3000 {
 		t.Fatalf("50-minute quote = %#v", quote)
 	}
 
@@ -106,11 +106,11 @@ func TestCustomerPickupSettlementAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if taken.Status != "completed" || taken.Order.State != "completed" || taken.Order.ProductName != "Settlement Sub2 Updated" || taken.ChargedFen != 417 || taken.ReleasedFen != 83 || taken.ChargedFen+taken.ReleasedFen != order.QuotedTotalFen {
+	if taken.Status != "completed" || taken.Order.State != "completed" || taken.Order.ProductName != "Settlement Sub2 Updated" || taken.ChargedFen != 500 || taken.ReleasedFen != 0 || taken.ChargedFen+taken.ReleasedFen != order.QuotedTotalFen {
 		t.Fatalf("take result violates settlement invariant: %#v", taken)
 	}
 	loadedOrder, err := repository.PickupOrder(ctx, principal, order.PublicID)
-	if err != nil || loadedOrder.ChargedFen != 417 || loadedOrder.ReleasedFen != 83 {
+	if err != nil || loadedOrder.ChargedFen != 500 || loadedOrder.ReleasedFen != 0 {
 		t.Fatalf("completed order query = %#v, %v", loadedOrder, err)
 	}
 	if bytes.Contains(taken.Artifact, []byte(`"unit_id"`)) || !bytes.Contains(taken.Artifact, []byte(`"email":"supply-1@example.test"`)) || bytes.Contains(taken.Artifact, []byte("decoy@example.test")) || bytes.Contains(taken.Artifact, []byte(`"billing_items"`)) {

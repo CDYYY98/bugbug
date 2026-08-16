@@ -293,8 +293,8 @@ func TestCustomerOrderHistoryPaginationPostgresIntegration(t *testing.T) {
 	}
 	if _, err := database.pool.Exec(ctx, `
 		UPDATE customer_pickup_orders
-		SET delivered_quantity=1
-		WHERE organization_id=$1 AND public_id <> $2`, first.OrganizationID, newOrder.PublicID); err != nil {
+		SET delivered_quantity=1, outstanding_quantity=0, state='completed', completed_at=$3
+		WHERE organization_id=$1 AND public_id <> $2`, first.OrganizationID, newOrder.PublicID, now.Add(40*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	unfiltered, err := repository.ListPickupOrderHistory(ctx, first, 1, 2, nil)

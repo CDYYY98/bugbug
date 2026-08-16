@@ -251,6 +251,26 @@ func TestPickupHubAdapterDoesNotProbeProxyHealth(t *testing.T) {
 	}
 }
 
+func TestPickupHubAdapterIgnoresProxyOnCPA(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("CPA adapter must not probe Sub2 proxy: %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	proxyID := int64(42)
+	adapter, config, fallback, err := newPickupHubAdapterWithProxyFallback(
+		context.Background(),
+		CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-key"},
+		server.Client(), &proxyID,
+	)
+	if err != nil || fallback || adapter == nil {
+		t.Fatalf("CPA with leftover Sub2 proxy must still build adapter: adapter=%v fallback=%v err=%v", adapter != nil, fallback, err)
+	}
+	if config.Sub2ProxyID != nil {
+		t.Fatalf("CPA must not bind Sub2 proxy_id: %#v", config.Sub2ProxyID)
+	}
+}
+
 func TestNormalizePickupDownloadFormat(t *testing.T) {
 	for input, want := range map[string]string{
 		"":       pickupDownloadSub2,

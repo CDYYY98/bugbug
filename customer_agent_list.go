@@ -145,7 +145,7 @@ func (repository *CustomerRepository) ListAgentDownline(ctx context.Context, pri
 		)
 		SELECT
 			org.uid, parent.uid, org.public_id, org.display_name, COALESCE(u.login_normalized,''),
-			org.rate::float8, org.is_top_agent, org.allow_cross_topup,
+			org.rate::float8, org.is_top_agent, org.allow_cross_topup, org.allow_order_lookup,
 			COALESCE(w.posted_balance_fen,0),
 			COALESCE(w.posted_balance_fen,0) - COALESCE((
 				SELECT SUM(CASE WHEN h.state IN ('held','uncertain') AND h.expires_at > $2
@@ -196,7 +196,7 @@ func (repository *CustomerRepository) ListAgentDownline(ctx context.Context, pri
 		var parentUID sql.NullInt64
 		if err := rows.Scan(
 			&child.Uid, &parentUID, &child.OrganizationPublic, &child.OrganizationName, &child.Account,
-			&child.Rate, &child.IsTopAgent, &child.AllowCrossTopup, &child.BalanceFen, &child.AvailableFen,
+			&child.Rate, &child.IsTopAgent, &child.AllowCrossTopup, &child.AllowOrderLookup, &child.BalanceFen, &child.AvailableFen,
 			&child.Depth, &child.TotalTopupFen, &child.ChildCount, &child.Direct,
 		); err != nil {
 			return out, err

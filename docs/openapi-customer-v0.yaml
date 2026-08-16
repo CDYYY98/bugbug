@@ -994,13 +994,16 @@ paths:
   /api/customer/agent/orders:
     get:
       tags: [agent]
-      summary: Aftercare order lookup for site admin and direct top agents
+      summary: Aftercare order lookup for site admin or granted UIDs
       description: |
         Read-only site-wide pickup lookup. Authorization is `is_site_admin`
-        or (`is_top_agent` and parent is the site-admin organization).
+        or `allow_order_lookup` granted by site admin to a specific UID.
+        Direct `is_top_agent` does not grant this capability.
         `allow_cross_topup` does not grant this capability.
-        This endpoint does not change organization-scoped customer order APIs
-        and never returns download artifacts, tokens, or Hub `job_error`.
+        This endpoint does not change organization-scoped customer order APIs.
+        GET responses never include download URLs, tokens, or Hub `job_error`.
+        Authorized callers may download Sub2 JSON and refund undelivered holds
+        via sibling paths.
       security:
         - CustomerSession: []
         - CustomerToken: []
@@ -1060,6 +1063,90 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "503":
           description: Agent system disabled (`CODEXFLOW_AGENT_V1=0`) or lookup unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /api/customer/agent/orders/{id}/download:
+    get:
+      tags: [agent]
+      summary: Download delivered Sub2 JSON for an aftercare lookup order
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: cus_0123456789abcdef
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [sub2]
+            default: sub2
+      responses:
+        "200":
+          description: Sub2 JSON attachment
+          content:
+            application/json:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          description: "`agent_order_lookup_forbidden`"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Order has no delivered JSON yet
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /api/customer/agent/orders/{id}/refund:
+    post:
+      tags: [agent]
+      summary: Refund undelivered hold for an aftercare lookup order
+      description: Same money path as customer cancel. Delivered accounts are not reclaimed.
+      security:
+        - CustomerSession: []
+        - CustomerToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: cus_0123456789abcdef
+      responses:
+        "200":
+          description: Updated aftercare view
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentPickupOrderView"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          description: "`agent_order_lookup_forbidden`"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Completed or cancelled orders cannot be refunded
           content:
             application/json:
               schema:
@@ -1711,8 +1798,18 @@ components:
           format: int64
         owner_account:
           type: string
+          description: Ordering owner email; login name if the email is a placeholder.
         owner_organization_name:
           type: string
+        account_emails:
+          type: array
+          items:
+            type: string
+          description: Delivered Team account emails when a single order is returned.
+        has_json_file:
+          type: boolean
+        can_refund:
+          type: boolean
         rate_snapshot:
           type: number
           format: double

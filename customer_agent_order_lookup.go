@@ -21,7 +21,7 @@ const agentOrderLookupBaseFrom = `
 
 const agentOrderLookupOwnerJoin = `
 		LEFT JOIN LATERAL (
-			SELECT login_normalized FROM customer_users
+			SELECT login_normalized, email_normalized FROM customer_users
 			WHERE organization_id = org.id AND role_code='customer_owner'
 			ORDER BY created_at LIMIT 1
 		) u ON TRUE`
@@ -34,7 +34,7 @@ const agentOrderLookupSelectColumns = `
 			COALESCE(pickup.source, 'manual'), COALESCE(pickup.delivered_quantity, 0),
 			COALESCE(pickup.outstanding_quantity, pickup.quantity),
 			pickup.unit_price_fen, pickup.catalog_unit_price_fen, pickup.rate_snapshot::float8,
-			COALESCE(org.uid, 0), COALESCE(u.login_normalized,''), org.display_name`
+			COALESCE(org.uid, 0), COALESCE(u.login_normalized,''), COALESCE(u.email_normalized,''), org.display_name`
 
 type AgentOrderLookupQuery struct {
 	OrderID  string
@@ -65,6 +65,9 @@ type AgentPickupOrderView struct {
 	OwnerUID              int64                     `json:"owner_uid"`
 	OwnerAccount          string                    `json:"owner_account"`
 	OwnerOrganizationName string                    `json:"owner_organization_name"`
+	AccountEmails         []string                  `json:"account_emails"`
+	HasJSONFile           bool                      `json:"has_json_file"`
+	CanRefund             bool                      `json:"can_refund"`
 	RateSnapshot          *float64                  `json:"rate_snapshot"`
 	CatalogUnitPriceFen   *int64                    `json:"catalog_unit_price_fen"`
 	UnitPriceFen          int64                     `json:"unit_price_fen"`
@@ -79,8 +82,8 @@ type AgentPickupOrderListResponse struct {
 	LastPage           int                    `json:"last_page"`
 }
 
-func agentCanLookupAllPickupOrders(isSiteAdmin, isTopAgent, parentIsSiteAdmin bool) bool {
-	return isSiteAdmin || (isTopAgent && parentIsSiteAdmin)
+func agentCanLookupAllPickupOrders(isSiteAdmin, allowOrderLookup bool) bool {
+	return isSiteAdmin || allowOrderLookup
 }
 
 func redactAgentHubPushSummaries(summaries []CustomerHubPushSummary) []CustomerHubPushSummary {
@@ -100,6 +103,27 @@ func redactAgentAftercareTargets(targets []CustomerAftercareTarget) []CustomerAf
 		return []CustomerAftercareTarget{}
 	}
 	return targets
+}
+
+func agentOwnerDisplayAccount(login, email string) string {
+	login = strings.TrimSpace(login)
+	email = strings.TrimSpace(strings.ToLower(email))
+	if email != "" && !strings.HasSuffix(email, "@customer.invalid") {
+		return email
+	}
+	if login != "" {
+		return login
+	}
+	return email
+}
+
+func agentOrderCanRefund(state string) bool {
+	switch state {
+	case "waiting_inventory", "ready", "partial":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeAgentOrderLookupQuery(query AgentOrderLookupQuery) (AgentOrderLookupQuery, error) {
@@ -267,6 +291,7 @@ func (repository *CustomerRepository) queryAgentPickupOrderViews(ctx context.Con
 	hydrated := make([]CustomerPickupOrder, 0)
 	for rows.Next() {
 		var row scannedRow
+		var ownerLogin, ownerEmail string
 		if err := rows.Scan(
 			&row.pickup.InternalID, &row.view.OrderID, &row.view.Product, &row.view.ProductName,
 			&row.view.Quantity, &row.view.QuotedTotalFen, &row.view.State,
@@ -274,10 +299,11 @@ func (repository *CustomerRepository) queryAgentPickupOrderViews(ctx context.Con
 			&row.view.ChargedFen, &row.view.ReleasedFen, &row.completedAt,
 			&row.view.Source, &row.view.DeliveredQuantity, &row.view.OutstandingQuantity,
 			&row.view.UnitPriceFen, &row.catalogUnitPriceFen, &row.rateSnapshot,
-			&row.view.OwnerUID, &row.view.OwnerAccount, &row.view.OwnerOrganizationName,
+			&row.view.OwnerUID, &ownerLogin, &ownerEmail, &row.view.OwnerOrganizationName,
 		); err != nil {
 			return nil, err
 		}
+		row.view.OwnerAccount = agentOwnerDisplayAccount(ownerLogin, ownerEmail)
 		if row.completedAt.Valid {
 			completed := row.completedAt.Time
 			row.view.CompletedAt = &completed
@@ -314,7 +340,17 @@ func (repository *CustomerRepository) queryAgentPickupOrderViews(ctx context.Con
 		if scanned[index].view.AftercareTargets == nil {
 			scanned[index].view.AftercareTargets = []CustomerAftercareTarget{}
 		}
+		if scanned[index].view.AccountEmails == nil {
+			scanned[index].view.AccountEmails = []string{}
+		}
+		scanned[index].view.HasJSONFile = false
+		scanned[index].view.CanRefund = agentOrderCanRefund(scanned[index].view.State)
 		out = append(out, scanned[index].view)
+	}
+	if len(out) == 1 {
+		emails, hasJSON := repository.agentDeliveredArtifactPreview(ctx, scanned[0].pickup.InternalID)
+		out[0].AccountEmails = emails
+		out[0].HasJSONFile = hasJSON
 	}
 	return out, nil
 }
@@ -329,6 +365,12 @@ func writeAgentOrderLookupError(w http.ResponseWriter, err error) {
 		writeError(w, errors.New("分页或查询参数无效"), http.StatusBadRequest)
 	case errors.Is(err, ErrPickupNotFound):
 		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
+	case errors.Is(err, ErrAgentOrderRefundUnavailable):
+		writeError(w, errors.New("已交付完成或当前状态不能退款"), http.StatusConflict)
+	case errors.Is(err, ErrPickupNotReady):
+		writeError(w, errors.New("订单尚未交付，暂不可下载"), http.StatusConflict)
+	case errors.Is(err, ErrPickupArtifact), errors.Is(err, ErrPickupPushUnsupported):
+		writeError(w, errors.New("该订单没有可用的 JSON 文件"), http.StatusUnprocessableEntity)
 	case errors.Is(err, ErrAgentDisabled):
 		writeError(w, errors.New("代理功能未启用"), http.StatusServiceUnavailable)
 	default:

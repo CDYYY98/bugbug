@@ -14,25 +14,25 @@
 制度对齐国王站长订单列表（`apisub.php?act=orderlist` + `index/list.php` 按订单 ID 查详情），再叠我们的授权：
 
 1. **前台站长 uid=1001**（`is_site_admin`）可以按订单号查全站提货单，也可以分页浏览全站最近订单（国王 `uid=1` 不加 `AND uid=?`）。
-2. **1001 的直属顶级代理**（`is_top_agent=true` 且 `parent_organization_id` 为站长组织）同样可以。这是国王没有、客户明确要的。
-3. 普通二级及以下**没有**这条接口；他们继续用本组织客户订单页。
-4. 查到详情不等于能替别人取消、领取、推送、下载凭据或点「检查 401」。写操作仍走订单所属组织自己的客户接口。
-5. 不移植国王无登录 `api.php?act=chadan`，不移植退款/删单/改对接状态。
+2. **直属顶级代理默认不能查。** 站长可在代理台按精确 UID 授予 `allow_order_lookup`（任意非站长组织，含二级）。
+3. 未获授权的普通二级及以下**没有**这条接口；他们继续用本组织客户订单页。
+4. 查到详情后，有权角色可下载已交付 JSON、可退未交付锁款。不能替别人推送或检查 401。
+5. 不移植国王无登录 `api.php?act=chadan`，不删单、不改对接状态。已交付账号不收回。
 
 ## 2. 国王对照（学制度，不抄 PHP）
 
 | 国王 | 本方案 |
 |---|---|
-| 仅 `uid=1` 列表不加归属过滤 | 1001 **以及**其直属 `is_top_agent` |
+| 仅 `uid=1` 列表不加归属过滤 | 1001 默认全站；他人须 `allow_order_lookup` |
 | 非站长 `AND uid = 自己` | 无权角色 403；不把客户订单 API 改成全站 |
 | 前端 `v-if="row.uid==1"` 才显示订单 ID / UID 搜索 | 代理 tab「售后查单」仅对有权角色显示 |
 | `cx.oid` 精确查订单 | `order_id`（`cus_…`，全站 `public_id` UNIQUE） |
 | `cx.uid` 按下单人过滤 | `uid`（下单组织 `customer_organizations.uid`） |
-| 空条件 + 分页 = 站长看全表 | 有权角色空条件返回最近全站分页，`page_size` 最大 100（不做国王 5000） |
-| 列表行点开详情（含账号密码） | 详情只含履约状态与售后计数，**不含**账号 JSON / Token / 下载地址 |
-| 站长可退款、删除、改 dockstatus | **不做** |
+| 空条件 + 分页 = 站长看全表 | API 仍支持空条件分页；**UI 按单号一查一单**，不展示 20 分页表 |
+| 列表行点开详情（含账号密码） | 卡片展示下单邮箱与交付账号邮箱；JSON 走独立下载，GET 不含 token |
+| 站长可退款、删除、改 dockstatus | 有权角色可退**未交付锁款**；不删单、不改对接状态 |
 | `chadan` / `chadan2` 无登录按 oid 查 | **不做** |
-| 补刷/刷新多数接口只按 oid、不校验归属 | **不学这个漏洞**；本接口只读 |
+| 补刷/刷新多数接口只按 oid、不校验归属 | **不学这个漏洞**；download/refund 仍要查单权 |
 
 国王证据：
 
@@ -61,11 +61,12 @@
 ```
 can_lookup_all_orders =
   is_site_admin
-  OR (is_top_agent AND parent_organization_id = 站长组织 id)
+  OR allow_order_lookup
 ```
 
 - 站长组织：`is_site_admin=true` 且 `parent_organization_id IS NULL`（生产即 uid=1001）。
-- 「我下级的顶级代理」= **直属** 1001 的 `is_top_agent`。挂在另一个顶级下面的顶级、以及所有非顶级，均 403。
+- `is_top_agent` **不**自动获得查单权，即使挂在 1001 直属。
+- 站长通过 `POST /api/customer/agent/permissions` 按 UID 授予或撤销 `allow_order_lookup`。不能改站长自己。
 - `allow_cross_topup` **不能**获得查单权。跨户充值和售后查单是两套授权。
 
 `GET /api/customer/agent/children` 增加布尔字段 `can_lookup_all_orders`，前端只认这个字段，不在浏览器里用 `parent_uid===1001` 猜。
@@ -107,15 +108,21 @@ can_lookup_all_orders =
 - `created_at`, `completed_at`, `reservation_expires_at`
 - `delivered_quantity`, `outstanding_quantity`
 - `hub_push_summaries`, `aftercare_summary`, `aftercare_targets`（沿用现有 hydrate 的状态与计数；`hub_id` 为 Hub `public_id`；**去掉 `job_error`**）
-- 下单方：`owner_uid`, `owner_account`, `owner_organization_name`
+- 下单方：`owner_uid`, `owner_account`（下单邮箱，占位 `@customer.invalid` 时回退登录名）, `owner_organization_name`
+- 交付账号邮箱：`account_emails`（仅命中 1 单时从 artifact 抽取邮箱，不含 token）
+- `has_json_file`, `can_refund`
 - 计价快照：`rate_snapshot`, `catalog_unit_price_fen`, `unit_price_fen`（列存在则返回）
 
-禁止出现：
+禁止出现在 **GET 列表/详情 JSON**：
 
-- 交付物、下载 URL、账号 JSON、refresh token、Hub Admin Key
+- 下载 URL、账号 JSON 原文、refresh token、Hub Admin Key
 - 内部 UUID（订单/组织/用户 id）
 - Hub `job_error` / last_error
-- 替别人执行的 action 按钮或「可以直接 POST 的」写字段
+
+独立写路径（同一 `can_lookup_all_orders`）：
+
+- `GET /api/customer/agent/orders/{id}/download?format=sub2` → 已交付订单里存档的 Sub2 JSON（不依赖 Redis 刷密钥）
+- `POST /api/customer/agent/orders/{id}/refund` → 等同客户取消，只释放未交付锁款
 
 列表响应：
 
@@ -132,20 +139,21 @@ can_lookup_all_orders =
 
 ### 4.4 明确不做
 
-- 不改 `GET /api/customer/orders*`、`GET /api/customer/pickup/orders/{id}`、take / cancel / push / download / aftercare refresh。
-- 不在本接口上做取消、退款、改状态、检查 401、代推、代下载。
+- 不改客户自己的 `GET /api/customer/orders*`、`GET /api/customer/pickup/orders/{id}`。
+- 不代推、不检查 401、不删单、不改对接状态。
 - 不开放无登录查单。
-- 不让普通代理用此接口查自己的单（避免两套列表）；他们走客户订单页。
-- 不按账号密码/课程名模糊搜（国王站长有学校/账号/密码框；一期只做订单号 + 下单 UID，覆盖售后「把单号发我」）。
-- 本接口不打 Hub。hydrate 只读 PG。走 OLTP 池，短事务。
+- 已交付账号不因退款收回；完成态订单 409。
+- 不让普通代理用此接口当自己的订单列表；他们走客户订单页。
+- 不按账号密码/课程名模糊搜。
+- 查单 hydrate 不打 Hub。JSON 下载走已有短事务读库路径，不握连接打 Hub。走 OLTP 池。
 
 ## 5. 实现步骤
 
-1. **授权函数**（L0 单测）：`agentCanLookupAllPickupOrders(org flags)`，覆盖站长、直属顶级、非直属顶级、二级、仅跨户权。
+1. **授权函数**（L0 单测）：`agentCanLookupAllPickupOrders(is_site_admin, allow_order_lookup)`，覆盖站长、未授权顶级、授权 UID、二级、仅跨户权。
 2. **Repository**：新文件 `customer_agent_order_lookup.go`。按 `order_id` / `uid` 查 `customer_pickup_orders`，JOIN 商品与下单组织；**不加** `organization_id = 当前登录`。命中后调用现有 `hydratePickupOrderStatus`。组装售后 DTO，不把 `CustomerPickupOrder` 原样 JSON 出去（避免以后结构加下载字段被顺手暴露）。
 3. **HTTP**：`customer_agent_http.go` + `registerAgentRoutes` 注册 `GET /api/customer/agent/orders`。无权 403 `agent_order_lookup_forbidden`。分页非法 400，口径对齐 children。
 4. **children 响应**：增加 `can_lookup_all_orders`。现有 `parent_agent_name` 可见性测试继续绿。
-5. **UI**：`templates/customer.html` 代理 tab 增加「售后查单」面板，`hidden` 直到 `can_lookup_all_orders`。输入订单号、可选 UID、查询、分页表、只读详情。无下载/推送/检查 401。文案禁止出现 wk / 国王。
+5. **UI**：`templates/customer.html` 代理 tab「售后查单」卡片。输入完整订单号后一查一单。无 20 分页表。有 JSON 下载与退款按钮。文案禁止出现 wk / 国王。
 6. **索引**：先用 `public_id` UNIQUE 与 `organization_id`。全站空搜若 `EXPLAIN` 不能走合理排序，再加 `created_at DESC, public_id DESC` 迁移；没有证据不先加。
 7. **文档收尾**：实现后更新 `16-http-route-verification.md` 路由表；本 plan 状态改为已实现。
 
@@ -163,9 +171,10 @@ can_lookup_all_orders =
 | ID | 场景 | 期望 |
 |---|---|---|
 | R-AGENT-ORDER-01 | 1001 用别人的 `order_id` 查 | 200，含 `owner_uid` |
-| R-AGENT-ORDER-02 | 1001 直属 `is_top_agent` 同上 | 200 |
-| R-AGENT-ORDER-03 | 二级 / 非顶级 | 403，无行 |
-| R-AGENT-ORDER-04 | `is_top_agent` 但上级不是站长 | 403 |
+| R-AGENT-ORDER-02 | 1001 直属 `is_top_agent` 未授权 | 403 |
+| R-AGENT-ORDER-02b | 站长授予该 UID `allow_order_lookup`（含二级） | 200 |
+| R-AGENT-ORDER-03 | 二级未授权 | 403，无行 |
+| R-AGENT-ORDER-04 | `is_top_agent` 但上级不是站长、且未授权 | 403 |
 | R-AGENT-ORDER-05 | 仅 `allow_cross_topup` | 403 |
 | R-AGENT-ORDER-06 | 客户 `PickupOrder` 仍带本组织条件 | 别人的单 404 |
 | R-AGENT-ORDER-07 | 不存在的 `order_id`；非法格式 | 有权 404「订单不存在」；非法 400 |
@@ -175,7 +184,7 @@ can_lookup_all_orders =
 | R-AGENT-ORDER-11 | 空条件分页 | 有权 200；`page_size=101` 400 |
 | R-AGENT-ORDER-12 | 未登录 | 401；路由存在（禁止再现代理 404 事故） |
 | R-AGENT-ORDER-13 | 前端无权账号不渲染查单面板 | UI 测试 |
-| R-AGENT-ORDER-14 | 本接口不能 take/cancel/push | 无对应路由；误 POST 404 |
+| R-AGENT-ORDER-14 | 本接口不能 take/push；POST `/orders` 本身 404 | refund/download 是独立 `{id}` 路由 |
 
 L0：授权与 DTO。L1：PG 串行。不必 L2 并发（只读查询）。
 
@@ -184,11 +193,12 @@ L0：授权与 DTO。L1：PG 串行。不必 L2 并发（只读查询）。
 | 威胁 | 缓解 |
 |---|---|
 | 普通客户改 URL 读全站 | 新路由 + 授权；旧详情仍组织隔离 |
-| 顶级代理拿到下载物 | 独立 DTO，测试钉死禁止字段 |
+| 顶级代理拿到 token | GET DTO 禁止 token；JSON 仅独立 download |
 | 用 404/403 枚举订单号 | 无权统一 403；有权才 404 |
 | 空搜打穿全表 | `page_size` 上限 100；禁止 5000/页 |
 | 查单时握连接打 Hub | 禁止；只读 PG hydrate |
 | 把跨户权当成查单权 | 授权函数不看 `allow_cross_topup` |
+| 把顶级身份当成查单权 | 授权函数不看 `is_top_agent`；须显式 `allow_order_lookup` |
 
 ## 8. 实施顺序
 
@@ -198,4 +208,4 @@ L0：授权与 DTO。L1：PG 串行。不必 L2 并发（只读查询）。
 4. 代理 tab UI + UI 测试
 5. 更新 `16-http-route-verification.md` 与本页状态
 
-未改本文件与决策 10 之前，不得扩大到：孙级顶级、全体 `is_top_agent`、无登录查单、或代理代执行售后写操作。
+未改本文件与决策 10 之前，不得扩大到：无登录查单、默认给全体 `is_top_agent`、或代理代执行推送/检查 401。站长可按 UID 授权任意非站长组织。

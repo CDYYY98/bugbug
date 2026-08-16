@@ -12,19 +12,19 @@ import (
 
 func TestAgent_R_AGENT_ORDER_AuthMatrix(t *testing.T) {
 	cases := []struct {
-		name                            string
-		isSiteAdmin, isTop, parentAdmin bool
-		want                            bool
+		name                     string
+		isSiteAdmin, allowLookup bool
+		want                     bool
 	}{
-		{"R-AGENT-ORDER-01 site admin", true, true, false, true},
-		{"R-AGENT-ORDER-02 direct top under site admin", false, true, true, true},
-		{"R-AGENT-ORDER-03 second level", false, false, true, false},
-		{"R-AGENT-ORDER-04 nested top", false, true, false, false},
-		{"R-AGENT-ORDER-05 cross only", false, false, false, false},
+		{"R-AGENT-ORDER-01 site admin", true, false, true},
+		{"R-AGENT-ORDER-02 ungated top agent", false, false, false},
+		{"R-AGENT-ORDER-02b granted uid", false, true, true},
+		{"R-AGENT-ORDER-03 second level ungated", false, false, false},
+		{"R-AGENT-ORDER-05 cross only", false, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := agentCanLookupAllPickupOrders(tc.isSiteAdmin, tc.isTop, tc.parentAdmin)
+			got := agentCanLookupAllPickupOrders(tc.isSiteAdmin, tc.allowLookup)
 			if got != tc.want {
 				t.Fatalf("can_lookup=%t want %t", got, tc.want)
 			}
@@ -110,8 +110,11 @@ func TestAgent_R_AGENT_ORDER_08_ForbiddenFields(t *testing.T) {
 		HubPushSummaries:      redactAgentHubPushSummaries([]CustomerHubPushSummary{{HubID: "hub_public", JobError: "secret-upstream"}}),
 		AftercareTargets:      []CustomerAftercareTarget{{HubID: "hub_public", State: "succeeded"}},
 		OwnerUID:              1003,
-		OwnerAccount:          "child",
+		OwnerAccount:          "child@example.com",
 		OwnerOrganizationName: "child 的组织",
+		AccountEmails:         []string{"team-user@example.com"},
+		HasJSONFile:           true,
+		CanRefund:             false,
 		RateSnapshot:          &rate,
 		CatalogUnitPriceFen:   &catalog,
 		UnitPriceFen:          120,
@@ -128,6 +131,21 @@ func TestAgent_R_AGENT_ORDER_08_ForbiddenFields(t *testing.T) {
 	}
 	if !strings.Contains(string(payload), `"hub_id":"hub_public"`) {
 		t.Fatalf("hub public id missing: %s", payload)
+	}
+	if !strings.Contains(string(payload), `"owner_account":"child@example.com"`) || !strings.Contains(string(payload), `"has_json_file":true`) {
+		t.Fatalf("email/json flags missing: %s", payload)
+	}
+}
+
+func TestAgentOwnerDisplayAccountPrefersEmail(t *testing.T) {
+	if got := agentOwnerDisplayAccount("hasuri", "hasuri@example.com"); got != "hasuri@example.com" {
+		t.Fatalf("got %q", got)
+	}
+	if got := agentOwnerDisplayAccount("admin", "admin@customer.invalid"); got != "admin" {
+		t.Fatalf("placeholder email got %q", got)
+	}
+	if !agentOrderCanRefund("waiting_inventory") || agentOrderCanRefund("completed") || agentOrderCanRefund("cancelled") {
+		t.Fatal("refundable states mismatch")
 	}
 }
 

@@ -162,7 +162,7 @@ func (repository *CustomerRepository) LookupAgentDirectory(ctx context.Context, 
 	var parentUID sql.NullInt64
 	err = repository.database.pool.QueryRow(ctx, `
 		SELECT org.uid, parent.uid, org.public_id, org.display_name, COALESCE(u.login_normalized,''),
-			org.rate::float8, org.is_top_agent, org.allow_cross_topup,
+			org.rate::float8, org.is_top_agent, org.allow_cross_topup, org.allow_order_lookup,
 			COALESCE(w.posted_balance_fen,0),
 			COALESCE(w.posted_balance_fen,0) - COALESCE((
 				SELECT SUM(CASE WHEN h.state IN ('held','uncertain') AND h.expires_at > $2
@@ -182,7 +182,7 @@ func (repository *CustomerRepository) LookupAgentDirectory(ctx context.Context, 
 		LEFT JOIN customer_wallets w ON w.organization_id = org.id
 		WHERE org.uid=$1 AND org.status='active'`, uid, now).Scan(
 		&child.Uid, &parentUID, &child.OrganizationPublic, &child.OrganizationName, &child.Account,
-		&child.Rate, &child.IsTopAgent, &child.AllowCrossTopup, &child.BalanceFen, &child.AvailableFen,
+		&child.Rate, &child.IsTopAgent, &child.AllowCrossTopup, &child.AllowOrderLookup, &child.BalanceFen, &child.AvailableFen,
 		&child.TotalTopupFen)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AgentChildSummary{}, ErrAgentNotDirectChild
@@ -195,11 +195,18 @@ func (repository *CustomerRepository) LookupAgentDirectory(ctx context.Context, 
 }
 
 func (repository *CustomerRepository) SetAgentCrossTopup(ctx context.Context, principal CustomerPrincipal, uid int64, allow bool, now time.Time) error {
+	return repository.SetAgentPermissions(ctx, principal, uid, &allow, nil, now)
+}
+
+func (repository *CustomerRepository) SetAgentPermissions(ctx context.Context, principal CustomerPrincipal, uid int64, allowCrossTopup, allowOrderLookup *bool, now time.Time) error {
 	if !agentSystemEnabled() {
 		return ErrAgentDisabled
 	}
 	if uid < 1001 {
 		return ErrAgentRateInvalid
+	}
+	if allowCrossTopup == nil && allowOrderLookup == nil {
+		return ErrAgentPermissionPatchEmpty
 	}
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return errors.New("customer repository is not initialized")
@@ -223,9 +230,19 @@ func (repository *CustomerRepository) SetAgentCrossTopup(ctx context.Context, pr
 	if target.IsSiteAdmin {
 		return ErrAgentForbidden
 	}
-	tag, err := tx.Exec(ctx, `
-		UPDATE customer_organizations SET allow_cross_topup=$2, updated_at=$3
-		WHERE id=$1`, target.ID, allow, now.UTC())
+	sets := make([]string, 0, 3)
+	args := []any{target.ID}
+	if allowCrossTopup != nil {
+		args = append(args, *allowCrossTopup)
+		sets = append(sets, fmt.Sprintf("allow_cross_topup=$%d", len(args)))
+	}
+	if allowOrderLookup != nil {
+		args = append(args, *allowOrderLookup)
+		sets = append(sets, fmt.Sprintf("allow_order_lookup=$%d", len(args)))
+	}
+	args = append(args, now.UTC())
+	sets = append(sets, fmt.Sprintf("updated_at=$%d", len(args)))
+	tag, err := tx.Exec(ctx, `UPDATE customer_organizations SET `+strings.Join(sets, ", ")+` WHERE id=$1`, args...)
 	if err != nil {
 		return err
 	}

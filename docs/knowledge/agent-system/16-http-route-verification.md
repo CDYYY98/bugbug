@@ -33,6 +33,8 @@
 | POST | `/api/customer/agent/permissions` |
 | POST | `/api/customer/agent/reparent` |
 | GET | `/api/customer/agent/orders`（决策 10 售后查单；已注册。未登录应为 401 不是 404） |
+| GET | `/api/customer/agent/orders/{id}/download`（有权角色下载 Sub2 JSON；未登录 401） |
+| POST | `/api/customer/agent/orders/{id}/refund`（有权角色退未交付锁款；未登录 401） |
 
 ## Admin API
 
@@ -74,7 +76,7 @@ curl -i https://bugteam.team/api/customer/agent/orders
 {"children":[],"rate":1.0,"is_top_agent":true,"parent_agent_name":null,"can_lookup_all_orders":false}
 ```
 
-站长或 1001 直属顶级的 `can_lookup_all_orders` 为 `true`。字段值以实际账号为准，但
+站长的 `can_lookup_all_orders` 为 `true`。直属顶级默认 `false`，被授予 `allow_order_lookup` 后为 `true`。字段值以实际账号为准，但
 `children`、`rate`、`is_top_agent`、`parent_agent_name` 和 `can_lookup_all_orders`
 五个顶层字段必须存在。
 

@@ -203,7 +203,7 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 	var defaultRate sql.NullFloat64
 	var parentUID sql.NullInt64
 	var parentAgentName sql.NullString
-	var parentIsSiteAdmin bool
+	var allowOrderLookup bool
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT
 			COALESCE(org.uid, 0),
@@ -212,18 +212,18 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 			COALESCE(org.is_top_agent, FALSE),
 			COALESCE(org.is_site_admin, FALSE),
 			COALESCE(org.allow_cross_topup, FALSE),
+			COALESCE(org.allow_order_lookup, FALSE),
 			CASE WHEN org.invite_code_active THEN COALESCE(org.invite_code, '') ELSE '' END,
 			CASE WHEN org.invite_code_active THEN org.invite_default_rate::float8 ELSE NULL END,
 			parent.display_name,
 			COALESCE(org.contact_info, ''),
 			COALESCE(parent.contact_info, ''),
 			COALESCE(org.announcement, ''),
-			COALESCE(parent.announcement, ''),
-			COALESCE(parent.is_site_admin, FALSE)
+			COALESCE(parent.announcement, '')
 		FROM customer_organizations org
 		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
 		WHERE org.id=$1`, organizationID).Scan(
-		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate, &parentAgentName, &meta.ContactInfo, &meta.ParentContactInfo, &meta.Announcement, &meta.ParentAnnouncement, &parentIsSiteAdmin)
+		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &allowOrderLookup, &meta.InviteCode, &defaultRate, &parentAgentName, &meta.ContactInfo, &meta.ParentContactInfo, &meta.Announcement, &meta.ParentAnnouncement)
 	if err != nil {
 		return AgentOrganizationPortalMeta{}, err
 	}
@@ -239,7 +239,7 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 		name := parentAgentName.String
 		meta.ParentAgentName = &name
 	}
-	meta.CanLookupAllOrders = agentCanLookupAllPickupOrders(meta.IsSiteAdmin, meta.IsTopAgent, parentIsSiteAdmin)
+	meta.CanLookupAllOrders = agentCanLookupAllPickupOrders(meta.IsSiteAdmin, allowOrderLookup)
 	return meta, nil
 }
 

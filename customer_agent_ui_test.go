@@ -52,6 +52,11 @@ func TestCustomerAgentUIDConsoleContracts(t *testing.T) {
 		`id="agent-page-size"`,
 		`id="agent-pager-pages"`,
 		`/api/customer/agent/directory?uid=`,
+		`id="agent-perm-uid"`,
+		`id="agent-perm-cross"`,
+		`id="agent-perm-lookup"`,
+		`allow_order_lookup`,
+		`保存权限`,
 		`/api/customer/agent/permissions`,
 		`/api/customer/agent/reparent`,
 		`/api/customer/agent/topup-history?uid=`,
@@ -170,20 +175,28 @@ func TestCustomerAgentOrderLookupUIContracts(t *testing.T) {
 		`<h3>售后查单</h3>`,
 		`id="agent-order-id"`,
 		`id="agent-order-uid"`,
-		`id="agent-order-page-size"`,
 		`id="agent-order-search"`,
-		`id="agent-order-rows"`,
-		`id="agent-order-detail"`,
+		`id="agent-order-card-wrap"`,
 		`agentCanLookupAllOrders=!!data.can_lookup_all_orders`,
 		`lookupBox.hidden=!agentCanLookupAllOrders`,
 		`async function loadAgentOrders()`,
+		`function renderAgentOrderCard(order)`,
 		`api('/api/customer/agent/orders?'+q)`,
+		`/api/customer/agent/orders/${encodeURIComponent(orderID)}/download?format=sub2`,
+		`/api/customer/agent/orders/${encodeURIComponent(orderID)}/refund`,
+		`下单邮箱`,
+		`下载 JSON`,
+		`退款`,
 		`<h5>售后查单</h5>`,
-		`不能替别人取消、推送、下载凭据或检查 401。`,
+		`仅站长默认可查全站`,
+		`已交付可下载 JSON；未交付锁款可退回下单人钱包。已交付账号不收回。`,
 	} {
 		if !strings.Contains(page, fragment) {
 			t.Fatalf("agent order lookup UI missing %q", fragment)
 		}
+	}
+	if strings.Contains(page, `仅站长及其直属顶级代理可见`) {
+		t.Fatal("lookup help must not grant direct top agents by default")
 	}
 	start := strings.Index(page, `id="agent-order-lookup-box"`)
 	end := strings.Index(page, `class="agent-subgrid"`)
@@ -191,7 +204,7 @@ func TestCustomerAgentOrderLookupUIContracts(t *testing.T) {
 		t.Fatal("agent order lookup panel bounds missing")
 	}
 	panel := page[start:end]
-	for _, forbidden := range []string{"国王", "wk", "推送入池", "检查 401", "下载凭据", "/download", "/push", "/cancel", "/take"} {
+	for _, forbidden := range []string{"国王", "wk", "推送入池", "检查 401", "/pickup/orders/", "/push", "/take"} {
 		if strings.Contains(panel, forbidden) {
 			t.Fatalf("lookup panel must not contain %q", forbidden)
 		}
@@ -205,7 +218,7 @@ func TestCustomerAgentOrderLookupUIContracts(t *testing.T) {
 		t.Fatal("loadAgentOrders trailing click listener missing")
 	}
 	lookupJS := page[fnStart : fnStart+relEnd]
-	for _, forbidden := range []string{"/pickup/orders/", "/download", "检查 401", "推送入池", "国王", "wk"} {
+	for _, forbidden := range []string{"/pickup/orders/", "检查 401", "推送入池", "国王", "wk"} {
 		if strings.Contains(lookupJS, forbidden) {
 			t.Fatalf("lookup JS must not contain %q", forbidden)
 		}

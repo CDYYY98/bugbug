@@ -113,9 +113,10 @@
 | ID | 场景 | 期望 |
 |----|------|------|
 | R-AGENT-ORDER-01 | 1001 查他人 `order_id` | 200 + `owner_uid` |
-| R-AGENT-ORDER-02 | 1001 直属顶级同上 | 200 |
-| R-AGENT-ORDER-03 | 二级 / 非顶级 | 403 |
-| R-AGENT-ORDER-04 | 顶级但上级不是站长 | 403 |
+| R-AGENT-ORDER-02 | 1001 直属顶级未授权 | 403 |
+| R-AGENT-ORDER-02b | 站长授予该 UID 后 | 200 |
+| R-AGENT-ORDER-03 | 二级未授权 | 403 |
+| R-AGENT-ORDER-04 | 顶级但上级不是站长、且未授权 | 403 |
 | R-AGENT-ORDER-05 | 仅跨户权 | 403 |
 | R-AGENT-ORDER-06 | 客户 `PickupOrder` | 他人订单仍 404 |
 | R-AGENT-ORDER-07 | 不存在的单号；非法格式 | 有权 404；非法 `order_id` → 400 |

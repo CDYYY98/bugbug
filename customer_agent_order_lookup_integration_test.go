@@ -52,7 +52,7 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 	insertAgentLookupOrder(t, database, crossOnly, productID, otherID, "ready", now.Add(2*time.Minute))
 
 	assertLookupFlag(t, repo, admin.OrganizationID, true)
-	assertLookupFlag(t, repo, top.OrganizationID, true)
+	assertLookupFlag(t, repo, top.OrganizationID, false)
 	assertLookupFlag(t, repo, nestedTop.OrganizationID, false)
 	assertLookupFlag(t, repo, second.OrganizationID, false)
 	assertLookupFlag(t, repo, crossOnly.OrganizationID, false)
@@ -65,14 +65,46 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 		t.Fatalf("R-AGENT-ORDER-01 listed=%+v", listed)
 	}
 
+	if _, err := repo.ListAgentPickupOrders(ctx, top, AgentOrderLookupQuery{OrderID: firstID, Page: 1, PageSize: 20}); err != ErrAgentOrderLookupForbidden {
+		t.Fatalf("R-AGENT-ORDER-02 ungated top want forbidden got %v", err)
+	}
+	if err := repo.SetAgentPermissions(ctx, admin, top.Uid, nil, boolPtr(true), now); err != nil {
+		t.Fatalf("grant top lookup: %v", err)
+	}
+	assertLookupFlag(t, repo, top.OrganizationID, true)
 	topListed, err := repo.ListAgentPickupOrders(ctx, top, AgentOrderLookupQuery{OrderID: firstID, Page: 1, PageSize: 20})
 	if err != nil || len(topListed.Orders) != 1 {
-		t.Fatalf("R-AGENT-ORDER-02 top lookup err=%v listed=%+v", err, topListed)
+		t.Fatalf("R-AGENT-ORDER-02b granted top lookup err=%v listed=%+v", err, topListed)
+	}
+	if err := repo.SetAgentPermissions(ctx, top, second.Uid, nil, boolPtr(true), now); err != ErrAgentSiteAdminRequired {
+		t.Fatalf("granted lookup must not confer grant rights, got %v", err)
 	}
 
 	if _, err := repo.ListAgentPickupOrders(ctx, second, AgentOrderLookupQuery{OrderID: firstID, Page: 1, PageSize: 20}); err != ErrAgentOrderLookupForbidden {
 		t.Fatalf("R-AGENT-ORDER-03 second want forbidden got %v", err)
 	}
+	if err := repo.SetAgentPermissions(ctx, admin, second.Uid, nil, boolPtr(true), now); err != nil {
+		t.Fatalf("grant second lookup: %v", err)
+	}
+	assertLookupFlag(t, repo, second.OrganizationID, true)
+	secondListed, err := repo.ListAgentPickupOrders(ctx, second, AgentOrderLookupQuery{OrderID: firstID, Page: 1, PageSize: 20})
+	if err != nil || len(secondListed.Orders) != 1 {
+		t.Fatalf("R-AGENT-ORDER-02b granted second lookup err=%v listed=%+v", err, secondListed)
+	}
+	if err := repo.SetAgentPermissions(ctx, admin, second.Uid, nil, boolPtr(false), now); err != nil {
+		t.Fatalf("revoke second lookup: %v", err)
+	}
+	assertLookupFlag(t, repo, second.OrganizationID, false)
+	if _, err := repo.ListAgentPickupOrders(ctx, second, AgentOrderLookupQuery{OrderID: firstID, Page: 1, PageSize: 20}); err != ErrAgentOrderLookupForbidden {
+		t.Fatalf("revoked second want forbidden got %v", err)
+	}
+	if err := repo.SetAgentPermissions(ctx, admin, admin.Uid, nil, boolPtr(true), now); err != ErrAgentForbidden {
+		t.Fatalf("cannot grant lookup to site admin, got %v", err)
+	}
+	if err := repo.SetAgentPermissions(ctx, admin, second.Uid, nil, nil, now); err != ErrAgentPermissionPatchEmpty {
+		t.Fatalf("empty permission patch want ErrAgentPermissionPatchEmpty got %v", err)
+	}
+
 	if _, err := repo.ListAgentPickupOrders(ctx, second, AgentOrderLookupQuery{OrderID: "cus_short", Page: 1, PageSize: 20}); err != ErrAgentOrderLookupForbidden {
 		t.Fatalf("unauthorized invalid order_id want forbidden got %v", err)
 	}
@@ -180,6 +212,93 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 	if !body.CanLookupAllOrders || len(body.Orders) != 1 || body.Orders[0].OwnerUID != second.Uid {
 		t.Fatalf("admin http body=%s", ok.Body.String())
 	}
+	if body.Orders[0].OwnerAccount != "lookup-second@example.com" {
+		t.Fatalf("owner_account=%q want email", body.Orders[0].OwnerAccount)
+	}
+
+	unauthDown := httptest.NewRecorder()
+	server.customerAgentOrderDownload(unauthDown, httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+firstID+"/download?format=sub2", nil))
+	if unauthDown.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth download status=%d", unauthDown.Code)
+	}
+	forbiddenDown := httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+firstID+"/download?format=sub2", nil)
+	forbiddenDown.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: secondToken})
+	forbiddenDownRec := httptest.NewRecorder()
+	server.customerAgentOrderDownload(forbiddenDownRec, forbiddenDown)
+	if forbiddenDownRec.Code != http.StatusForbidden {
+		t.Fatalf("second download status=%d body=%s", forbiddenDownRec.Code, forbiddenDownRec.Body.String())
+	}
+	waitingDown := httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+firstID+"/download?format=sub2", nil)
+	waitingDown.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: adminToken})
+	waitingDownRec := httptest.NewRecorder()
+	server.customerAgentOrderDownload(waitingDownRec, waitingDown)
+	if waitingDownRec.Code != http.StatusConflict {
+		t.Fatalf("waiting download status=%d body=%s", waitingDownRec.Code, waitingDownRec.Body.String())
+	}
+
+	takeID, err := newSupplyID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		INSERT INTO customer_pickup_takes(id, pickup_order_id, user_id, taken_at, wave_ordinal, artifact_json)
+		SELECT $1, pickup.id, $2, $3, 1, $4::jsonb
+		FROM customer_pickup_orders pickup
+		WHERE pickup.public_id=$5`,
+		takeID, second.UserID, now.UTC(),
+		`{"accounts":[{"name":"team-user@example.com","credentials":{"email":"team-user@example.com","access_token":"tok"}}]}`,
+		secondID); err != nil {
+		t.Fatal(err)
+	}
+	readyDown := httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+secondID+"/download?format=sub2", nil)
+	readyDown.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: adminToken})
+	readyDownRec := httptest.NewRecorder()
+	server.customerAgentOrderDownload(readyDownRec, readyDown)
+	if readyDownRec.Code != http.StatusOK || !strings.Contains(readyDownRec.Body.String(), "team-user@example.com") {
+		t.Fatalf("completed download status=%d body=%s", readyDownRec.Code, readyDownRec.Body.String())
+	}
+	if !strings.Contains(readyDownRec.Header().Get("Content-Disposition"), secondID) {
+		t.Fatalf("download filename=%q", readyDownRec.Header().Get("Content-Disposition"))
+	}
+
+	completedRefund := httptest.NewRequest(http.MethodPost, "/api/customer/agent/orders/"+secondID+"/refund", strings.NewReader("{}"))
+	completedRefund.Header.Set("Content-Type", "application/json")
+	completedRefund.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: adminToken})
+	completedRefundRec := httptest.NewRecorder()
+	server.customerAgentOrderRefund(completedRefundRec, completedRefund)
+	if completedRefundRec.Code != http.StatusConflict {
+		t.Fatalf("completed refund status=%d body=%s", completedRefundRec.Code, completedRefundRec.Body.String())
+	}
+	forbiddenRefund := httptest.NewRequest(http.MethodPost, "/api/customer/agent/orders/"+firstID+"/refund", strings.NewReader("{}"))
+	forbiddenRefund.Header.Set("Content-Type", "application/json")
+	forbiddenRefund.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: secondToken})
+	forbiddenRefundRec := httptest.NewRecorder()
+	server.customerAgentOrderRefund(forbiddenRefundRec, forbiddenRefund)
+	if forbiddenRefundRec.Code != http.StatusForbidden {
+		t.Fatalf("second refund status=%d body=%s", forbiddenRefundRec.Code, forbiddenRefundRec.Body.String())
+	}
+
+	holdID, err := newSupplyID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `
+		INSERT INTO customer_wallet_holds(id, wallet_id, original_fen, captured_fen, released_fen, state, expires_at, created_at, updated_at)
+		SELECT $1, id, 120, 0, 0, 'held', $3, $2, $2 FROM customer_wallets WHERE organization_id=$4`,
+		holdID, now.UTC(), now.UTC().Add(time.Hour), second.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.pool.Exec(ctx, `UPDATE customer_pickup_orders SET hold_id=$1 WHERE public_id=$2`, holdID, firstID); err != nil {
+		t.Fatal(err)
+	}
+	waitingRefund := httptest.NewRequest(http.MethodPost, "/api/customer/agent/orders/"+firstID+"/refund", strings.NewReader("{}"))
+	waitingRefund.Header.Set("Content-Type", "application/json")
+	waitingRefund.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: adminToken})
+	waitingRefundRec := httptest.NewRecorder()
+	server.customerAgentOrderRefund(waitingRefundRec, waitingRefund)
+	if waitingRefundRec.Code != http.StatusOK || !strings.Contains(waitingRefundRec.Body.String(), `"state":"cancelled"`) {
+		t.Fatalf("waiting refund status=%d body=%s", waitingRefundRec.Code, waitingRefundRec.Body.String())
+	}
 
 	paged, err := repo.ListAgentPickupOrders(ctx, admin, AgentOrderLookupQuery{OrderID: firstID, Page: 2, PageSize: 20})
 	if err != nil || len(paged.Orders) != 1 || paged.Orders[0].OrderID != firstID || paged.Page != 1 || paged.Total != 1 {
@@ -263,4 +382,8 @@ func mustNewCustomerPublicID(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return id
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }

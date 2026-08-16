@@ -412,7 +412,10 @@ func (adapter *CustomerHubHTTPAdapter) healSub2AccountMonitorMembership(ctx cont
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return fmt.Errorf("%w: sub2 account group read http_%d", ErrSupplyOperationUncertain, response.StatusCode)
 	}
-	existing := extractSub2AccountGroupIDs(body)
+	existing, groupsPresent := extractSub2AccountGroupIDsWithPresence(body)
+	if !groupsPresent {
+		return fmt.Errorf("%w: sub2 account group read omitted group_ids", ErrSupplyOperationUncertain)
+	}
 	merged := unionHubGroupIDs(existing, append([]int(nil), adapter.config.GroupIDs...)...)
 	merged = unionHubGroupIDs(merged, adapter.config.MonitorGroupID)
 	payload := map[string]any{"group_ids": merged}
@@ -434,14 +437,24 @@ func (adapter *CustomerHubHTTPAdapter) healSub2AccountMonitorMembership(ctx cont
 }
 
 func extractSub2AccountGroupIDs(body []byte) []int {
+	groups, _ := extractSub2AccountGroupIDsWithPresence(body)
+	return groups
+}
+
+func extractSub2AccountGroupIDsWithPresence(body []byte) ([]int, bool) {
 	var decoded any
 	if err := json.Unmarshal(body, &decoded); err != nil {
-		return nil
+		return nil, false
 	}
 	candidates := []any{decoded}
 	if root, ok := decoded.(map[string]any); ok {
 		if nested, exists := root["data"]; exists {
 			candidates = append(candidates, nested)
+			if object, ok := nested.(map[string]any); ok {
+				if account, exists := object["account"]; exists {
+					candidates = append(candidates, account)
+				}
+			}
 		}
 		if nested, exists := root["account"]; exists {
 			candidates = append(candidates, nested)
@@ -459,22 +472,27 @@ func extractSub2AccountGroupIDs(body []byte) []int {
 		if !exists {
 			continue
 		}
-		switch typed := raw.(type) {
-		case []any:
-			out := make([]int, 0, len(typed))
-			for _, item := range typed {
-				if id := intFromAny(item); id > 0 {
-					out = append(out, id)
-				} else if nested, ok := item.(map[string]any); ok {
-					if id := intFromAny(nested["id"]); id > 0 {
-						out = append(out, id)
-					} else if id := intFromAny(nested["group_id"]); id > 0 {
-						out = append(out, id)
+		typed, ok := raw.([]any)
+		if !ok {
+			return nil, false
+		}
+		out := make([]int, 0, len(typed))
+		for _, item := range typed {
+			id := intFromAny(item)
+			if id <= 0 {
+				if nested, ok := item.(map[string]any); ok {
+					id = intFromAny(nested["id"])
+					if id <= 0 {
+						id = intFromAny(nested["group_id"])
 					}
 				}
 			}
-			return out
+			if id <= 0 {
+				return nil, false
+			}
+			out = append(out, id)
 		}
+		return unionHubGroupIDs(out), true
 	}
-	return nil
+	return nil, false
 }

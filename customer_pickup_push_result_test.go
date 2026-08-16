@@ -3,6 +3,7 @@ package main
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestUncertainPickupReconcileOutcomeMatrix(t *testing.T) {
@@ -116,5 +117,16 @@ func TestCpaAuthFileNameInList(t *testing.T) {
 	}
 	if cpaAuthFileNameInList(body, "missing.json") {
 		t.Fatal("expected name absent")
+	}
+}
+
+func TestCPAUncertainReconcileOffsetRotates(t *testing.T) {
+	if got := cpaUncertainReconcileOffset(0, time.Unix(100, 0)); got != 0 {
+		t.Fatalf("empty=%d", got)
+	}
+	first := cpaUncertainReconcileOffset(40, time.Unix(0, 0))
+	later := cpaUncertainReconcileOffset(40, time.Unix(int64(cpaUncertainReconcileBudget/time.Second), 0))
+	if first != 0 || later != 1 {
+		t.Fatalf("offset first=%d later=%d want 0 then 1", first, later)
 	}
 }

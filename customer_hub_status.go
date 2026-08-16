@@ -411,9 +411,13 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 	// even if an operator manually disabled Sub2's auto-pause. Replenishment
 	// continues to use snapshot.Available elsewhere, so this display policy
 	// cannot silently change the live delivery decision.
-	available := int64(snapshot.NormalAvailable)
-	sample.SchedulableAccounts = &available
-	sample.ConfiguredCapacity = customerHubConfiguredCapacity(snapshot.NormalAvailable, sample.AccountConcurrency)
+	// CPA no longer samples the auth-files list. A nil current count means
+	// "not sampled", which must not be displayed as zero schedulable seats.
+	if snapshot.CurrentAvailable != nil {
+		available := int64(*snapshot.CurrentAvailable)
+		sample.SchedulableAccounts = &available
+		sample.ConfiguredCapacity = customerHubConfiguredCapacity(*snapshot.CurrentAvailable, sample.AccountConcurrency)
+	}
 	sample.ExpiredAccounts = int64(snapshot.ExpiredAccounts)
 	sample.ExpiryOverrideAccounts = int64(snapshot.ExpiryOverrideAccounts)
 	sample.NonNormalAccounts = int64(snapshot.NonNormalAccounts)

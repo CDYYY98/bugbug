@@ -352,9 +352,9 @@ func customerHubSupplyPolicySettingsForTarget(settings CustomerAutoReplenishSett
 
 // customerHubCapacityDataIncomplete identifies a snapshot that must not drive
 // an account-count purchase. Sub2 responses with missing expiry/schedulable
-// fields are represented as an unknown supply forecast. CPA uses an explicit
-// unsupported forecast but still exposes a native count, so it remains usable
-// for its non-ETA capacity policy.
+// fields are represented as an unknown supply forecast. CPA does not sample
+// the auth-files list, so its horizon is always unknown and watermark/ETA
+// purchases stay fail-closed.
 func customerHubCapacityDataIncomplete(snapshot CustomerHubCapacitySnapshot) bool {
 	if snapshot.Approximate || snapshot.UnknownExpiryAccounts > 0 || snapshot.SupplyHorizonUnknown {
 		return true

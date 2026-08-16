@@ -26,7 +26,23 @@ var (
 const (
 	pickupDownloadSub2 = "sub2"
 	pickupDownloadCPA  = "cpa"
+
+	// Named CPA GETs on the push prepare path must not stall the wave.
+	// Leave leftover uncertain seats for the next cadence instead of N serial hangs.
+	cpaUncertainReconcileNameLimit = 20
+	cpaUncertainReconcileBudget    = 8 * time.Second
 )
+
+func cpaUncertainReconcileOffset(itemCount int, now time.Time) int {
+	if itemCount <= 0 {
+		return 0
+	}
+	step := int64(cpaUncertainReconcileBudget / time.Second)
+	if step < 1 {
+		step = 1
+	}
+	return int(now.Unix()/step) % itemCount
+}
 
 type CustomerPickupPushResult struct {
 	OrderID   string `json:"order_id"`
@@ -848,9 +864,6 @@ func (repository *CustomerRepository) applyCollapsedCPAPushSkip(
 	skipClaim = map[string]struct{}{}
 	if adapter == nil || delivery == nil || len(delivery.Items) == 0 {
 		return skipClaim, nil
-	}
-	if strings.EqualFold(config.HubType, "cpa") {
-		_ = adapter.refreshCPADeadWorkspaces(ctx)
 	}
 	collapsed := map[string]struct{}{}
 	cancelReasons := map[string]string{}
@@ -1822,24 +1835,16 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 	if len(delivery.Items) == 0 {
 		return nil
 	}
-	// Prefer one list snapshot for the whole order. Per-name AuthFilePresent used
-	// to GET /auth-files hundreds of times and cancel the AR worker context.
-	var nameSet map[string]struct{}
-	if strings.EqualFold(config.HubType, "cpa") {
-		setChecker, ok := adapter.(interface {
-			CPAAuthFileNameSet(context.Context) (map[string]struct{}, error)
-		})
-		if !ok {
-			return nil
-		}
-		names, err := setChecker.CPAAuthFileNameSet(ctx)
-		if err != nil {
-			// Keep uncertain seats when the hub cannot be listed; do not fail the push.
-			return nil
-		}
-		nameSet = names
-	}
-	for _, item := range delivery.Items {
+	presentChecker, _ := adapter.(interface {
+		AuthFilePresent(context.Context, string) (bool, error)
+	})
+	reconcileCtx, cancelReconcile := context.WithTimeout(ctx, cpaUncertainReconcileBudget)
+	defer cancelReconcile()
+	lookedUp := 0
+	namePresent := map[string]bool{}
+	offset := cpaUncertainReconcileOffset(len(delivery.Items), now)
+	for n := 0; n < len(delivery.Items); n++ {
+		item := delivery.Items[(offset+n)%len(delivery.Items)]
 		key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)
 		var operationID, state, existingDigest, externalReference string
 		var storedSub2AccountID int64
@@ -1864,10 +1869,25 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 			if filename == "" {
 				filename = cpaFilename(item.CPAAuthFile, item)
 			}
-			if filename == "" {
+			filename = normalizeCPAAuthFileName(filename)
+			if filename == "" || presentChecker == nil {
 				continue
 			}
-			_, present = nameSet[normalizeCPAAuthFileName(filename)]
+			if cached, cachedOK := namePresent[filename]; cachedOK {
+				present = cached
+			} else if lookedUp >= cpaUncertainReconcileNameLimit || reconcileCtx.Err() != nil {
+				// Keep remaining uncertain seats for the next wave; do not stall push.
+				continue
+			} else {
+				lookedUp++
+				ok, verifyErr := presentChecker.AuthFilePresent(reconcileCtx, filename)
+				if verifyErr != nil {
+					// Keep uncertain seats when the named lookup fails; do not fail the push.
+					continue
+				}
+				namePresent[filename] = ok
+				present = ok
+			}
 		} else if strings.EqualFold(config.HubType, "sub2api") {
 			httpAdapter, ok := adapter.(*CustomerHubHTTPAdapter)
 			if !ok {

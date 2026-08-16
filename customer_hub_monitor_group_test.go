@@ -452,10 +452,7 @@ func TestSnapshotSub2CapacityFailsClosedWithoutMonitorGroup(t *testing.T) {
 func TestCPASnapshotDoesNotCallGroups(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "groups") {
-			t.Fatalf("CPA must not call groups: %s", r.URL.Path)
-		}
-		_ = json.NewEncoder(w).Encode([]any{map[string]any{"name": "a.json"}, map[string]any{"name": "b.json"}})
+		t.Fatalf("CPA must not call Hub HTTP for capacity: %s %s", r.Method, r.URL.Path)
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
@@ -468,7 +465,7 @@ func TestCPASnapshotDoesNotCallGroups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Available != 2 {
-		t.Fatalf("available=%d", snapshot.Available)
+	if snapshot.CurrentAvailable != nil {
+		t.Fatalf("unsampled current=%v", snapshot.CurrentAvailable)
 	}
 }

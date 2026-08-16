@@ -317,14 +317,29 @@ func (hub *credentialRepushCPAHub) serveHTTP(w http.ResponseWriter, request *htt
 	}
 	switch {
 	case request.Method == http.MethodGet && (request.URL.Path == cpaAuthFilesPath || strings.HasPrefix(request.URL.Path, cpaAuthFilesPath+"?")):
+		want := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("name")))
+		if want == "" {
+			http.Error(w, "name required", http.StatusBadRequest)
+			return
+		}
 		hub.mu.Lock()
-		files := make([]map[string]any, 0, len(hub.files))
-		for name, raw := range hub.files {
+		raw, ok := hub.files[want]
+		if !ok {
+			for name, body := range hub.files {
+				if strings.EqualFold(name, want) {
+					raw, ok = body, true
+					want = name
+					break
+				}
+			}
+		}
+		files := make([]map[string]any, 0, 1)
+		if ok {
 			var email string
 			_ = json.Unmarshal(raw, &struct {
 				Email *string `json:"email"`
 			}{Email: &email})
-			files = append(files, map[string]any{"name": name, "email": email, "size": len(raw)})
+			files = append(files, map[string]any{"name": want, "email": email, "size": len(raw)})
 		}
 		hub.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "total": len(files)})
@@ -350,6 +365,8 @@ func (hub *credentialRepushCPAHub) serveHTTP(w http.ResponseWriter, request *htt
 		hub.posts++
 		hub.mu.Unlock()
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	case request.Method == http.MethodPatch && request.URL.Path == cpaAuthFilesStatusPath:
+		_, _ = w.Write([]byte(`{"disabled":false,"status":"ok"}`))
 	default:
 		http.NotFound(w, request)
 	}

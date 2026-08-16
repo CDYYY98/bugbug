@@ -54,6 +54,24 @@ func TestReconcileSkipsWorkspaceWhenUsage402(t *testing.T) {
 	}
 }
 
+func TestCPAMissingFileReconcileCursorAdvances(t *testing.T) {
+	resetCPAMissingFileReconcileForTest()
+	if got := nextCPAMissingFileReconcileStart("hub-a", 100); got != 0 {
+		t.Fatalf("start=%d want 0", got)
+	}
+	advanceCPAMissingFileReconcileCursor("hub-a", 0, 20, 100)
+	if got := nextCPAMissingFileReconcileStart("hub-a", 100); got != 20 {
+		t.Fatalf("start=%d want 20", got)
+	}
+	advanceCPAMissingFileReconcileCursor("hub-a", 80, 20, 100)
+	if got := nextCPAMissingFileReconcileStart("hub-a", 100); got != 0 {
+		t.Fatalf("wrapped start=%d want 0", got)
+	}
+	if got := nextCPAMissingFileReconcileStart("hub-b", 50); got != 0 {
+		t.Fatalf("other hub start=%d want 0", got)
+	}
+}
+
 func TestApplyCentralUsageProbeWorkspaceLatch(t *testing.T) {
 	ws := "ffffffff-0000-4111-8222-444444444444"
 	t.Cleanup(func() { clearCPAWorkspaceKilled(ws) })

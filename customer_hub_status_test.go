@@ -390,12 +390,9 @@ func TestCustomerHubStatusSnapshotDistinguishesZeroCapacityFromFailure(t *testin
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 15, 11, 30, 0, 0, time.UTC)
 
-	t.Run("zero is a valid healthy measurement", func(t *testing.T) {
+	t.Run("unsampled CPA is not a measured zero", func(t *testing.T) {
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-			if request.Method != http.MethodGet || request.URL.Path != cpaAuthFilesPath {
-				t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
-			}
-			_, _ = w.Write([]byte(`{"total":0}`))
+			t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
 		}))
 		defer server.Close()
 
@@ -409,16 +406,21 @@ func TestCustomerHubStatusSnapshotDistinguishesZeroCapacityFromFailure(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		if snapshot.Available != 0 {
-			t.Fatalf("available=%d want 0", snapshot.Available)
+		if snapshot.CurrentAvailable != nil {
+			t.Fatalf("unsampled current=%v", snapshot.CurrentAvailable)
 		}
-		capacity := customerHubConfiguredCapacity(snapshot.Available, 7)
-		if capacity == nil || *capacity != 0 {
-			t.Fatalf("zero capacity must be represented by a non-nil zero, got %v", capacity)
+		sample := customerHubStatusSample{AccountConcurrency: 7}
+		if snapshot.CurrentAvailable != nil {
+			available := int64(*snapshot.CurrentAvailable)
+			sample.SchedulableAccounts = &available
+			sample.ConfiguredCapacity = customerHubConfiguredCapacity(*snapshot.CurrentAvailable, 7)
+		}
+		if sample.SchedulableAccounts != nil || sample.ConfiguredCapacity != nil {
+			t.Fatalf("unsampled CPA must not display zero capacity, got accounts=%v capacity=%v", sample.SchedulableAccounts, sample.ConfiguredCapacity)
 		}
 	})
 
-	t.Run("Hub failure does not become a zero", func(t *testing.T) {
+	t.Run("CPA does not treat a list outage as measured capacity", func(t *testing.T) {
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		}))
@@ -430,10 +432,12 @@ func TestCustomerHubStatusSnapshotDistinguishesZeroCapacityFromFailure(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := snapshotCustomerHubReadOnlyCapacity(t.Context(), adapter, now); err == nil {
-			t.Fatal("failed Hub response must not be converted into a zero-capacity sample")
-		} else if code := customerHubStatusErrorCode(err); code != "hub_unavailable" {
-			t.Fatalf("failed Hub error code=%q want hub_unavailable; err=%v", code, err)
+		snapshot, err := snapshotCustomerHubReadOnlyCapacity(t.Context(), adapter, now)
+		if err != nil {
+			t.Fatalf("unsampled CPA must not fail closed on unused list HTTP: %v", err)
+		}
+		if snapshot.CurrentAvailable != nil {
+			t.Fatalf("unsampled current=%v must not become a measured value", snapshot.CurrentAvailable)
 		}
 	})
 }

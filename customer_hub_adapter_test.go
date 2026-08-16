@@ -529,10 +529,6 @@ func TestCPAHTTPAdapterImportMatchesObservedContract(t *testing.T) {
 			patchName = payload.Name
 			patchDisabled = payload.Disabled
 			_, _ = w.Write([]byte(`{"disabled":false,"status":"ok"}`))
-		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
-			raw, _ := validateCPAAuthFile(item)
-			name := cpaFilename(raw, item)
-			_, _ = w.Write([]byte(`{"files":[{"name":"` + name + `","disabled":false}]}`))
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
@@ -569,7 +565,7 @@ func TestCPAHTTPAdapterEnableFailureIsUncertain(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`error code: 502`))
 		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
-			// Verify also fails → remain uncertain.
+			_ = cpaAuthFilesGETName(t, r)
 			w.WriteHeader(http.StatusBadGateway)
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -599,8 +595,6 @@ func TestCPAHTTPAdapterOmittedReadbackAfterImportStillSucceeds(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
 			_, _ = w.Write([]byte(`{"disabled":false}`))
-		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
-			_, _ = w.Write([]byte(`{"files":[]}`))
 		default:
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
 		}
@@ -637,9 +631,13 @@ func TestCPAHTTPAdapterTransportPresentBecomesSucceeded(t *testing.T) {
 			}
 			_ = conn.Close()
 		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			gotName := cpaAuthFilesGETName(t, r)
 			if filename == "" {
 				raw, _ := validateCPAAuthFile(item)
 				filename = cpaFilename(raw, item)
+			}
+			if gotName != filename {
+				t.Fatalf("name=%q want %q", gotName, filename)
 			}
 			_, _ = w.Write([]byte(`{"files":[{"name":"` + filename + `"}]}`))
 		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
@@ -662,16 +660,20 @@ func TestCPAHTTPAdapterTransportPresentBecomesSucceeded(t *testing.T) {
 	}
 }
 
-func TestCPAHTTPAdapterAuthFilePresentCachesListGET(t *testing.T) {
+func TestCPAHTTPAdapterAuthFilePresentCachesNamedGET(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	var gets atomic.Int64
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath {
-			gets.Add(1)
-			_, _ = w.Write([]byte(`{"files":[{"name":"a.json"},{"name":"b.json"}]}`))
+		if r.Method != http.MethodGet || r.URL.Path != cpaAuthFilesPath {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		name := cpaAuthFilesGETName(t, r)
+		gets.Add(1)
+		if name == "a.json" {
+			_, _ = w.Write([]byte(`{"files":[{"name":"a.json"}]}`))
 			return
 		}
-		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		_, _ = w.Write([]byte(`{"files":[]}`))
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
@@ -694,18 +696,15 @@ func TestCPAHTTPAdapterAuthFilePresentCachesListGET(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if got := gets.Load(); got != 1 {
-		t.Fatalf("auth-files GET count=%d, want 1 (cached)", got)
+	if got := gets.Load(); got != 2 {
+		t.Fatalf("auth-files GET count=%d, want 2 (one per name, cached)", got)
 	}
-	names, err := adapter.CPAAuthFileNameSet(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	ok, err := adapter.AuthFilePresent(context.Background(), "a.json")
+	if err != nil || !ok {
+		t.Fatalf("cached a.json present=%v err=%v", ok, err)
 	}
-	if _, ok := names["b.json"]; !ok {
-		t.Fatal("expected b.json in name set")
-	}
-	if got := gets.Load(); got != 1 {
-		t.Fatalf("name set should hit cache, GET count=%d", got)
+	if got := gets.Load(); got != 2 {
+		t.Fatalf("name lookup should hit cache, GET count=%d", got)
 	}
 }
 
@@ -726,6 +725,7 @@ func TestCPAHTTPAdapterTransportAbsentIsRetryable(t *testing.T) {
 			}
 			_ = conn.Close()
 		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			_ = cpaAuthFilesGETName(t, r)
 			_, _ = w.Write([]byte(`{"files":[]}`))
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -901,14 +901,11 @@ func TestNormalizeHubBaseURLRejectsLocalTargets(t *testing.T) {
 	}
 }
 
-func TestSnapshotCPACapacityKeepsExactCountWhenForecastUnsupported(t *testing.T) {
+func TestSnapshotCPACapacityDoesNotGETAuthFiles(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodGet || request.URL.Path != cpaAuthFilesPath {
-			t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
-		}
-		_, _ = w.Write([]byte(`{"total":3}`))
+		t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
 	}))
 	defer server.Close()
 
@@ -922,11 +919,11 @@ func TestSnapshotCPACapacityKeepsExactCountWhenForecastUnsupported(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Available != 3 || snapshot.CurrentAvailable == nil || *snapshot.CurrentAvailable != 3 {
-		t.Fatalf("CPA capacity=%d current=%v, want exact 3", snapshot.Available, snapshot.CurrentAvailable)
+	if snapshot.CurrentAvailable != nil || snapshot.Available != 0 || snapshot.NormalAvailable != 0 {
+		t.Fatalf("unsampled CPA capacity=%d current=%v normal=%d", snapshot.Available, snapshot.CurrentAvailable, snapshot.NormalAvailable)
 	}
 	if snapshot.Approximate {
-		t.Fatal("CPA's exact file count must not become approximate because expiry forecasting is unsupported")
+		t.Fatal("unsampled CPA capacity must not be marked approximate")
 	}
 	if !snapshot.SupplyHorizonUnknown || snapshot.SupplyForecast == nil || snapshot.SupplyForecast.State != "unsupported" {
 		t.Fatalf("CPA supply forecast=%#v horizon_unknown=%v", snapshot.SupplyForecast, snapshot.SupplyHorizonUnknown)
@@ -1219,5 +1216,165 @@ func TestHubHTTPTimeoutDefaults(t *testing.T) {
 	}
 	if got := hubGroupsHTTPTimeout(); got != 5*time.Second {
 		t.Fatalf("groups timeout=%s want 5s", got)
+	}
+}
+
+func cpaAuthFilesGETName(t *testing.T, r *http.Request) string {
+	t.Helper()
+	if r.URL.Path != cpaAuthFilesPath {
+		t.Fatalf("path=%s want %s", r.URL.Path, cpaAuthFilesPath)
+	}
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		t.Fatal("CPA GET /auth-files must include name=")
+	}
+	return name
+}
+
+func TestCPAHTTPAdapterRejectsUnfilteredNameLookup(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = cpaAuthFilesGETName(t, r)
+		_, _ = w.Write([]byte(`{"files":[{"name":"a.json"},{"name":"b.json"}]}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := adapter.AuthFilePresent(t.Context(), "a.json")
+	if ok || !errors.Is(err, errCPAAuthNameFilterIgnored) {
+		t.Fatalf("present=%v err=%v want filter-ignored", ok, err)
+	}
+}
+
+func TestCPAProbeUsesNamedLookup(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != cpaAuthFilesPath {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if got := cpaAuthFilesGETName(t, r); got != cpaAuthFileProbeName {
+			t.Fatalf("name=%q want %q", got, cpaAuthFileProbeName)
+		}
+		_, _ = w.Write([]byte(`{"files":[]}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := adapter.Probe(t.Context())
+	if err != nil || !probe.OK || probe.Status != "valid_live" {
+		t.Fatalf("probe=%#v err=%v", probe, err)
+	}
+}
+
+func TestParseCPAAuthFileByNameRejectsWrongName(t *testing.T) {
+	present, _, err := parseCPAAuthFileByName([]byte(`{"files":[{"name":"other.json"}]}`), "wanted.json")
+	if present || !errors.Is(err, errCPAAuthNameFilterIgnored) {
+		t.Fatalf("present=%v err=%v", present, err)
+	}
+	present, disabled, err := parseCPAAuthFileByName([]byte(`{"files":[{"name":"wanted.json","disabled":true}]}`), "wanted.json")
+	if err != nil || !present || !disabled {
+		t.Fatalf("present=%v disabled=%v err=%v", present, disabled, err)
+	}
+	present, _, err = parseCPAAuthFileByName([]byte(`{"files":[]}`), "wanted.json")
+	if err != nil || present {
+		t.Fatalf("empty list present=%v err=%v", present, err)
+	}
+}
+
+func TestCPAForceLookupDoesNotReuseInflightAbsent(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var gets atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != cpaAuthFilesPath {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if got := cpaAuthFilesGETName(t, r); got != "a.json" {
+			t.Fatalf("name=%q", got)
+		}
+		n := gets.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+			_, _ = w.Write([]byte(`{"files":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"files":[{"name":"a.json"}]}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleDone := make(chan struct{})
+	go func() {
+		defer close(staleDone)
+		ok, lookupErr := adapter.AuthFilePresent(context.Background(), "a.json")
+		if lookupErr != nil || ok {
+			t.Errorf("stale inflight present=%v err=%v", ok, lookupErr)
+		}
+	}()
+	<-started
+	forceDone := make(chan struct{})
+	var present bool
+	var forceErr error
+	go func() {
+		defer close(forceDone)
+		present, forceErr = adapter.authFilePresent(context.Background(), "a.json", true)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-forceDone
+	<-staleDone
+	if forceErr != nil || !present {
+		t.Fatalf("force lookup present=%v err=%v want present after upload", present, forceErr)
+	}
+	if got := gets.Load(); got < 2 {
+		t.Fatalf("GET count=%d want at least 2 (fresh force GET)", got)
+	}
+}
+
+func TestCPANamedLookupTimesOutFast(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	t.Setenv("CODEXFLOW_HUB_GROUPS_HTTP_TIMEOUT", "1s")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = cpaAuthFilesGETName(t, r)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	ok, lookupErr := adapter.AuthFilePresent(context.Background(), "a.json")
+	elapsed := time.Since(started)
+	if lookupErr == nil || ok {
+		t.Fatalf("present=%v err=%v want timeout", ok, lookupErr)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("named GET took %s, want ~1s groups timeout", elapsed)
+	}
+}
+
+func TestCPANamedLookupRejectsOversizedBody(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = cpaAuthFilesGETName(t, r)
+		_, _ = w.Write([]byte(`{"files":[{"name":"a.json","pad":"` + strings.Repeat("x", int(cpaAuthFileByNameBodyLimit)) + `"}]}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-secret"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, lookupErr := adapter.AuthFilePresent(context.Background(), "a.json")
+	if ok || !errors.Is(lookupErr, errCPAAuthNameFilterIgnored) {
+		t.Fatalf("present=%v err=%v want filter-ignored oversized body", ok, lookupErr)
 	}
 }

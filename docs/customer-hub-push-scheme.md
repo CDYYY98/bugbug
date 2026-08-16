@@ -177,7 +177,7 @@ Body: multipart file = one auth-file JSON
 
 - [x] 表 `customer_hub_connections` + AES-GCM 密存  
 - [x] API 列表/保存/本地 validate；响应无 key  
-- [x] `POST /api/customer/pickup/orders/{id}/push` 入队 `customer_pickup_push_jobs` 后返回 202；worker 每波认领 100 座调用 import
+- [x] `POST /api/customer/pickup/orders/{id}/push` 入队 `customer_pickup_push_jobs` 后返回 202；工人重叠领取并行 job，每个 job 每波最多 100 座 import
 - [x] Sub2API import adapter：`POST /api/v1/admin/accounts/import/codex-session` + `x-api-key` + `content/group_ids/concurrency/update_existing/confirm_mixed_channel_risk`  
 - [x] CPA import adapter：`POST /v0/management/auth-files` multipart `file` + `Authorization: Bearer` / `X-Management-Key`  
 - [x] Sub2API groups 读取接口与 UI 按钮接线  
@@ -193,7 +193,8 @@ Body: multipart file = one auth-file JSON
 CODEXFLOW_HUB_LIVE_PUSH=1
 
 # Hub 推送吞吐（导入 + 凭据重推共用）
-# CODEXFLOW_HUB_PUSH_CLAIM_LIMIT=100               # 每波认领座位数
+# CODEXFLOW_PICKUP_PUSH_CLAIM_LIMIT=16             # 并行 job 数（1–64）；工人重叠领取，大单只占 1 槽
+# CODEXFLOW_HUB_PUSH_CLAIM_LIMIT=100               # 每个 job 每波认领座位数
 # CODEXFLOW_HUB_IMPORT_HTTP_TIMEOUT=60s            # 导入 POST
 # CODEXFLOW_HUB_GROUPS_HTTP_TIMEOUT=5s             # 门户 /groups 与 validate
 # CODEXFLOW_HUB_CREDENTIAL_REPUSH_CONCURRENCY=32   # 8–64；每 Hub worker

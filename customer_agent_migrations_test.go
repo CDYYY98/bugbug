@@ -56,7 +56,7 @@ func TestAgentStrictRateMigrationsEmbedded(t *testing.T) {
 			"agent_deduct_credit",
 			"customer_wallet_ledger_kind_check",
 		},
-		"060_agent_order_lookup.sql": {
+		"061_agent_order_lookup.sql": {
 			"ADD COLUMN IF NOT EXISTS allow_order_lookup BOOLEAN NOT NULL DEFAULT FALSE",
 		},
 	}

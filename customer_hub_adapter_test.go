@@ -901,6 +901,38 @@ func TestNormalizeHubBaseURLRejectsLocalTargets(t *testing.T) {
 	}
 }
 
+func TestSnapshotCPACapacityKeepsExactCountWhenForecastUnsupported(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || request.URL.Path != cpaAuthFilesPath {
+			t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"total":3}`))
+	}))
+	defer server.Close()
+
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "cpa", BaseURL: server.URL, APIKey: "cpa-status-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := adapter.SnapshotCapacity(t.Context(), now, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Available != 3 || snapshot.CurrentAvailable == nil || *snapshot.CurrentAvailable != 3 {
+		t.Fatalf("CPA capacity=%d current=%v, want exact 3", snapshot.Available, snapshot.CurrentAvailable)
+	}
+	if snapshot.Approximate {
+		t.Fatal("CPA's exact file count must not become approximate because expiry forecasting is unsupported")
+	}
+	if !snapshot.SupplyHorizonUnknown || snapshot.SupplyForecast == nil || snapshot.SupplyForecast.State != "unsupported" {
+		t.Fatalf("CPA supply forecast=%#v horizon_unknown=%v", snapshot.SupplyForecast, snapshot.SupplyHorizonUnknown)
+	}
+}
+
 func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 14, 12, 0, 0, 0, time.UTC)
@@ -908,6 +940,9 @@ func TestSnapshotSub2CapacityDoesNotTreatTotalAsSchedulable(t *testing.T) {
 	past := now.Add(-time.Hour).Unix()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
+		if serveSub2UsageSnapshotAPIForUsageTests(w, r) {
 			return
 		}
 		if r.Method != http.MethodGet || r.URL.Path != sub2HealthPath {

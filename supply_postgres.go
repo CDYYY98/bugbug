@@ -61,7 +61,8 @@ var requiredSupplyMigrations = []string{
 	"057_sub2_auto_replenish_proxy.sql",
 	"058_sub2_proxy_failover.sql",
 	"059_agent_deduct.sql",
-	"060_agent_order_lookup.sql",
+	"060_customer_hub_forecast.sql",
+	"061_agent_order_lookup.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -534,6 +535,15 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				    'customer_hub_status_latest_coverage_horizon_check',
 				    'customer_hub_status_latest_usage_window_check'
 				  )`,
+		},
+		{
+			label: "customer_hub_status_latest forecast JSON",
+			query: `SELECT count(*)=2
+				FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_hub_status_latest'
+				  AND column_name IN ('usage_json', 'supply_json')
+				  AND data_type='jsonb'`,
 		},
 		{
 			label: "hub_workspace_push_leases",

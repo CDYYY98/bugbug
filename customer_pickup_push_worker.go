@@ -27,14 +27,14 @@ func (s *Server) runPickupPushWorker() {
 		case <-ticker.C:
 		}
 		ctx, cancel := context.WithTimeout(s.workerContext, pickupPushRoundTimeout())
-		processed, err := s.workers().ProcessPickupPushRound(ctx, time.Now().UTC(), nil)
+		processed, err := s.workers().StartPickupPushRound(ctx, time.Now().UTC(), nil)
 		cancel()
 		if err != nil {
 			log.Printf("pickup push: %v", err)
 			continue
 		}
 		if processed > 0 {
-			log.Printf("pickup push: processed=%d", processed)
+			log.Printf("pickup push: started=%d", processed)
 		}
 	}
 }

@@ -390,8 +390,8 @@ func TestCredentialRepushRaceMatrix(t *testing.T) {
 			}()
 		}
 		wait.Wait()
-		if tests := fx.hub.testCount(); tests != 1 {
-			t.Fatalf("verify tests=%d want 1 under SKIP LOCKED", tests)
+		if tests := fx.hub.testCount(); tests != 0 {
+			t.Fatalf("B-ID-02: verify must not probe TestSub2Account, tests=%d", tests)
 		}
 		if err := fx.database.pool.QueryRow(fx.ctx, `
 			SELECT verify_state FROM customer_hub_credential_repush WHERE fingerprint=$1`,

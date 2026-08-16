@@ -568,20 +568,23 @@ func (s *Server) customerAgentPermissions(w http.ResponseWriter, r *http.Request
 		return
 	}
 	body, ok := decodeCustomerJSON[struct {
-		Uid             int64 `json:"uid"`
-		AllowCrossTopup bool  `json:"allow_cross_topup"`
+		Uid              int64 `json:"uid"`
+		AllowCrossTopup  *bool `json:"allow_cross_topup"`
+		AllowOrderLookup *bool `json:"allow_order_lookup"`
 	}](w, r)
 	if !ok {
 		return
 	}
-	err := s.customers.SetAgentCrossTopup(r.Context(), principal, body.Uid, body.AllowCrossTopup, time.Now())
+	err := s.customers.SetAgentPermissions(r.Context(), principal, body.Uid, body.AllowCrossTopup, body.AllowOrderLookup, time.Now())
 	switch {
+	case errors.Is(err, ErrAgentPermissionPatchEmpty):
+		writeError(w, errors.New("请指定要更新的权限"), http.StatusBadRequest)
 	case errors.Is(err, ErrAgentSiteAdminRequired):
-		writeError(w, errors.New("仅站长可授予跨户充值"), http.StatusForbidden)
+		writeError(w, errors.New("仅站长可授予权限"), http.StatusForbidden)
 	case errors.Is(err, ErrAgentForbidden):
 		writeError(w, errors.New("不能修改站长权限"), http.StatusForbidden)
 	case err != nil:
-		writeError(w, errors.New("无法更新跨户权限"), http.StatusBadRequest)
+		writeError(w, errors.New("无法更新权限"), http.StatusBadRequest)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -615,6 +618,98 @@ func (s *Server) customerAgentReparent(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func (s *Server) requireAgentOrderLookup(w http.ResponseWriter, r *http.Request) (CustomerPrincipal, bool) {
+	if !s.requireAgentEnabled(w) {
+		return CustomerPrincipal{}, false
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return CustomerPrincipal{}, false
+	}
+	meta, err := s.customers.LoadOrganizationAgentPortalMeta(r.Context(), principal.OrganizationID)
+	if err != nil {
+		writeError(w, errors.New("无法查询订单"), http.StatusServiceUnavailable)
+		return CustomerPrincipal{}, false
+	}
+	if !meta.CanLookupAllOrders {
+		writeAgentOrderLookupError(w, ErrAgentOrderLookupForbidden)
+		return CustomerPrincipal{}, false
+	}
+	return principal, true
+}
+
+func agentOrderPathPublicID(r *http.Request) (string, error) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !validCustomerOrderPublicID(id) {
+		return "", ErrAgentOrderIDInvalid
+	}
+	return id, nil
+}
+
+func (s *Server) customerAgentOrders(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireAgentOrderLookup(w, r)
+	if !ok {
+		return
+	}
+	query, err := parseAgentOrderLookupQuery(r)
+	if err != nil {
+		writeAgentOrderLookupError(w, err)
+		return
+	}
+	listed, err := s.customers.ListAgentPickupOrders(r.Context(), principal, query)
+	if err != nil {
+		writeAgentOrderLookupError(w, err)
+		return
+	}
+	writeJSON(w, listed, http.StatusOK)
+}
+
+func (s *Server) customerAgentOrderDownload(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireAgentOrderLookup(w, r)
+	if !ok {
+		return
+	}
+	publicID, err := agentOrderPathPublicID(r)
+	if err != nil {
+		writeAgentOrderLookupError(w, err)
+		return
+	}
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format != "" && format != pickupDownloadSub2 {
+		writeError(w, errors.New("仅支持下载 JSON"), http.StatusBadRequest)
+		return
+	}
+	filename, contentType, payload, err := s.customers.DownloadAgentLookupArtifact(r.Context(), principal, publicID, pickupDownloadSub2, time.Now())
+	if err != nil {
+		writeAgentOrderLookupError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+func (s *Server) customerAgentOrderRefund(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireAgentOrderLookup(w, r)
+	if !ok {
+		return
+	}
+	publicID, err := agentOrderPathPublicID(r)
+	if err != nil {
+		writeAgentOrderLookupError(w, err)
+		return
+	}
+	order, err := s.customers.RefundAgentLookupOrder(r.Context(), principal, publicID, time.Now())
+	if err != nil {
+		writeAgentOrderLookupError(w, err)
+		return
+	}
+	writeJSON(w, order, http.StatusOK)
 }
 
 func (s *Server) customerAgentTiers(w http.ResponseWriter, r *http.Request) {

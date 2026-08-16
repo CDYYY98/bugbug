@@ -108,6 +108,26 @@
 | R-WAL-03 | cancel∥topup 无双花 |
 | R-WAL-04 | posted=Σledger；available=posted−holds |
 
+## R-AGENT-ORDER
+
+| ID | 场景 | 期望 |
+|----|------|------|
+| R-AGENT-ORDER-01 | 1001 查他人 `order_id` | 200 + `owner_uid` |
+| R-AGENT-ORDER-02 | 1001 直属顶级未授权 | 403 |
+| R-AGENT-ORDER-02b | 站长授予该 UID 后 | 200 |
+| R-AGENT-ORDER-03 | 二级未授权 | 403 |
+| R-AGENT-ORDER-04 | 顶级但上级不是站长、且未授权 | 403 |
+| R-AGENT-ORDER-05 | 仅跨户权 | 403 |
+| R-AGENT-ORDER-06 | 客户 `PickupOrder` | 他人订单仍 404 |
+| R-AGENT-ORDER-07 | 不存在的单号；非法格式 | 有权 404；非法 `order_id` → 400 |
+| R-AGENT-ORDER-08 | JSON 无 download/artifact/token/内部 UUID | 断言字段集 |
+| R-AGENT-ORDER-09 | `uid` 过滤 | 只返回该组织 |
+| R-AGENT-ORDER-10 | `order_id` + 错误 `uid` | 404 |
+| R-AGENT-ORDER-11 | 空条件分页；`page_size=101` | 有权 200；101 → 400 |
+| R-AGENT-ORDER-12 | 未登录 | 401，路由存在 |
+| R-AGENT-ORDER-13 | 无权账号 UI | 不渲染查单面板 |
+| R-AGENT-ORDER-14 | 本接口无写操作 | 无 take/cancel/push |
+
 ## R-AUTH
 
 | ID | 期望 |

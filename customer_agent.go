@@ -41,6 +41,10 @@ var (
 	ErrAgentReparentInvalid        = errors.New("agent reparent is invalid")
 	ErrAgentListQueryInvalid       = errors.New("agent list query is invalid")
 	ErrAgentContactInvalid         = errors.New("agent contact info is invalid")
+	ErrAgentOrderLookupForbidden   = errors.New("agent order lookup forbidden")
+	ErrAgentOrderIDInvalid         = errors.New("agent order id is invalid")
+	ErrAgentOrderRefundUnavailable = errors.New("agent order refund unavailable")
+	ErrAgentPermissionPatchEmpty   = errors.New("agent permission patch is empty")
 )
 
 const maxAgentContactInfoRunes = 2000
@@ -67,6 +71,7 @@ type AgentChildSummary struct {
 	AvailableFen       int64   `json:"available_fen"`
 	IsTopAgent         bool    `json:"is_top_agent"`
 	AllowCrossTopup    bool    `json:"allow_cross_topup"`
+	AllowOrderLookup   bool    `json:"allow_order_lookup"`
 	Depth              int     `json:"depth"`
 	TotalTopupFen      int64   `json:"total_topup_fen"`
 	ChildCount         int64   `json:"child_count"`
@@ -101,6 +106,7 @@ type AgentOrganizationPortalMeta struct {
 	ParentContactInfo  string   `json:"parent_contact_info"`
 	Announcement       string   `json:"announcement"`
 	ParentAnnouncement string   `json:"parent_announcement"`
+	CanLookupAllOrders bool     `json:"can_lookup_all_orders"`
 }
 
 type CustomerAgentChildrenResponse struct {

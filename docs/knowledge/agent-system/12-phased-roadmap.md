@@ -32,6 +32,14 @@
 
 代理 tab；admin 种子/等级；端到端剧本；旗标与回滚说明。
 
+## Phase 6 — 售后查单
+
+决策 **10**：`GET /api/customer/agent/orders`。仅站长默认可按单号查全站提货单；站长可按 UID 授 `allow_order_lookup`。可下载 JSON、可退未交付锁款。客户订单 API 仍组织隔离。`allow_cross_topup` 与 `is_top_agent` 均不授查单权。
+
+**代码**：`migrations/061_agent_order_lookup.sql`、`customer_agent_order_lookup.go`、`customer_agent_uid.go`（`allow_order_lookup`）、`customer_agent_http.go`、`customer_agent_ops.go`（`can_lookup_all_orders`）、`templates/customer.html` 代理 tab 查单面板与站长按 UID 授权。
+
+**验收**：R-AGENT-ORDER-01..14；非法 `order_id` → 400；未登录 `/orders` 为 401 不是 404。
+
 ## 纪律
 
 - 测试名含矩阵 ID

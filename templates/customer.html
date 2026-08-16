@@ -155,6 +155,12 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
 .agent-pager-pages button:disabled{opacity:.45}
 .agent-pager-meta{display:flex;flex-wrap:wrap;gap:10px;align-items:center;color:var(--muted);font-size:12px}
 .agent-pager-meta select{min-height:32px;padding:4px 8px;border:1px solid var(--line2);border-radius:7px;background:var(--panel);color:var(--ink)}
+#agent-order-lookup-box .inline-error{padding:0 16px}
+#agent-order-card-wrap{padding:12px 16px 16px}
+#agent-order-card-wrap .order-card{margin:0}
+.agent-order-empty{margin:0;padding:18px 4px;color:var(--muted);font-size:13px;line-height:1.6}
+.agent-order-emails{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.agent-order-email{padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);color:var(--ink);font:12px ui-monospace,SFMono-Regular,Consolas,monospace}
 .agent-admin-tools{display:grid;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel2)}
 .agent-admin-tools .agent-admin-row{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
 .agent-dir-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
@@ -453,7 +459,7 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
           </div>
         </div>
         <div class="agent-admin-tools" id="agent-admin-box" hidden>
-          <p class="hint">站长：按精确 UID 检索全站、授予跨户充值、改上级。</p>
+          <p class="hint">站长：按精确 UID 检索全站、授予跨户充值与查单、改上级。</p>
           <div class="agent-admin-row">
             <label class="field">检索 UID<input id="agent-dir-uid" inputmode="numeric" placeholder="例如 1002"></label>
             <button class="ghost" id="agent-dir-btn" type="button">检索</button>
@@ -462,14 +468,15 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
             <p class="hint" id="agent-dir-out">—</p>
             <div class="agent-dir-actions" id="agent-dir-actions" hidden>
               <button class="btn-ok" id="agent-dir-topup" type="button">充值</button>
-              <button class="btn-info" id="agent-dir-perm" type="button">授权跨户</button>
+              <button class="btn-info" id="agent-dir-perm" type="button">改权限</button>
               <button class="btn-warn" id="agent-dir-reparent" type="button">改上级</button>
             </div>
           </div>
           <div class="agent-admin-row">
             <label class="field">授权 UID<input id="agent-perm-uid" inputmode="numeric" placeholder="例如 1002"></label>
             <label class="check"><input id="agent-perm-cross" type="checkbox"> 允许跨户充值</label>
-            <button class="ghost" id="agent-perm-btn" type="button">保存跨户权</button>
+            <label class="check"><input id="agent-perm-lookup" type="checkbox"> 允许查全站订单</label>
+            <button class="ghost" id="agent-perm-btn" type="button">保存权限</button>
           </div>
           <div class="agent-admin-row">
             <label class="field">子 UID<input id="agent-reparent-child" inputmode="numeric"></label>
@@ -507,6 +514,20 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
               条
             </label>
           </div>
+        </div>
+      </div>
+      <div class="agent-panel" id="agent-order-lookup-box" hidden>
+        <div class="agent-panel-head">
+          <h3>售后查单</h3>
+        </div>
+        <div class="agent-filter">
+          <input id="agent-order-id" placeholder="订单号 cus_…" autocomplete="off">
+          <input id="agent-order-uid" inputmode="numeric" placeholder="下单 UID（可选）" autocomplete="off">
+          <button class="primary mini" id="agent-order-search" type="button">查询</button>
+        </div>
+        <p class="inline-error" id="agent-order-error" role="alert"></p>
+        <div id="agent-order-card-wrap">
+          <p class="agent-order-empty" id="agent-order-empty">输入完整订单号后查询，一次只显示这一单。</p>
         </div>
       </div>
       <div class="agent-subgrid">
@@ -816,7 +837,7 @@ const MODULE_HELP={
   api:{title:'API 接入',blurb:'通过服务端 Token 程序化下单，规则与网页端一致。',html:'<h5>凭据</h5><ul><li>Token 仅在创建时完整显示一次，之后只保留前缀。</li><li>Token 仅适合保存在服务端密钥配置中，不得写入网页、客户端安装包或公开仓库。</li><li>请求头使用 <code>X-Customer-Token</code>。</li></ul><h5>常见状态</h5><ul><li>201 已锁款建单；202 仍在等待补货；200 查询成功或已发货。</li><li>402 余额不足，订单不会创建。</li><li>409 幂等冲突，或订单已取消并释放锁款。</li></ul><p>结算公式与网页端相同：商品基准价 × 剩余秒数 ÷ 商品计费时长。</p>'},
   community:{title:'交流群',blurb:'售后与策略讨论入口。群内不得发送密钥或账号凭据。',html:'<h5>安全边界</h5><ul><li>群内不得发送 Admin Key、API Token、账号 JSON 或密码。</li><li>客服不会通过私聊索要密钥或凭据。</li><li>到账和补货争议以「订单与余额」中的订单、账本记录为准。</li></ul>'},
   wallet:{title:'订单与余额',blurb:'展示账面余额、订单冻结、可用余额，以及锁款与入账流水。',html:'<h5>余额含义</h5><ul><li><b>账面余额</b>：账户总额。</li><li><b>订单冻结</b>：已下单、尚未结算的锁款。</li><li><b>可用余额</b>：账面余额减去冻结金额，即可用于新订单的额度。</li></ul><h5>历史下载</h5><ul><li>全部订单表可为已交付订单重新下载 Sub2 JSON / CPA ZIP。</li><li>新预定不会覆盖或删除历史订单。</li></ul><h5>流水</h5><ul><li>CDK 兑换成功后立即入账。</li><li>hold / capture / release 分别对应锁款、实扣、退回。</li><li>代理充值、造码记录也会写入账本。</li></ul><h5>点击充值</h5><p>打开弹窗查看上游联系方式和上级公告；公告可单独关闭，联系方式会留下。</p>'},
-  agent:{title:'代理',blurb:'查看整条下线：按 UID 开户、充值、扣除、调整费率与余额造码。',html:'<h5>工具栏</h5><ul><li><b>添加用户</b>：创建直属下级，选择费率档，并可写入初始到账金额。</li><li><b>配置联系方式</b>：填写本组织联系方式，纯文本不限格式。下级顶栏「上游联系方式」显示直属上级这段文字。</li><li><b>配置公告</b>：填写本组织公告。下级通过「查看上级公告」或「点击充值」看到。</li><li><b>查看上级公告</b>：只读查看直属上级公告，可关闭。</li><li><b>跨户充值</b>：持跨户权时按精确 UID 给任意组织充值。</li><li><b>邀请码</b>：生成可重复使用的注册码；再次生成会轮换旧码。</li><li><b>余额造码</b>：从当前组织可用余额扣款生成 CDK，明文仅显示一次；兑入按购买力折算到账。</li><li><b>用户规则</b>：展示充值与造码规则。</li></ul><h5>下线列表</h5><ul><li>站长看全站，普通代理看自己整条下线；查询和翻页都在服务端完成。</li><li>客户面身份只认数字 UID，不展示 <code>cus_</code>。</li><li><b>余额充值</b>：直属可充；非直属需跨户权。先预览实扣，勾选「线下已收款」后再提交。</li><li><b>扣除余额</b>：仅直属。按当前费率把扣除额折算返还上级；先预览再确认。不开放跨户扣除。</li><li><b>修改费率 / 重置密码</b>：仅直属。</li><li><b>总充值</b>：该组织累计收到的费率差充值，扣除不回冲该列。</li></ul><p>下级费率不得低于当前组织费率。</p>'}
+  agent:{title:'代理',blurb:'查看整条下线：按 UID 开户、充值、扣除、调整费率与余额造码。',html:'<h5>工具栏</h5><ul><li><b>添加用户</b>：创建直属下级，选择费率档，并可写入初始到账金额。</li><li><b>配置联系方式</b>：填写本组织联系方式，纯文本不限格式。下级顶栏「上游联系方式」显示直属上级这段文字。</li><li><b>配置公告</b>：填写本组织公告。下级通过「查看上级公告」或「点击充值」看到。</li><li><b>查看上级公告</b>：只读查看直属上级公告，可关闭。</li><li><b>跨户充值</b>：持跨户权时按精确 UID 给任意组织充值。</li><li><b>邀请码</b>：生成可重复使用的注册码；再次生成会轮换旧码。</li><li><b>余额造码</b>：从当前组织可用余额扣款生成 CDK，明文仅显示一次；兑入按购买力折算到账。</li><li><b>用户规则</b>：展示充值与造码规则。</li></ul><h5>下线列表</h5><ul><li>站长看全站，普通代理看自己整条下线；查询和翻页都在服务端完成。</li><li>客户面身份只认数字 UID，不展示 <code>cus_</code>。</li><li><b>余额充值</b>：直属可充；非直属需跨户权。先预览实扣，勾选「线下已收款」后再提交。</li><li><b>扣除余额</b>：仅直属。按当前费率把扣除额折算返还上级；先预览再确认。不开放跨户扣除。</li><li><b>修改费率 / 重置密码</b>：仅直属。</li><li><b>总充值</b>：该组织累计收到的费率差充值，扣除不回冲该列。</li></ul><h5>售后查单</h5><ul><li>仅站长默认可查全站；站长可按 UID 授权其他人查单。顶级代理默认没有查单权。</li><li>按完整订单号查询一单，卡片展示状态、下单邮箱、交付账号邮箱。</li><li>已交付可下载 JSON；未交付锁款可退回下单人钱包。已交付账号不收回。</li><li>不能替别人推送或检查 401。</li></ul><p>下级费率不得低于当前组织费率。</p>'}
 };
 const MODULE_HELP_ORDER=['overview','automation','pickup','api','community','wallet','agent'];
 let currentHelpId='';
@@ -1401,7 +1422,7 @@ $$('.tab').forEach(tab=>tab.onclick=()=>activateCustomerTab(tab.dataset.tab));
 $$('.help-open').forEach(btn=>btn.onclick=()=>showModuleHelp(btn.dataset.help));
 $('#help-reset-tips')?.addEventListener('click',()=>{writeHelpDismissed({});helpSeenThisSession.clear();renderHelpCatalog();toast('已恢复各模块自动弹出','success')});
 $('#help-ack-btn')?.addEventListener('click',()=>closeModuleHelp(true));
-let agentKids=[],agentMyRate=0,agentMyUid=0,agentIsSiteAdmin=false,agentAllowCross=false,agentTiers=[],agentTopupPreview=null,agentDeductPreview=null,agentRatePreview=null,currentInviteCode='',currentInviteDefaultRate=null,currentContactInfo='',currentAnnouncement='',currentParentContactInfo='',currentParentAnnouncement='',currentParentUid=null,agentNoticeMetaLoaded=false,agentPage=1,agentPageSize=10,agentLastPage=1,agentTotal=0,agentDirHit=null;
+let agentKids=[],agentMyRate=0,agentMyUid=0,agentIsSiteAdmin=false,agentAllowCross=false,agentCanLookupAllOrders=false,agentTiers=[],agentTopupPreview=null,agentDeductPreview=null,agentRatePreview=null,currentInviteCode='',currentInviteDefaultRate=null,currentContactInfo='',currentAnnouncement='',currentParentContactInfo='',currentParentAnnouncement='',currentParentUid=null,agentNoticeMetaLoaded=false,agentPage=1,agentPageSize=10,agentLastPage=1,agentTotal=0,agentDirHit=null;
 function openAgentModal(id){const el=$(id);if(el)el.hidden=false}
 function closeAgentModal(node){const layer=node?.closest?.('.modal-layer')||node;if(layer)layer.hidden=true}
 function legalAgentTiers(minRate=agentMyRate){return agentTiers.filter(t=>t.status==='active'&&Number(t.rate)>=1&&Number(t.rate)<=3&&Number(t.rate)>=Number(minRate)).sort((a,b)=>Number(a.rate)-Number(b.rate))}
@@ -1438,6 +1459,7 @@ async function loadAgent(){
   agentMyUid=Number(data.uid||0);
   agentIsSiteAdmin=!!data.is_site_admin;
   agentAllowCross=!!data.allow_cross_topup;
+  agentCanLookupAllOrders=!!data.can_lookup_all_orders;
   agentTiers=tiers.tiers||[];
   agentKids=data.children||[];
   agentPage=Number(data.page||agentPage)||1;
@@ -1454,6 +1476,7 @@ async function loadAgent(){
   $('#agent-top').textContent=data.is_top_agent?'是':'否';
   setAgentUpstreamContact(data.parent_uid?data.parent_contact_info:currentContactInfo);
   const adminBox=$('#agent-admin-box');if(adminBox)adminBox.hidden=!agentIsSiteAdmin;
+  const lookupBox=$('#agent-order-lookup-box');if(lookupBox)lookupBox.hidden=!agentCanLookupAllOrders;
   const crossBtn=$('#agent-cross-topup-btn');if(crossBtn)crossBtn.hidden=!canCrossTopup();
   const uidField=$('#agent-topup-uid-field');if(uidField)uidField.hidden=!canCrossTopup();
   $('#agent-available').textContent=money((dash.wallet||{}).available_fen);
@@ -1479,12 +1502,100 @@ async function loadAgent(){
     td.append(btn);brow.append(tr);
   }
 }
+function agentOrderSourceLabel(source){return({manual:'手动',auto_replenish:'自动补货'})[source]||source||'—'}
+function renderAgentOrderEmpty(text){const wrap=$('#agent-order-card-wrap');if(!wrap)return;wrap.replaceChildren();const empty=document.createElement('p');empty.className='agent-order-empty';empty.id='agent-order-empty';empty.textContent=text||'输入完整订单号后查询，一次只显示这一单。';wrap.append(empty)}
+async function downloadAgentOrderJSON(orderID,button){const original=button?.textContent;if(button){button.disabled=true;button.textContent='下载中…'}try{const response=await fetch(`/api/customer/agent/orders/${encodeURIComponent(orderID)}/download?format=sub2`,{credentials:'same-origin',headers:customerSession?{'X-Customer-Session':customerSession}:{}});if(!response.ok){const raw=await response.text().catch(()=>'');let payload=null;try{payload=raw?JSON.parse(raw):null}catch{payload={error:sanitizeGatewayError(raw||`下载失败 (${response.status})`,response.status)}}const error=new Error(sanitizeGatewayError(payload?.error||`下载失败 (${response.status})`,response.status));error.status=response.status;throw error}const blob=await response.blob();const disposition=response.headers.get('Content-Disposition')||'';const encoded=disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];const plain=disposition.match(/filename="?([^";]+)"?/i)?.[1];const filename=encoded?decodeURIComponent(encoded):plain||`sub2-${orderID}.json`;const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download=filename;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),1000);toast('JSON 已开始下载','success')}catch(error){toast(apiErrorText(error),'error')}finally{if(button?.isConnected){button.disabled=false;button.textContent=original||'下载 JSON'}}}
+async function refundAgentOrder(orderID,button){if(!confirm(`确认退还订单 ${orderID} 的未交付锁款？\n已交付账号不会收回。`))return;const original=button?.textContent;if(button){button.disabled=true;button.textContent='退款中…'}try{const order=await api(`/api/customer/agent/orders/${encodeURIComponent(orderID)}/refund`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});toast('未交付锁款已退回下单人钱包','success');renderAgentOrderCard(order)}catch(error){toast(apiErrorText(error),'error')}finally{if(button?.isConnected){button.disabled=false;button.textContent=original||'退款'}}}
+function renderAgentOrderCard(order){
+  const wrap=$('#agent-order-card-wrap');if(!wrap)return;
+  if(!order){renderAgentOrderEmpty('没有匹配的订单');return}
+  wrap.replaceChildren();
+  const state=order.state||'waiting_inventory',meta=orderStateMeta(state),productName=order.product_name||order.product||'—';
+  const card=document.createElement('article');card.className=`order-card ${state}`;card.dataset.orderId=order.order_id||'';
+  const head=document.createElement('div');head.className='order-card-head';
+  const title=document.createElement('div');title.className='order-card-title';
+  const status=document.createElement('span');status.className=`order-status ${state}`;status.textContent=meta.label;
+  const idWrap=document.createElement('div');idWrap.className='order-id-wrap';
+  const idLabel=document.createElement('span');idLabel.className='order-id-label';idLabel.textContent='订单号';
+  const id=document.createElement('code');id.className='order-id';id.textContent=order.order_id||'—';
+  const copy=document.createElement('button');copy.type='button';copy.className='copy-order-id';copy.textContent='复制';copy.onclick=()=>copyOrderID(order.order_id);
+  idWrap.append(idLabel,id,copy);title.append(status,idWrap);head.append(title);
+  const main=document.createElement('div');main.className='order-card-main';
+  const product=document.createElement('strong');product.className='order-product';product.textContent=productName;
+  const code=document.createElement('span');code.className='order-product-code';code.textContent=`UID ${order.owner_uid||'—'} · ${order.owner_account||'—'}`;
+  const facts=document.createElement('div');facts.className='order-facts';
+  facts.append(
+    orderFact('下单邮箱',order.owner_account||'—'),
+    orderFact('组织',order.owner_organization_name||'—'),
+    orderFact('数量',`${Number(order.delivered_quantity||0)}/${Number(order.quantity||0)} 个`),
+    orderFact('来源',agentOrderSourceLabel(order.source)),
+    orderFact('报价 / 锁款',orderSettlement(order,'quoted')),
+    orderFact('实际扣款',orderSettlement(order,'charged')),
+    orderFact('已释放',orderSettlement(order,'released')),
+    orderFact('创建时间',formatOrderTime(order.created_at)),
+    orderFact('锁款截止',formatOrderTime(order.reservation_expires_at))
+  );
+  main.append(product,code,facts);
+  const emails=Array.isArray(order.account_emails)?order.account_emails.filter(Boolean):[];
+  if(emails.length){
+    const note=document.createElement('div');note.className='order-progress-note';note.textContent=emails.length===1?'交付账号邮箱':'交付账号邮箱（共 '+emails.length+' 个）';
+    const list=document.createElement('div');list.className='agent-order-emails';
+    const shown=emails.slice(0,12);
+    for(const email of shown){const chip=document.createElement('span');chip.className='agent-order-email';chip.textContent=email;list.append(chip)}
+    if(emails.length>12){const more=document.createElement('span');more.className='agent-order-email';more.textContent=`还有 ${emails.length-12} 个`;list.append(more)}
+    main.append(note,list);
+  }
+  const progress=document.createElement('div');progress.className='order-progress-note';progress.setAttribute('role','status');progress.textContent=orderProgressText(order);
+  main.append(progress,renderAftercareSummary(order));
+  const pushes=order.hub_push_summaries||[];
+  if(pushes.length){
+    const list=document.createElement('div');list.className='hub-push-list';
+    for(const summary of pushes){
+      const item=document.createElement('div');item.className='hub-push-item';
+      const text=document.createElement('div');
+      const hubTitle=document.createElement('b');hubTitle.className='hub-push-title';hubTitle.textContent=`${String(summary.hub_type||'Hub').toUpperCase()} · ${summary.label||summary.hub_id||'Hub'}`;
+      const copyLine=document.createElement('span');copyLine.className='hub-push-copy';copyLine.textContent=hubPushCopy(summary);
+      text.append(hubTitle,copyLine);item.append(text);list.append(item);
+    }
+    main.append(list);
+  }
+  const actions=document.createElement('footer');actions.className='order-actions';
+  if(order.has_json_file){
+    const jsonBtn=orderButton('下载 JSON','download','primary');
+    jsonBtn.onclick=()=>downloadAgentOrderJSON(order.order_id,jsonBtn);
+    actions.append(jsonBtn);
+  }
+  const refundBtn=orderButton('退款','refund','danger',!order.can_refund,order.can_refund?'退还未交付锁款，已交付账号不收回':'已完成或已取消，不能退款');
+  if(order.can_refund)refundBtn.onclick=()=>refundAgentOrder(order.order_id,refundBtn);
+  actions.append(refundBtn);
+  card.append(head,main,actions);wrap.append(card);
+}
+async function loadAgentOrders(){
+  if(!agentCanLookupAllOrders)return;
+  setInlineError('#agent-order-error',null);
+  const orderId=($('#agent-order-id')?.value||'').trim();
+  const uid=($('#agent-order-uid')?.value||'').trim();
+  if(!orderId){renderAgentOrderEmpty('请先输入完整订单号，一次只查一单。');return}
+  const q=new URLSearchParams({order_id:orderId,page:'1',page_size:'1'});
+  if(uid)q.set('uid',uid);
+  try{
+    const data=await api('/api/customer/agent/orders?'+q);
+    renderAgentOrderCard((data.orders||[])[0]||null);
+  }catch(error){
+    renderAgentOrderEmpty('没有匹配的订单');
+    setInlineError('#agent-order-error',error);
+    throw error;
+  }
+}
 document.addEventListener('click',e=>{if(e.target?.closest?.('[data-close-help]')){closeModuleHelp(true);return}if(e.target?.id==='modal-module-help'){closeModuleHelp(true);return}if(e.target?.closest?.('[data-close-hub]')||e.target?.id==='modal-hub'){closeHubModal();return}if(e.target?.matches?.('[data-close-modal]')){closeAgentModal(e.target);return}if(e.target?.classList?.contains('modal-layer'))e.target.hidden=true});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')$$('.modal-layer:not([hidden])').forEach(modal=>modal.id==='modal-hub'?closeHubModal():modal.hidden=true)});
 $('#agent-refresh').onclick=()=>loadAgent().then(()=>toast('代理数据已刷新','success')).catch(error=>toast(apiErrorText(error),'error'));
 $('#agent-filter-btn').onclick=()=>{agentPage=1;loadAgent().catch(error=>toast(apiErrorText(error),'error'))};
 $('#agent-filter-q').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();agentPage=1;loadAgent().catch(error=>toast(apiErrorText(error),'error'))}};
 $('#agent-page-size')?.addEventListener('change',()=>{agentPageSize=normalizeAgentPageSize($('#agent-page-size').value||10);agentPage=1;loadAgent().catch(error=>toast(apiErrorText(error),'error'))});
+$('#agent-order-search')?.addEventListener('click',()=>loadAgentOrders().catch(error=>toast(apiErrorText(error),'error')));
+$('#agent-order-id')?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();loadAgentOrders().catch(error=>toast(apiErrorText(error),'error'))}});
+$('#agent-order-uid')?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();loadAgentOrders().catch(error=>toast(apiErrorText(error),'error'))}});
 $('#agent-cross-topup-btn')?.addEventListener('click',()=>openAgentTopup('','',agentMyRate,true));
 $('#agent-open-modal-btn').onclick=()=>{fillRateOptions($('#agent-open-rate'),agentMyRate,null,true);fillRateOptions($('#agent-open-invite-rate'),Number($('#agent-open-rate').value||agentMyRate),null,true);setInlineError('#agent-open-error',null);openAgentModal('#modal-agent-add')};
 $('#agent-contact-modal-btn').onclick=()=>{const input=$('#agent-contact-input');if(input)input.value=currentContactInfo;setInlineError('#agent-contact-error',null);openAgentModal('#modal-agent-contact')};
@@ -1516,11 +1627,11 @@ $('#agent-deduct-btn').onclick=async()=>{setInlineError('#agent-deduct-error',nu
 $('#agent-rate-preview').onclick=async()=>{setInlineError('#agent-rate-error',null);try{const child=$('#agent-rate-child').value.trim(),rate=Number($('#agent-rate-value').value);if(!isAgentTier(rate))throw new Error('请选择不低于自身且处于 1.0–3.0 的启用档位');const preview=await api('/api/customer/agent/rate/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...agentTargetPayload('#agent-rate-child'),rate})});agentRatePreview=preview;const blockerLabels={residual_hold:'存在未清理 hold / 冻结余额',unused_self_issued_cdk:'存在未使用的自产 CDK',cooldown:`改价冷却中${preview.cooldown_until?'，至 '+formatBeijingTime(preview.cooldown_until):''}`};const direction=Number(preview.new_rate)>Number(preview.current_rate)?'数值费率上调：余额不变':Number(preview.new_rate)<Number(preview.current_rate)?'数值费率下调：余额重估并销毁差额':'费率不变';const blockers=(preview.blockers||[]).map(code=>blockerLabels[code]||code);$('#agent-rate-summary').textContent=`${direction}\n费率：${Number(preview.current_rate).toFixed(1)} → ${Number(preview.new_rate).toFixed(1)}\n可用余额：${money(preview.available_fen)} → ${money(preview.new_available_fen)}\n销毁额：${money(preview.burned_fen)}${blockers.length?`\n阻断原因：${blockers.join('；')}`:'\n状态：允许提交'}`;$('#agent-rate-summary').hidden=false;$('#agent-rate-btn').disabled=!preview.can_commit;if(!preview.can_commit)throw new Error('当前改价被阻断：'+blockers.join('；'))}catch(error){if(!agentRatePreview?.can_commit)$('#agent-rate-btn').disabled=true;setModalError('#agent-rate-error',error)}};
 $('#agent-rate-btn').onclick=async()=>{setInlineError('#agent-rate-error',null);try{const preview=agentRatePreview,child=$('#agent-rate-child').value.trim(),rate=Number($('#agent-rate-value').value);if(!preview||!preview.can_commit||!sameAgentTarget(preview,child)||Number(preview.new_rate)!==rate)throw new Error('请重新预览当前改价');if(!confirm(`二次确认改价：\n费率 ${Number(preview.current_rate).toFixed(1)} → ${Number(preview.new_rate).toFixed(1)}\n余额 ${money(preview.available_fen)} → ${money(preview.new_available_fen)}\n销毁 ${money(preview.burned_fen)}`))return;const key=crypto.randomUUID?.()||`rate-${Date.now()}-${Math.random().toString(16).slice(2)}`;const result=await api('/api/customer/agent/rate/commit',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({...agentTargetPayload('#agent-rate-child'),new_rate:rate,expected_rate:Number(preview.current_rate),expected_available_fen:Number(preview.available_fen),expected_wallet_version:Number(preview.wallet_version),idempotency_key:key})});toast(`改价成功：${Number(result.old_rate).toFixed(1)} → ${Number(result.new_rate).toFixed(1)}`,'success');closeAgentModal($('#modal-agent-rate'));await loadAgent()}catch(error){setModalError('#agent-rate-error',error)}};
 $('#agent-reset-btn').onclick=async()=>{setInlineError('#agent-reset-error',null);try{const child=$('#agent-reset-child').value.trim(),newPassword=$('#agent-reset-password').value;validateCustomerPasswordInput(newPassword,true);if(!confirm('确认重置该直属下级的登录密码？'))return;const res=await api('/api/customer/agent/reset-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...agentTargetPayload('#agent-reset-child'),new_password:newPassword})});$('#agent-reset-value').textContent=res.temporary_password;$('#agent-reset-result').hidden=false;$('#agent-reset-copy').hidden=false;try{await copyText(res.temporary_password,'新密码已复制，请立即安全告知下级')}catch(copyError){setModalError('#agent-reset-error',new Error('密码已重置，但浏览器禁止复制；请手动复制上方新密码',{cause:copyError}))}}catch(error){setModalError('#agent-reset-error',error)}};
-$('#agent-dir-btn')?.addEventListener('click',async()=>{try{const uid=($('#agent-dir-uid').value||'').trim();const res=await api('/api/customer/agent/directory?uid='+encodeURIComponent(uid));agentDirHit=res;$('#agent-dir-out').textContent=`UID ${res.uid} · ${res.account||'—'} · 费率 ${Number(res.rate).toFixed(1)} · 上级UID ${res.parent_uid||'—'} · 跨户 ${res.allow_cross_topup?'是':'否'} · 总充值 ${money(res.total_topup_fen)}`;const actions=$('#agent-dir-actions');if(actions)actions.hidden=false;$('#agent-perm-uid').value=String(res.uid);$('#agent-perm-cross').checked=!!res.allow_cross_topup;$('#agent-reparent-child').value=String(res.uid)}catch(error){agentDirHit=null;const actions=$('#agent-dir-actions');if(actions)actions.hidden=true;$('#agent-dir-out').textContent=apiErrorText(error);toast(apiErrorText(error),'error')}});
+$('#agent-dir-btn')?.addEventListener('click',async()=>{try{const uid=($('#agent-dir-uid').value||'').trim();const res=await api('/api/customer/agent/directory?uid='+encodeURIComponent(uid));agentDirHit=res;$('#agent-dir-out').textContent=`UID ${res.uid} · ${res.account||'—'} · 费率 ${Number(res.rate).toFixed(1)} · 上级UID ${res.parent_uid||'—'} · 跨户 ${res.allow_cross_topup?'是':'否'} · 查单 ${res.allow_order_lookup?'是':'否'} · 总充值 ${money(res.total_topup_fen)}`;const actions=$('#agent-dir-actions');if(actions)actions.hidden=false;$('#agent-perm-uid').value=String(res.uid);$('#agent-perm-cross').checked=!!res.allow_cross_topup;$('#agent-perm-lookup').checked=!!res.allow_order_lookup;$('#agent-reparent-child').value=String(res.uid)}catch(error){agentDirHit=null;const actions=$('#agent-dir-actions');if(actions)actions.hidden=true;$('#agent-dir-out').textContent=apiErrorText(error);toast(apiErrorText(error),'error')}});
 $('#agent-dir-topup')?.addEventListener('click',()=>{if(!agentDirHit)return;openAgentTopup(agentDirHit.uid,agentDirHit.account,agentDirHit.rate,true)});
-$('#agent-dir-perm')?.addEventListener('click',()=>{if(!agentDirHit)return;$('#agent-perm-uid').value=String(agentDirHit.uid);$('#agent-perm-cross').checked=!agentDirHit.allow_cross_topup;$('#agent-perm-btn').focus()});
+$('#agent-dir-perm')?.addEventListener('click',()=>{if(!agentDirHit)return;$('#agent-perm-uid').value=String(agentDirHit.uid);$('#agent-perm-cross').checked=!!agentDirHit.allow_cross_topup;$('#agent-perm-lookup').checked=!!agentDirHit.allow_order_lookup;$('#agent-perm-btn').focus()});
 $('#agent-dir-reparent')?.addEventListener('click',()=>{if(!agentDirHit)return;$('#agent-reparent-child').value=String(agentDirHit.uid);$('#agent-reparent-parent').focus()});
-$('#agent-perm-btn')?.addEventListener('click',async()=>{try{const uid=Number(($('#agent-perm-uid').value||'').trim());if(!Number.isInteger(uid)||uid<1001)throw new Error('请输入有效 UID');await api('/api/customer/agent/permissions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid,allow_cross_topup:$('#agent-perm-cross').checked})});toast('跨户权已更新','success')}catch(error){toast(apiErrorText(error),'error')}});
+$('#agent-perm-btn')?.addEventListener('click',async()=>{try{const uid=Number(($('#agent-perm-uid').value||'').trim());if(!Number.isInteger(uid)||uid<1001)throw new Error('请输入有效 UID');await api('/api/customer/agent/permissions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid,allow_cross_topup:$('#agent-perm-cross').checked,allow_order_lookup:$('#agent-perm-lookup').checked})});toast('权限已更新','success')}catch(error){toast(apiErrorText(error),'error')}});
 $('#agent-reparent-btn')?.addEventListener('click',async()=>{try{const child_uid=Number(($('#agent-reparent-child').value||'').trim());const parent_uid=Number(($('#agent-reparent-parent').value||'').trim());if(!Number.isInteger(child_uid)||!Number.isInteger(parent_uid)||child_uid<1001||parent_uid<1001)throw new Error('请输入子 UID 和上级 UID');if(!confirm(`确认改上级：${child_uid} → ${parent_uid}`))return;await api('/api/customer/agent/reparent',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({child_uid,parent_uid})});toast('上级已更新','success');await loadAgent()}catch(error){toast(apiErrorText(error),'error')}});
 $('#agent-reset-copy').onclick=()=>copyText($('#agent-reset-value').textContent,'新密码已复制').catch(error=>setModalError('#agent-reset-error',error));
 $('#agent-open-btn').onclick=async()=>{setInlineError('#agent-open-error',null);try{const username=$('#agent-open-user').value.trim(),email=$('#agent-open-email').value.trim(),password=$('#agent-open-pass').value,rate=Number($('#agent-open-rate').value),credit=Number($('#agent-open-credit').value||0),enableInvite=$('#agent-open-invite').checked,inviteRate=Number($('#agent-open-invite-rate').value);if(!username)throw new Error('请输入用户名');if(!email||!$('#agent-open-email').checkValidity())throw new Error('请输入有效邮箱');validateCustomerPasswordInput(password);if(!isAgentTier(rate))throw new Error('开户费率必须命中 1.0–3.0 合法启用档且不低于自身');if(!Number.isSafeInteger(credit)||credit<0)throw new Error('初值到账必须是大于等于 0 的整数分');if(enableInvite&&!isAgentTier(inviteRate,rate))throw new Error('邀请默认费率必须为不低于开户费率的合法档位');await api('/api/customer/agent/children',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,email,password,rate,initial_credit_fen:credit,enable_invite:enableInvite,invite_default_rate:enableInvite?inviteRate:0})});toast('开户成功','success');closeAgentModal($('#modal-agent-add'));await load();await loadAgent()}catch(error){setModalError('#agent-open-error',error)}};

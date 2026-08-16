@@ -62,6 +62,7 @@ var requiredSupplyMigrations = []string{
 	"058_sub2_proxy_failover.sql",
 	"059_agent_deduct.sql",
 	"060_customer_hub_forecast.sql",
+	"061_agent_order_lookup.sql",
 }
 
 type RequiredSupplySchemaError struct {

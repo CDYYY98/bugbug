@@ -17,6 +17,7 @@
 13. **下线可见性**：站长可看全站名单；普通代理只能看自己子树。列表分页参数非法直接拒绝。总充值只统计 `agent_topup_credit`。
 14. **唯一树根**：生产存在站长时，全站只有一个 `parent IS NULL`。
 15. **余额扣除**：仅直属；看 `available`；返还用当前双方费率；禁止跨户扣。
+16. **售后查单**：仅站长默认可跨组织查提货单；他人须 `allow_order_lookup`。客户订单 API 仍组织隔离。GET 列表不含 token / 下载 URL。JSON 下载与未交付退款走独立路径且同一授权。跨户权 ≠ 查单权。`is_top_agent` ≠ 查单权。
 
 ## 威胁模型（摘要）
 
@@ -32,6 +33,7 @@
 | 跨户扣款抽下级 | 扣除不认跨户权，只认直属边 |
 | 并发扣除打穿可用 | `FOR UPDATE` + available 校验（R-DEDUCT-04） |
 | 名单越权 | 普通代理列表/充值记录只走自己子树；站长全站；非法分页 400 |
+| 售后查单越权 | 独立 `/api/customer/agent/orders` + `can_lookup_all_orders`（站长或 `allow_order_lookup`）；旧详情仍带 `organization_id`；无权 403；GET DTO 禁止 token / 下载 URL；download/refund 同一授权 |
 
 ## 审计字段
 

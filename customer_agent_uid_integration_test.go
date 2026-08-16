@@ -71,6 +71,12 @@ func TestAgent_R_UID_KHCZ_REPARENT_SITEADMIN(t *testing.T) {
 	if err := repo.SetAgentCrossTopup(ctx, root, branch.Uid, true, now.Add(time.Second)); err != nil {
 		t.Fatalf("grant cross topup: %v", err)
 	}
+	if err := repo.SetAgentPermissions(ctx, root, branch.Uid, nil, boolPtr(true), now.Add(1500*time.Millisecond)); err != nil {
+		t.Fatalf("grant order lookup: %v", err)
+	}
+	if err := repo.SetAgentCrossTopup(ctx, root, branch.Uid, true, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("re-grant cross must keep lookup: %v", err)
+	}
 
 	preview, err := repo.PreviewAgentTopup(ctx, branch, strconv.FormatInt(peer.Uid, 10), 1400)
 	if err != nil {
@@ -103,6 +109,10 @@ func TestAgent_R_UID_KHCZ_REPARENT_SITEADMIN(t *testing.T) {
 	item, err := repo.LookupAgentDirectory(ctx, root, peer.Uid)
 	if err != nil || item.Uid != peer.Uid || item.Account == "" {
 		t.Fatalf("directory item=%+v err=%v", item, err)
+	}
+	granted, err := repo.LookupAgentDirectory(ctx, root, branch.Uid)
+	if err != nil || !granted.AllowCrossTopup || !granted.AllowOrderLookup {
+		t.Fatalf("directory granted flags=%+v err=%v", granted, err)
 	}
 
 	if err := repo.ReparentAgentByUID(ctx, branch, peer.Uid, target.Uid, now.Add(3*time.Second)); err != ErrAgentSiteAdminRequired {

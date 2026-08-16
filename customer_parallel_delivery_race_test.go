@@ -52,6 +52,9 @@ func httpClientForHubGenerationAbsentTest(t *testing.T) *http.Client {
 		case strings.HasPrefix(request.URL.Path, sub2GroupsPath):
 			status = http.StatusOK
 			body = `{"data":[{"id":12,"description":"teambug-monitor-group","is_exclusive":true}]}`
+		case request.Method == http.MethodPost && (strings.HasSuffix(request.URL.Path, "/recover-state") || strings.HasSuffix(request.URL.Path, "/schedulable")):
+			status = http.StatusOK
+			body = `{"ok":true}`
 		case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 			status = http.StatusOK
 			body = `{"created":1,"updated":0,"failed":0,"account_id":42}`
@@ -101,6 +104,9 @@ func httpClientForLegacyHubGenerationTest(
 		case strings.HasPrefix(request.URL.Path, sub2GroupsPath):
 			status = http.StatusOK
 			body = []byte(`{"data":[{"id":12,"description":"teambug-monitor-group","is_exclusive":true}]}`)
+		case request.Method == http.MethodPost && (strings.HasSuffix(request.URL.Path, "/recover-state") || strings.HasSuffix(request.URL.Path, "/schedulable")):
+			status = http.StatusOK
+			body = []byte(`{"ok":true}`)
 		case request.Method == http.MethodPost && request.URL.Path == sub2ImportPath:
 			importCalls.Add(1)
 			status = http.StatusOK

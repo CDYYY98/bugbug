@@ -541,6 +541,8 @@ func TestApplySub2OAuthCredentialsEnablesScheduling(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == sub2HealthPath+"/21/apply-oauth-credentials":
 			applyCalls++
 			_, _ = w.Write([]byte(`{"success":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == sub2HealthPath+"/21/recover-state":
+			_, _ = w.Write([]byte(`{"success":true}`))
 		case r.Method == http.MethodPost && r.URL.Path == sub2HealthPath+"/21/schedulable":
 			enableCalls++
 			var payload map[string]any

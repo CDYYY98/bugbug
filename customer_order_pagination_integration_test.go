@@ -476,8 +476,8 @@ func TestCustomerAttentionStatusPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if attention.TotalItems != 1 || len(attention.Orders) != 1 || attention.Orders[0].AftercareSummary.State != "pending" {
-		t.Fatalf("pending aftercare attention=%#v", attention)
+	if attention.TotalItems != 0 || len(attention.Orders) != 0 {
+		t.Fatalf("queued aftercare must not pin attention: %#v", attention)
 	}
 	if _, err := database.pool.Exec(ctx, `UPDATE customer_hub_credential_repush SET state='manual_review', updated_at=$2 WHERE id=$1`, repushID, now.Add(5*time.Second)); err != nil {
 		t.Fatal(err)
@@ -486,8 +486,8 @@ func TestCustomerAttentionStatusPostgresIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if attention.TotalItems != 1 || attention.Orders[0].AftercareSummary.State != "manual" {
-		t.Fatalf("manual aftercare attention=%#v", attention)
+	if attention.TotalItems != 0 || len(attention.Orders) != 0 {
+		t.Fatalf("manual aftercare must not pin attention: %#v", attention)
 	}
 	if _, err := database.pool.Exec(ctx, `
 		UPDATE customer_hub_credential_repush

@@ -62,8 +62,8 @@ func TestBuildSub2ImportPayload(t *testing.T) {
 	if mapping := credentialExtras["model_mapping"].(map[string]string); len(mapping) != 0 {
 		t.Fatalf("default model mapping = %#v", mapping)
 	}
-	if payload["schedulable"] != true {
-		t.Fatalf("schedulable = %#v, import must default to true", payload["schedulable"])
+	if _, exists := payload["schedulable"]; exists {
+		t.Fatalf("B-S2-06: import JSON must not send schedulable: %#v", payload)
 	}
 }
 
@@ -75,8 +75,8 @@ func TestBuildSub2ImportPayloadDefaultsPriorityAndSchedulable(t *testing.T) {
 	if payload["priority"] != 0 {
 		t.Fatalf("negative priority should clamp to 0, got %#v", payload["priority"])
 	}
-	if payload["schedulable"] != true {
-		t.Fatal("schedulable must stay true even when omitted from Hub settings")
+	if _, exists := payload["schedulable"]; exists {
+		t.Fatal("B-S2-06: import JSON must not send schedulable")
 	}
 	high := BuildSub2ImportPayload("{}", "n", []int{}, 30, 5000, true)
 	if high["priority"] != 1000 {

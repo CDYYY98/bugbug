@@ -277,9 +277,6 @@ func newServer(store *Store, localHubPreview *LocalHubPreviewSnapshot, supplyDat
 		if deliveryWarrantyEnabled() {
 			server.startWorker(server.runDeliveryWarrantyWorker)
 		}
-		if retail401RecoveryEnabled() {
-			server.startWorker(server.runRetail401RecoveryWorker)
-		}
 		server.startWorker(server.runCredentialRepushWorker)
 		server.startWorker(server.runPickupPushWorker)
 		server.startWorker(server.runHubWorkspaceProbeWorker)

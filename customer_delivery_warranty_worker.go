@@ -31,74 +31,12 @@ func (repository *CustomerRepository) ProcessDeliveryWarrantyRound(ctx context.C
 	if client == nil {
 		client = &http.Client{Timeout: credentialRepushHTTPClientTO}
 	}
-	if refresher == nil {
-		refresher = NewCodexRefreshClient(client)
-	}
-	if _, err := repository.syncDeliveryWarranties(ctx, now); err != nil {
-		return 0, err
-	}
-	if backfilled, err := repository.backfillSub2AccountBindings(ctx, now, client); err != nil {
-		log.Printf("Sub2 account binding backfill incomplete: backfilled=%d err=%v", backfilled, err)
-	} else if backfilled > 0 {
-		log.Printf("Sub2 account binding backfill completed: backfilled=%d", backfilled)
-	}
 	if expired, deleted, err := repository.expireAndDeleteCPAAuthFiles(ctx, now, client); err != nil {
 		return 0, err
 	} else if deleted > 0 {
 		log.Printf("delivery warranty CPA ttl delete: expired=%d deleted=%d", expired, deleted)
 	}
-	if _, err := repository.database.pool.Exec(ctx, `
-		UPDATE customer_delivery_warranty_repairs repair
-		SET state='retryable', last_error='repair lease expired', updated_at=$1
-		FROM customer_delivery_warranties warranty
-		WHERE repair.warranty_id=warranty.id
-		  AND repair.state IN ('refreshing','updating_hub','verifying')
-		  AND warranty.lease_until IS NOT NULL
-		  AND warranty.lease_until <= $1`, now.UTC()); err != nil {
-		return 0, err
-	}
-	batches, err := repository.loadDueDeliveryWarrantyBatches(ctx, now, deliveryWarrantyBatchLimit)
-	if err != nil {
-		return 0, err
-	}
-	processed := 0
-	var processErrors []error
-	for _, batch := range batches {
-		adapter, err := NewCustomerHubHTTPAdapter(batch.Config, client)
-		if err != nil {
-			processErrors = append(processErrors, fmt.Errorf("delivery warranty hub %s: %w", batch.Config.HubID, err))
-			continue
-		}
-		needList := false
-		for _, warranty := range batch.Items {
-			if id, parseErr := strconv.ParseInt(strings.TrimSpace(warranty.HubAccountID), 10, 64); parseErr != nil || id <= 0 {
-				needList = true
-				break
-			}
-		}
-		var accounts []CustomerHubAccountHealth
-		var listErr error
-		if needList {
-			accounts, listErr = adapter.ListSub2Accounts(ctx)
-			if listErr != nil {
-				processErrors = append(processErrors, fmt.Errorf("list warranty hub %s accounts: %w", batch.Config.HubID, listErr))
-			}
-		}
-		for _, warranty := range batch.Items {
-			if listErr != nil {
-				if id, parseErr := strconv.ParseInt(strings.TrimSpace(warranty.HubAccountID), 10, 64); parseErr != nil || id <= 0 {
-					_ = repository.markDeliveryWarranty(ctx, warranty.ID, "retry_wait", warranty.HubAccountID, listErr.Error(), 0, now.Add(deliveryWarrantyPollInterval), now, false)
-					processed++
-					continue
-				}
-			}
-			if err := repository.processDeliveryWarranty(ctx, adapter, accounts, warranty, refresher, now); err != nil {
-				processErrors = append(processErrors, fmt.Errorf("delivery warranty %s: %w", warranty.ID, err))
-			}
-			processed++
-		}
-	}
-	return processed, errors.Join(processErrors...)
+	return 0, nil
 }
 
 func (repository *CustomerRepository) processDeliveryWarranty(ctx context.Context, adapter *CustomerHubHTTPAdapter, accounts []CustomerHubAccountHealth, warranty deliveryWarrantyRecord, refresher *CodexRefreshClient, now time.Time) error {

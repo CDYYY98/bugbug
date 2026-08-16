@@ -1057,7 +1057,7 @@ func TestRetail401CustomerExitsA31A32A35A36A37A41A42A44A50A54(t *testing.T) {
 		refreshRec := httptest.NewRecorder()
 		t.Setenv("CODEXFLOW_RETAIL_401_RECOVERY", "1")
 		httpServer.customerRefreshPickupOrderAftercare(refreshRec, refreshReq)
-		if refreshRec.Code != http.StatusOK {
+		if refreshRec.Code != http.StatusGone || !strings.Contains(refreshRec.Body.String(), "aftercare_refresh_retired") {
 			t.Fatalf("A44 session refresh status=%d body=%s", refreshRec.Code, refreshRec.Body.String())
 		}
 	})
@@ -1174,7 +1174,7 @@ func TestRetail401CustomerExitsA31A32A35A36A37A41A42A44A50A54(t *testing.T) {
 		foreign.AddCookie(cookie)
 		foreignRec := httptest.NewRecorder()
 		httpServer.customerRefreshPickupOrderAftercare(foreignRec, foreign)
-		if foreignRec.Code != http.StatusNotFound {
+		if foreignRec.Code != http.StatusGone {
 			t.Fatalf("A42 status=%d body=%s", foreignRec.Code, foreignRec.Body.String())
 		}
 	})

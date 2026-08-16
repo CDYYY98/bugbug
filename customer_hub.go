@@ -819,7 +819,7 @@ func BuildSub2ImportPayload(contentJSON string, name string, groupIDs []int, con
 
 // BuildSub2ImportPayloadWithHubSettings documents the Sub2 admin import
 // shape. Priority is independent of concurrency (lower is scheduled first).
-// Schedulable is always true on import/create/re-add; it is not a Hub setting.
+// Official Sub2 import does not bind schedulable; enable via POST /schedulable.
 //
 // The current Sub2 Codex-session import contract accepts load_factor at the
 // top level, model_mapping inside credential_extras, and
@@ -854,7 +854,6 @@ func BuildSub2ImportPayloadWithHubSettings(contentJSON string, name string, grou
 		"extra": map[string]any{
 			"openai_passthrough": openAIPassthrough,
 		},
-		"schedulable":                true,
 		"update_existing":            updateExisting,
 		"confirm_mixed_channel_risk": true,
 	}

@@ -148,6 +148,92 @@ func rewriteSub2DocumentAccountType(payload []byte, accountType string) ([]byte,
 	return out, nil
 }
 
+func (repository *CustomerRepository) filterFailedPickupPushSeats(ctx context.Context, principal CustomerPrincipal, publicID, hubPublicID string, payload []byte) ([]byte, error) {
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return nil, ErrPickupNotFound
+	}
+	var exists bool
+	if err := repository.database.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM customer_hub_connections hub
+			JOIN customer_pickup_orders pickup ON pickup.organization_id=hub.organization_id
+			WHERE pickup.public_id=$1 AND pickup.organization_id=$2 AND hub.public_id=$3
+		)`, publicID, principal.OrganizationID, hubPublicID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("lookup failed-seat hub: %w", err)
+	}
+	if !exists {
+		return nil, ErrHubNotFound
+	}
+	rows, err := repository.database.pool.Query(ctx, `
+		SELECT lower(btrim(COALESCE(NULLIF(item.workspace_id_snapshot,''), identity.workspace_external_id,''))),
+		       lower(btrim(COALESCE(NULLIF(item.email_snapshot,''), identity.canonical_email_normalized,'')))
+		FROM customer_pickup_orders pickup
+		JOIN customer_hub_connections hub
+		  ON hub.organization_id=pickup.organization_id
+		 AND hub.public_id=$3
+		JOIN supply_delivery_batches batch ON batch.commerce_order_id=pickup.id
+		JOIN supply_delivery_items item ON item.batch_id=batch.id AND item.state='delivered'
+		JOIN supply_units unit ON unit.id=item.supply_unit_id
+		JOIN supply_identities identity ON identity.id=unit.identity_id
+		JOIN LATERAL (
+			SELECT candidate.state
+			FROM supply_adapter_operations candidate
+			WHERE candidate.delivery_item_id=item.id
+			  AND candidate.hub_id=hub.id
+			  AND candidate.operation='import'
+			ORDER BY candidate.created_at DESC, candidate.id DESC
+			LIMIT 1
+		) operation ON TRUE
+		WHERE pickup.public_id=$1
+		  AND pickup.organization_id=$2
+		  AND operation.state IN ('cancelled','retryable','failed','uncertain')`,
+		publicID, principal.OrganizationID, hubPublicID)
+	if err != nil {
+		return nil, fmt.Errorf("load failed pickup push seats: %w", err)
+	}
+	defer rows.Close()
+	wanted := map[string]struct{}{}
+	for rows.Next() {
+		var workspace, email string
+		if err := rows.Scan(&workspace, &email); err != nil {
+			return nil, fmt.Errorf("scan failed pickup push seat: %w", err)
+		}
+		if workspace == "" || email == "" {
+			continue
+		}
+		wanted[workspace+"\x00"+email] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read failed pickup push seats: %w", err)
+	}
+	var document Sub2Document
+	if len(payload) == 0 || !json.Valid(payload) || json.Unmarshal(payload, &document) != nil {
+		return nil, ErrPickupArtifact
+	}
+	kept := make([]json.RawMessage, 0, len(wanted))
+	for _, account := range document.Accounts {
+		workspace, workspaceErr := workspaceFromSub2Account(account)
+		email, emailErr := emailFromSub2Account(account)
+		if workspaceErr != nil || emailErr != nil {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(workspace)) + "\x00" + strings.ToLower(strings.TrimSpace(email))
+		if _, ok := wanted[key]; ok {
+			kept = append(kept, account)
+		}
+	}
+	document.Accounts = kept
+	if document.Proxies == nil {
+		document.Proxies = []any{}
+	}
+	out, err := json.Marshal(document)
+	if err != nil {
+		return nil, fmt.Errorf("encode failed pickup push seats: %w", err)
+	}
+	return out, nil
+}
+
 func normalizePickupSub2Artifact(raw json.RawMessage, fallbackExportedAt time.Time) (Sub2Document, []byte, error) {
 	var document Sub2Document
 	if len(raw) == 0 || !json.Valid(raw) {
@@ -419,9 +505,26 @@ func normalizePickupDownloadFormat(value string) (string, error) {
 }
 
 func (repository *CustomerRepository) DownloadPickupArtifact(ctx context.Context, principal CustomerPrincipal, publicID, format string, now time.Time) (string, string, []byte, error) {
+	return repository.DownloadPickupArtifactFiltered(ctx, principal, publicID, format, "", "", now)
+}
+
+func (repository *CustomerRepository) DownloadPickupArtifactFiltered(ctx context.Context, principal CustomerPrincipal, publicID, format, pushFilter, hubPublicID string, now time.Time) (string, string, []byte, error) {
 	format, err := normalizePickupDownloadFormat(format)
 	if err != nil {
 		return "", "", nil, err
+	}
+	pushFilter = strings.ToLower(strings.TrimSpace(pushFilter))
+	hubPublicID = strings.TrimSpace(hubPublicID)
+	if pushFilter != "" && pushFilter != "failed" {
+		return "", "", nil, errors.New("download push filter must be failed")
+	}
+	if pushFilter == "failed" {
+		if hubPublicID == "" {
+			return "", "", nil, errors.New("failed seat download requires hub")
+		}
+		if format != pickupDownloadSub2 {
+			return "", "", nil, errors.New("failed seat download requires format=sub2")
+		}
 	}
 	if format == pickupDownloadSub2 {
 		// Sub2 download only needs the canonical JSON payload. Use a lighter
@@ -437,7 +540,15 @@ func (repository *CustomerRepository) DownloadPickupArtifact(ctx context.Context
 		if err != nil {
 			return "", "", nil, err
 		}
-		return "sub2-" + delivery.PublicOrderID + ".json", "application/json; charset=utf-8", payload, nil
+		filename := "sub2-" + delivery.PublicOrderID + ".json"
+		if pushFilter == "failed" {
+			payload, err = repository.filterFailedPickupPushSeats(ctx, principal, publicID, hubPublicID, payload)
+			if err != nil {
+				return "", "", nil, err
+			}
+			filename = "sub2-failed-" + hubPublicID + "-" + delivery.PublicOrderID + ".json"
+		}
+		return filename, "application/json; charset=utf-8", payload, nil
 	}
 	delivery, err := repository.loadPickupSub2Delivery(ctx, principal, publicID, true, true)
 	if err != nil {
@@ -729,40 +840,19 @@ func newPickupHubAdapterWithProxyFallback(
 	if proxyID != nil && (!strings.EqualFold(strings.TrimSpace(config.HubType), "sub2api") || *proxyID <= 0) {
 		return nil, config, false, ErrCustomerSub2Proxy
 	}
-	config.Sub2ProxyID = nil
+	_ = ctx
 	config.Sub2ProxyFallbackFromID = nil
-	adapter, err := NewCustomerHubHTTPAdapter(config, client)
-	if err != nil {
-		return nil, config, false, err
-	}
 	if proxyID == nil {
+		config.Sub2ProxyID = nil
+		adapter, err := NewCustomerHubHTTPAdapter(config, client)
+		if err != nil {
+			return nil, config, false, err
+		}
 		return adapter, config, false, nil
-	}
-	proxyCheckCtx, proxyCheckCancel := context.WithTimeout(ctx, 5*time.Second)
-	proxyHealth, proxyHealthErr := adapter.CheckSub2ProxyHealth(proxyCheckCtx, *proxyID)
-	proxyCheckCancel()
-	if ctx.Err() != nil {
-		return nil, config, false, ctx.Err()
-	}
-	if proxyHealthErr != nil {
-		return nil, config, false, fmt.Errorf("%w: %v", ErrCustomerSub2ProxyHealthUnavailable, proxyHealthErr)
-	}
-	// A direct fallback is allowed only for an explicit, successful management
-	// response that says the proxy is unreachable.  Treating a 401/404, timeout,
-	// malformed response, or an old Sub2 build as a dead proxy would silently
-	// expose the Hub's direct egress and can make the customer believe the
-	// configured route is being honored when it is not.
-	if !proxyHealth.ProbeKnown || proxyHealth.StatusCode < http.StatusOK || proxyHealth.StatusCode >= http.StatusMultipleChoices {
-		return nil, config, false, fmt.Errorf("%w: %s", ErrCustomerSub2ProxyHealthUnavailable, proxyHealth.Message)
-	}
-	if !proxyHealth.Healthy {
-		fallbackFrom := *proxyID
-		config.Sub2ProxyFallbackFromID = &fallbackFrom
-		return adapter, config, true, nil
 	}
 	proxyIDCopy := *proxyID
 	config.Sub2ProxyID = &proxyIDCopy
-	adapter, err = NewCustomerHubHTTPAdapter(config, client)
+	adapter, err := NewCustomerHubHTTPAdapter(config, client)
 	if err != nil {
 		return nil, config, false, err
 	}
@@ -794,15 +884,8 @@ func (repository *CustomerRepository) pushPickupOrderToHubWithOptions(ctx contex
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}
-	if proxyFallbackDirect && options.Sub2ProxyID != nil {
-		proxyID := *options.Sub2ProxyID
-		// The configured IP is treated as optional routing, never as a reason
-		// to make a newly bought batch unusable. Keep the saved customer
-		// setting intact and route this automatic push through Hub direct.
-		repository.noteAutoReplenishProxyFallbackDirect(ctx, principal, publicID, proxyID)
-		repository.observeSub2ProxyFailureForOrder(ctx, principal, config, proxyID, now)
-		log.Printf("auto replenishment proxy fallback direct organization_id=%s order_id=%s hub_id=%s proxy_id=%d", principal.OrganizationID, publicID, hubPublicID, proxyID)
-	} else if options.Sub2ProxyID != nil {
+	_ = proxyFallbackDirect
+	if options.Sub2ProxyID != nil {
 		_ = repository.observeSub2ProxySuccess(
 			ctx, principal.OrganizationID, config.InternalID, *options.Sub2ProxyID, now,
 		)
@@ -814,12 +897,20 @@ func (repository *CustomerRepository) pushPickupOrderToHubWithOptions(ctx contex
 	if peekErr != nil {
 		return CustomerPickupPushResult{}, peekErr
 	}
-	workspaces := make([]string, 0, len(peek.Items))
-	for _, item := range peek.Items {
-		if ws := strings.TrimSpace(item.WorkspaceID); ws != "" {
-			workspaces = append(workspaces, ws)
-		}
+	latest, latestErr := repository.loadPickupPushLatestImportStates(ctx, config.InternalID, peek.Items)
+	if latestErr != nil {
+		return CustomerPickupPushResult{}, latestErr
 	}
+	skipCache := map[string]string{}
+	workspaces := pickupPushLeaseWorkspaceIDs(peek.Items, latest, now, hubPushClaimLimit(), func(workspaceID string) string {
+		key := normalizeHubWorkspaceID(workspaceID)
+		if reason, ok := skipCache[key]; ok {
+			return reason
+		}
+		reason := repository.hubWorkspacePushSkipReason(ctx, config.InternalID, config.HubType, workspaceID)
+		skipCache[key] = reason
+		return reason
+	})
 	var result CustomerPickupPushResult
 	runPush := func(pushCtx context.Context) error {
 		session, prepErr := repository.preparePickupPushSession(pushCtx, principal, publicID, config, adapter, now)
@@ -840,7 +931,7 @@ func (repository *CustomerRepository) pushPickupOrderToHubWithOptions(ctx contex
 		if ownerErr != nil {
 			return CustomerPickupPushResult{}, ownerErr
 		}
-		err = repository.withHubWorkspaceLeases(ctx, config.InternalID, workspaces, workspaceLeaseOwnerPush, ownerID, runPush)
+		err = repository.withHubWorkspaceLeasesSkippingBusy(ctx, config.InternalID, workspaces, workspaceLeaseOwnerPush, ownerID, runPush)
 	}
 	if err != nil {
 		return CustomerPickupPushResult{}, err
@@ -1238,7 +1329,8 @@ func (repository *CustomerRepository) preparePickupPushSession(ctx context.Conte
 	if accountConc < 1 {
 		accountConc = 20
 	}
-	concurrency := hubPushInFlightSlots(min(accountConc, len(delivery.Items)))
+	writeConc := hubPushWriteConcurrency(config.HubType, accountConc, len(delivery.Items))
+	concurrency := hubPushInFlightSlots(writeConc)
 	releaseAdmission, err := acquireHubDelivery(ctx, config.InternalID, concurrency)
 	if err != nil {
 		return nil, fmt.Errorf("hub delivery admission: %w", err)
@@ -1261,7 +1353,7 @@ func (repository *CustomerRepository) preparePickupPushSession(ctx context.Conte
 	return &pickupPushSession{
 		delivery: delivery, claims: claims, skipped: skipped,
 		claimedIDs: claimedIDs, operationIDs: operationIDs,
-		concurrency: concurrency, accountConc: accountConc,
+		concurrency: concurrency, accountConc: writeConc,
 		releaseAdmission: releaseAdmission,
 	}, nil
 }
@@ -1293,7 +1385,7 @@ func (repository *CustomerRepository) executePickupPushSession(ctx context.Conte
 			items = append(items, claim.Item)
 		}
 		workers := hubPushInFlightSlots(min(session.accountConc, len(items)))
-		if workers > session.concurrency {
+		if session.concurrency > 0 && workers > session.concurrency {
 			workers = session.concurrency
 		}
 		pushCtx, cancelPush := context.WithCancel(ctx)
@@ -1626,6 +1718,120 @@ func hubPushClaimLimit() int {
 	return clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", 100), 0, 512)
 }
 
+type pickupPushLatestImport struct {
+	state     string
+	updatedAt time.Time
+}
+
+func pickupPushItemNeedsWaveLease(state string, updatedAt, now time.Time) bool {
+	switch strings.TrimSpace(state) {
+	case "":
+		return true
+	case "succeeded", "cancelled", "uncertain":
+		return false
+	case "running":
+		return !updatedAt.UTC().Add(pickupPushRunningTimeout()).After(now.UTC())
+	case "retryable", "queued":
+		return true
+	default:
+		return false
+	}
+}
+
+func pickupPushLeaseWorkspaceIDs(
+	items []SupplyDeliveryItem,
+	latest map[string]pickupPushLatestImport,
+	now time.Time,
+	claimLimit int,
+	skipReason func(workspaceID string) string,
+) []string {
+	if latest == nil {
+		latest = map[string]pickupPushLatestImport{}
+	}
+	claimed := 0
+	seen := map[string]struct{}{}
+	out := make([]string, 0)
+	for _, item := range items {
+		itemID := strings.TrimSpace(item.ID)
+		op, hasOp := latest[itemID]
+		state := ""
+		updatedAt := time.Time{}
+		if hasOp {
+			state = op.state
+			updatedAt = op.updatedAt
+		}
+		if !pickupPushItemNeedsWaveLease(state, updatedAt, now) {
+			continue
+		}
+		workspaceID := strings.TrimSpace(item.WorkspaceID)
+		if workspaceID != "" && skipReason != nil {
+			if reason := skipReason(workspaceID); reason != "" {
+				continue
+			}
+		}
+		if claimLimit > 0 && claimed >= claimLimit {
+			break
+		}
+		claimed++
+		normalized := normalizeHubWorkspaceID(workspaceID)
+		if normalized == "" {
+			continue
+		}
+		if _, exists := seen[normalized]; exists {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, workspaceID)
+	}
+	return out
+}
+
+func (repository *CustomerRepository) loadPickupPushLatestImportStates(
+	ctx context.Context,
+	hubID string,
+	items []SupplyDeliveryItem,
+) (map[string]pickupPushLatestImport, error) {
+	latest := map[string]pickupPushLatestImport{}
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if strings.TrimSpace(hubID) == "" || len(ids) == 0 {
+		return latest, nil
+	}
+	if repository == nil || repository.workerPool() == nil {
+		return nil, errors.New("customer repository is not initialized")
+	}
+	rows, err := repository.workerPool().Query(ctx, `
+		SELECT DISTINCT ON (delivery_item_id)
+		       delivery_item_id::text, state, updated_at
+		FROM supply_adapter_operations
+		WHERE hub_id = $1::uuid
+		  AND operation = 'import'
+		  AND delivery_item_id = ANY($2::uuid[])
+		ORDER BY delivery_item_id, created_at DESC, id DESC`,
+		hubID, ids)
+	if err != nil {
+		return nil, fmt.Errorf("load pickup push latest import states: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var itemID, state string
+		var updatedAt time.Time
+		if err := rows.Scan(&itemID, &state, &updatedAt); err != nil {
+			return nil, fmt.Errorf("scan pickup push latest import state: %w", err)
+		}
+		latest[strings.TrimSpace(itemID)] = pickupPushLatestImport{state: state, updatedAt: updatedAt}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load pickup push latest import states: %w", err)
+	}
+	return latest, nil
+}
+
 func pickupPushRunningTimeout() time.Duration {
 	return clampDuration(
 		supplyEnvDurationDefault("CODEXFLOW_HUB_RUNNING_TIMEOUT", 10*time.Minute),
@@ -1647,10 +1853,17 @@ func (repository *CustomerRepository) claimPickupPushOperations(ctx context.Cont
 	claims := make([]pickupPushClaim, 0, len(delivery.Items))
 	newlyCancelled := make([]string, 0, len(delivery.Items))
 	skipped := 0
+	busyWorkspaces := skippedPushWorkspacesFrom(ctx)
 	for _, item := range delivery.Items {
 		if _, skip := skipItemIDs[item.ID]; skip {
 			skipped++
 			continue
+		}
+		if len(busyWorkspaces) > 0 {
+			if _, busy := busyWorkspaces[normalizeHubWorkspaceID(item.WorkspaceID)]; busy {
+				skipped++
+				continue
+			}
 		}
 		if reason := hubWorkspacePushSkipReasonQuery(ctx, tx, config.InternalID, config.HubType, item.WorkspaceID); reason != "" {
 			key := pickupPushIdempotencyKey(config, delivery.PublicOrderID, item.ID)

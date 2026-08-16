@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 )
 
@@ -22,6 +24,8 @@ type CustomerHubPushSummary struct {
 	Cancelled       int    `json:"cancelled"`
 	JobState        string `json:"job_state,omitempty"`
 	JobError        string `json:"job_error,omitempty"`
+	ErrorCode       string `json:"error_code,omitempty"`
+	ErrorLabel      string `json:"error_label,omitempty"`
 }
 
 type CustomerAftercareSummary struct {
@@ -86,13 +90,51 @@ func aggregateOrderHubPushState(summaries []CustomerHubPushSummary) string {
 	return best
 }
 
+func classifyPickupPushErrorCode(jobState, lastError string, authStatus int) string {
+	if authStatus == http.StatusUnauthorized {
+		return "401"
+	}
+	message := strings.ToLower(strings.TrimSpace(lastError))
+	switch {
+	case strings.Contains(message, "ws_killed") || strings.Contains(message, "payment required"):
+		return "402"
+	case strings.Contains(message, "cpa import http_402") || strings.Contains(message, "cpa enable http_402"):
+		return "timeout"
+	case strings.Contains(message, "http_402"):
+		return "402"
+	case strings.Contains(message, "lease busy") || strings.Contains(message, "runtime lease busy"):
+		return "lease_busy"
+	case strings.Contains(message, "timeout") || strings.Contains(message, "deadline exceeded") || strings.Contains(message, "admission"):
+		return "timeout"
+	case strings.Contains(message, "http_429") || strings.Contains(message, "too many"):
+		return "429"
+	case strings.Contains(message, "http_5") || strings.Contains(message, "bad gateway") || strings.Contains(message, "service unavailable"):
+		return "5xx"
+	case jobState == "retryable" && message != "":
+		return "timeout"
+	default:
+		return ""
+	}
+}
+
+func pickupPushErrorLabel(code string) string {
+	switch code {
+	case "402":
+		return "已跳过"
+	case "401":
+		return "Hub 密钥无效"
+	case "429", "5xx", "lease_busy", "timeout":
+		return "重试中"
+	default:
+		return ""
+	}
+}
+
 func classifyAftercareSummary(summary CustomerAftercareSummary) string {
 	switch {
 	case summary.Total == 0:
 		return "not_started"
-	case summary.Manual > 0:
-		return "manual"
-	case summary.Pending > 0:
+	case summary.Pending > 0 || summary.Manual > 0:
 		return "pending"
 	case summary.Succeeded == summary.Total:
 		return "succeeded"
@@ -179,7 +221,7 @@ func (repository *CustomerRepository) hydratePickupOrderStatus(ctx context.Conte
 	rows.Close()
 
 	jobRows, err := repository.database.pool.Query(ctx, `
-		SELECT pickup.id::text, hub.public_id, job.state, job.last_error
+		SELECT pickup.id::text, hub.public_id, job.state, job.last_error, COALESCE(job.last_auth_status, 0)
 		FROM customer_pickup_push_jobs job
 		JOIN customer_pickup_orders pickup ON pickup.id = job.pickup_order_id
 		JOIN customer_hub_connections hub ON hub.id = job.hub_id
@@ -188,17 +230,19 @@ func (repository *CustomerRepository) hydratePickupOrderStatus(ctx context.Conte
 		return fmt.Errorf("load order hub push jobs: %w", err)
 	}
 	type pushJobView struct {
-		state string
-		note  string
+		state      string
+		note       string
+		authStatus int
 	}
 	jobsByOrderHub := map[string]pushJobView{}
 	for jobRows.Next() {
 		var orderID, hubID, state, note string
-		if err := jobRows.Scan(&orderID, &hubID, &state, &note); err != nil {
+		var authStatus int
+		if err := jobRows.Scan(&orderID, &hubID, &state, &note, &authStatus); err != nil {
 			jobRows.Close()
 			return fmt.Errorf("scan order hub push job: %w", err)
 		}
-		jobsByOrderHub[orderID+"\x00"+hubID] = pushJobView{state: state, note: note}
+		jobsByOrderHub[orderID+"\x00"+hubID] = pushJobView{state: state, note: note, authStatus: authStatus}
 	}
 	if err := jobRows.Err(); err != nil {
 		jobRows.Close()
@@ -210,6 +254,8 @@ func (repository *CustomerRepository) hydratePickupOrderStatus(ctx context.Conte
 			if view, ok := jobsByOrderHub[orders[index].InternalID+"\x00"+orders[index].HubPushSummaries[summaryIndex].HubID]; ok {
 				orders[index].HubPushSummaries[summaryIndex].JobState = view.state
 				orders[index].HubPushSummaries[summaryIndex].JobError = view.note
+				orders[index].HubPushSummaries[summaryIndex].ErrorCode = classifyPickupPushErrorCode(view.state, view.note, view.authStatus)
+				orders[index].HubPushSummaries[summaryIndex].ErrorLabel = pickupPushErrorLabel(orders[index].HubPushSummaries[summaryIndex].ErrorCode)
 				orders[index].HubPushSummaries[summaryIndex].State = classifyHubPushSummary(orders[index].HubPushSummaries[summaryIndex])
 			}
 		}

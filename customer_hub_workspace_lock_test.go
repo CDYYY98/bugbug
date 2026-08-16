@@ -22,8 +22,8 @@ func TestHubWorkspaceLockOrderSourceL0(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(payload)
-	if !strings.Contains(source, "withHubWorkspaceLeases(ctx, config.InternalID, workspaces") {
-		t.Fatal("L0: Push must take workspace leases by full hub UUID")
+	if !strings.Contains(source, "withHubWorkspaceLeasesSkippingBusy(ctx, config.InternalID, workspaces") {
+		t.Fatal("L0: Push must take workspace leases by full hub UUID and skip busy workspaces")
 	}
 	if strings.Contains(source, "withPickupPushOrderLock") {
 		t.Fatal("L0: Push must not take a session order lock")

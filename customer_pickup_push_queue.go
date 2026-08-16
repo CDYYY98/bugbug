@@ -17,7 +17,6 @@ const (
 	pickupPushJobLease            = 10 * time.Minute
 	pickupPushJobClaimLimit       = 16
 	pickupPushJobClaimLimitMax    = 64
-	pickupPushJobMaxAttempts      = 16
 )
 
 func pickupPushJobClaimLimitValue() int {
@@ -264,6 +263,9 @@ func (repository *CustomerRepository) processPickupPushRound(ctx context.Context
 		if err := repository.reclaimExpiredPickupPushJobs(ctx, now); err != nil {
 			return 0, err
 		}
+		if err := repository.reclaimAbandonedPickupPushJobs(ctx, now); err != nil {
+			return 0, err
+		}
 	}
 	limit := pickupPushJobClaimLimitValue()
 	reserved := 0
@@ -373,6 +375,21 @@ func (repository *CustomerRepository) executePickupPushJob(ctx context.Context, 
 		return hook(ctx, job, now, client)
 	}
 	return repository.runPickupPushJob(ctx, job, now, client)
+}
+
+func (repository *CustomerRepository) reclaimAbandonedPickupPushJobs(ctx context.Context, now time.Time) error {
+	_, err := repository.database.pool.Exec(ctx, `
+		UPDATE customer_pickup_push_jobs
+		SET state='retryable',
+		    next_attempt_at=$1,
+		    last_error='reclaimed from attempt-cap failed',
+		    updated_at=$1
+		WHERE state='failed'
+		  AND (last_auth_status IS NULL OR last_auth_status <> 401)`, now.UTC())
+	if err != nil {
+		return fmt.Errorf("reclaim abandoned pickup push jobs: %w", err)
+	}
+	return nil
 }
 
 func (repository *CustomerRepository) reclaimExpiredPickupPushJobs(ctx context.Context, now time.Time) error {
@@ -498,9 +515,6 @@ func (repository *CustomerRepository) runPickupPushJob(ctx context.Context, job 
 		return repository.finishPickupPushJob(ctx, job, "failed", auth, redactPickupPushError(err, "Hub 密钥或账密无效"), now, true)
 	}
 	if err != nil {
-		if job.AttemptCount >= pickupPushJobMaxAttempts {
-			return repository.finishPickupPushJob(ctx, job, "failed", 0, redactPickupPushError(err, "Hub 推送失败"), now, true)
-		}
 		return repository.finishPickupPushJob(ctx, job, "retryable", 0, redactPickupPushError(err, "Hub 推送失败"), now, false)
 	}
 	pending, pendingErr := repository.countUnpushedDeliveredForHub(ctx, job.Principal, job.OrderPublicID, job.HubPublicID)
@@ -513,9 +527,6 @@ func (repository *CustomerRepository) runPickupPushJob(ctx context.Context, job 
 	// Uncertain leftovers and empty waves used to requeue immediately without
 	// the attempt cap, so a 2-seat order could spin past 16 claims.
 	noProgress := pickupPushJobNoProgress(result)
-	if noProgress && job.AttemptCount >= pickupPushJobMaxAttempts {
-		return repository.finishPickupPushJob(ctx, job, "failed", 0, "Hub 部分项目可重试次数已用尽", now, true)
-	}
 	next := now.UTC()
 	if noProgress {
 		next = now.UTC().Add(pickupPushJobBackoff(job.AttemptCount))

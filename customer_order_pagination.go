@@ -51,7 +51,7 @@ func orderNeedsAttention(order CustomerPickupOrder) bool {
 	case "pushing", "verifying", "retryable", "partial":
 		return true
 	}
-	return order.AftercareSummary.State == "pending" || order.AftercareSummary.State == "manual"
+	return false
 }
 
 func customerOrderTotalPages(total int64, pageSize int) int {
@@ -220,36 +220,11 @@ hub_attention AS MATERIALIZED (
 		)
 	)
 ),
-aftercare_attention AS MATERIALIZED (
-	SELECT DISTINCT delivery.pickup_order_id AS id
-	FROM delivery_items delivery
-	JOIN supply_delivery_items item ON item.id=delivery.delivery_item_id
-	JOIN supply_units unit ON unit.id=item.supply_unit_id
-	JOIN supply_identities identity ON identity.id=unit.identity_id
-	JOIN LATERAL (
-		SELECT DISTINCT ON (candidate.hub_id)
-		       candidate.hub_id, candidate.state, candidate.verify_state
-		FROM customer_hub_credential_repush candidate
-		WHERE candidate.delivery_item_id=item.id
-		  AND candidate.identity_id=identity.id
-		  AND candidate.fingerprint=identity.current_fingerprint
-		  AND candidate.state<>'skipped'
-		ORDER BY candidate.hub_id, candidate.created_at DESC, candidate.id DESC
-	) repush ON TRUE
-	JOIN customer_hub_connections hub
-	  ON hub.id=repush.hub_id
-	 AND hub.organization_id=$1
-	WHERE NOT (
-		repush.state='succeeded'
-		AND (repush.verify_state='ok' OR hub.hub_type='cpa')
-	)
-),
 attention_orders AS MATERIALIZED (
 	SELECT scoped.id, scoped.order_sequence
 	FROM scoped_orders scoped
 	WHERE scoped.state IN ('waiting_inventory','ready','partial','uncertain')
 	   OR EXISTS (SELECT 1 FROM hub_attention hub WHERE hub.id=scoped.id)
-	   OR EXISTS (SELECT 1 FROM aftercare_attention aftercare WHERE aftercare.id=scoped.id)
 )`
 
 func (repository *CustomerRepository) attentionPickupOrderPageIDs(ctx context.Context, organizationID string, page, pageSize int) ([]string, int64, error) {

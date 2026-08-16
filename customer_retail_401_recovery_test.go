@@ -367,10 +367,11 @@ func TestRetail401A34PortalToastAndPath(t *testing.T) {
 	for _, fragment := range []string{
 		`/api/customer/pickup/orders/${encodeURIComponent(orderID)}/aftercare/refresh`,
 		`检查 401`,
-		`可重新下载`,
+		`识别 401`,
+		`需人工`,
 	} {
-		if !strings.Contains(page, fragment) {
-			t.Fatalf("A34 missing %q", fragment)
+		if strings.Contains(page, fragment) {
+			t.Fatalf("A34 retired 401 UI still present %q", fragment)
 		}
 	}
 }

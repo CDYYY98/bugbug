@@ -15,6 +15,7 @@ import (
 )
 
 func TestDeliveryWarrantyRepairsDeliveredSub2AccountEndToEnd(t *testing.T) {
+	t.Skip("B-ID-02: warranty 401 scan retired; ProcessDeliveryWarrantyRound is CPA TTL only")
 	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
@@ -423,6 +424,7 @@ func TestDeliveryWarrantyRepairsDeliveredSub2AccountEndToEnd(t *testing.T) {
 }
 
 func TestDeliveryWarrantyReusesSingleRefreshAcrossConcurrentHubs(t *testing.T) {
+	t.Skip("B-ID-02: warranty 401 scan retired; ProcessDeliveryWarrantyRound is CPA TTL only")
 	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
@@ -613,6 +615,7 @@ func TestDeliveryWarrantyReusesSingleRefreshAcrossConcurrentHubs(t *testing.T) {
 }
 
 func TestDeliveryWarrantyRefreshIsClaimableWhenHubApplyFails(t *testing.T) {
+	t.Skip("B-ID-02: warranty 401 scan retired; ProcessDeliveryWarrantyRound is CPA TTL only")
 	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")

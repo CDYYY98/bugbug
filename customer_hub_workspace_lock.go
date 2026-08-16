@@ -153,6 +153,14 @@ func (repository *CustomerRepository) lookupHubInternalID(ctx context.Context, h
 }
 
 func (repository *CustomerRepository) withHubWorkspaceLeases(ctx context.Context, hubID string, workspaceIDs []string, ownerKind, ownerID string, fn func(context.Context) error) error {
+	return repository.withHubWorkspaceLeasesMode(ctx, hubID, workspaceIDs, ownerKind, ownerID, false, fn)
+}
+
+func (repository *CustomerRepository) withHubWorkspaceLeasesSkippingBusy(ctx context.Context, hubID string, workspaceIDs []string, ownerKind, ownerID string, fn func(context.Context) error) error {
+	return repository.withHubWorkspaceLeasesMode(ctx, hubID, workspaceIDs, ownerKind, ownerID, true, fn)
+}
+
+func (repository *CustomerRepository) withHubWorkspaceLeasesMode(ctx context.Context, hubID string, workspaceIDs []string, ownerKind, ownerID string, skipBusy bool, fn func(context.Context) error) error {
 	if repository == nil || repository.workerPool() == nil {
 		return errors.New("customer repository is not initialized")
 	}
@@ -199,6 +207,7 @@ func (repository *CustomerRepository) withHubWorkspaceLeases(ctx context.Context
 		return fmt.Errorf("begin workspace lease transaction: %w", err)
 	}
 	acquired := make([]workspaceLease, 0, len(workspaces))
+	skipped := make([]string, 0)
 	rollback := true
 	defer func() {
 		if rollback {
@@ -214,11 +223,18 @@ func (repository *CustomerRepository) withHubWorkspaceLeases(ctx context.Context
 			return fmt.Errorf("acquire workspace lease: %w", acquireErr)
 		}
 		if !ok {
+			if skipBusy {
+				skipped = append(skipped, workspaceID)
+				continue
+			}
 			return fmt.Errorf("%w: %s %s", ErrHubWorkspaceLockBusy, hubID, workspaceID)
 		}
 		acquired = append(acquired, workspaceLease{
 			HubID: hubID, WorkspaceID: workspaceID, OwnerKind: ownerKind, OwnerID: ownerID, Token: token,
 		})
+	}
+	if skipBusy && len(acquired) == 0 && len(skipped) > 0 {
+		return fmt.Errorf("%w: %s %s", ErrHubWorkspaceLockBusy, hubID, skipped[0])
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit workspace leases: %w", err)
@@ -226,6 +242,9 @@ func (repository *CustomerRepository) withHubWorkspaceLeases(ctx context.Context
 	rollback = false
 	for _, lease := range acquired {
 		recordWorkspaceLease(ctx, lease)
+	}
+	if skipBusy {
+		ctx = withSkippedPushWorkspaces(ctx, skipped)
 	}
 	defer func() {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

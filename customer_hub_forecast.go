@@ -46,13 +46,21 @@ type CustomerHubTokenTrendPoint struct {
 }
 
 type CustomerHubSupplyForecast struct {
-	State                      string    `json:"state"`
-	ObservedAt                 time.Time `json:"observed_at"`
-	LeadMinutes                int       `json:"lead_minutes"`
-	AvailableNow               int       `json:"available_now"`
-	ProjectedSchedulableAtLead *int      `json:"projected_schedulable_at_lead,omitempty"`
-	// DepletionAt is derived only from the raw normal-account expiry curve.
-	// Pending push inventory is excluded until its Hub import completes.
+	State                        string     `json:"state"`
+	ObservedAt                   time.Time  `json:"observed_at"`
+	LeadMinutes                  int        `json:"lead_minutes"`
+	AvailableNow                 int        `json:"available_now"`
+	ProjectedSchedulableAtLead   *int       `json:"projected_schedulable_at_lead,omitempty"`
+	MinimumSchedulableWithinLead *int       `json:"minimum_schedulable_within_lead,omitempty"`
+	QuotaState                   string     `json:"quota_state,omitempty"`
+	QuotaAccountsObserved        int        `json:"quota_accounts_observed,omitempty"`
+	QuotaAccountsBlocked         int        `json:"quota_accounts_blocked,omitempty"`
+	QuotaAccountsPredicted       int        `json:"quota_accounts_predicted,omitempty"`
+	QuotaAccountsUnknown         int        `json:"quota_accounts_unknown,omitempty"`
+	QuotaNextExhaustionAt        *time.Time `json:"quota_next_exhaustion_at,omitempty"`
+	// DepletionAt is derived from the normal-account supply event curve,
+	// including quota blocks and recoveries. Pending push inventory is excluded
+	// until its Hub import completes.
 	DepletionAt        *time.Time `json:"depletion_at,omitempty"`
 	LowWatermark       *int       `json:"low_watermark,omitempty"`
 	TargetWatermark    *int       `json:"target_watermark,omitempty"`
@@ -186,7 +194,29 @@ func percentileFloat64(values []float64, percentile float64) float64 {
 	return copyValues[lower]*(1-weight) + copyValues[upper]*weight
 }
 
-func buildCustomerHubSupplyForecast(now time.Time, lead time.Duration, availableNow int, expiries []time.Time, exact bool) CustomerHubSupplyForecast {
+func buildCustomerHubSupplyForecast(now time.Time, lead time.Duration, availableNow int, expiries []time.Time, exact bool, quota ...customerHubQuotaSummary) CustomerHubSupplyForecast {
+	now = now.UTC()
+	var summary customerHubQuotaSummary
+	if len(quota) > 0 {
+		summary = quota[0]
+	}
+	if !exact {
+		return buildCustomerHubSupplyForecastWithEvents(now, lead, availableNow, nil, false, summary)
+	}
+	events := make([]customerHubSupplyEvent, 0, len(expiries))
+	for _, expiry := range expiries {
+		expiry = expiry.UTC()
+		if !expiry.After(now) {
+			forecast := buildCustomerHubSupplyForecastWithEvents(now, lead, availableNow, nil, false, summary)
+			forecast.Reason = "expired_schedulable_account"
+			return forecast
+		}
+		events = append(events, customerHubSupplyEvent{At: customerHubSupplyEventFloor(expiry, now), Delta: -1})
+	}
+	return buildCustomerHubSupplyForecastWithEvents(now, lead, availableNow, events, exact, summary)
+}
+
+func buildCustomerHubSupplyForecastWithEvents(now time.Time, lead time.Duration, availableNow int, supplyEvents []customerHubSupplyEvent, exact bool, quota customerHubQuotaSummary) CustomerHubSupplyForecast {
 	now = now.UTC()
 	if lead < 0 {
 		lead = 0
@@ -211,19 +241,16 @@ func buildCustomerHubSupplyForecast(now time.Time, lead time.Duration, available
 	}
 	end := now.Add(horizon)
 	events := make(map[time.Time]int)
-	for _, expiry := range expiries {
-		expiry = expiry.UTC()
-		if !expiry.After(now) {
+	for _, event := range supplyEvents {
+		at := event.At.UTC()
+		if event.Delta == 0 {
+			continue
+		}
+		if at.Before(now) {
 			forecast.Reason = "expired_schedulable_account"
 			return forecast
 		}
-		// Drop at the start of the five-minute bucket to keep the prediction
-		// conservative around an expiry boundary.
-		bucket := expiry.Truncate(customerHubExpiryBucket)
-		if bucket.Before(now) {
-			bucket = now
-		}
-		events[bucket]++
+		events[at] += event.Delta
 	}
 	times := make([]time.Time, 0, len(events))
 	for at := range events {
@@ -240,7 +267,7 @@ func buildCustomerHubSupplyForecast(now time.Time, lead time.Duration, available
 		forecast.DepletionAt = &at
 	}
 	for _, at := range times {
-		remaining = max(0, remaining-events[at])
+		remaining = max(0, remaining+events[at])
 		forecast.Points = append(forecast.Points, CustomerHubSupplyPoint{At: at, SchedulableAccounts: remaining})
 		if remaining == 0 && forecast.DepletionAt == nil {
 			depletionAt := at.UTC()
@@ -251,17 +278,42 @@ func buildCustomerHubSupplyForecast(now time.Time, lead time.Duration, available
 		forecast.Points = append(forecast.Points, CustomerHubSupplyPoint{At: end, SchedulableAccounts: remaining})
 	}
 	projected := max(availableNow, 0)
+	minimum := projected
 	cutoff := now.Add(lead)
-	for at, count := range events {
-		if !at.After(cutoff) {
-			projected -= count
+	for _, at := range times {
+		if at.After(cutoff) {
+			break
+		}
+		projected = max(0, projected+events[at])
+		if projected < minimum {
+			minimum = projected
 		}
 	}
-	projected = max(projected, 0)
 	forecast.ProjectedSchedulableAtLead = &projected
+	forecast.MinimumSchedulableWithinLead = &minimum
 	forecast.State = "ready"
 	forecast.Confidence = "exact"
 	forecast.Reason = "expiry_curve_ready"
+	if quota.AccountsObserved > 0 || quota.AccountsUnknown > 0 {
+		forecast.QuotaState = quota.state()
+		forecast.QuotaAccountsObserved = max(quota.AccountsObserved, 0)
+		forecast.QuotaAccountsBlocked = max(quota.AccountsBlocked, 0)
+		forecast.QuotaAccountsPredicted = max(quota.AccountsPredicted, 0)
+		forecast.QuotaAccountsUnknown = max(quota.AccountsUnknown, 0)
+		if quota.NextExhaustionAt != nil {
+			value := quota.NextExhaustionAt.UTC()
+			forecast.QuotaNextExhaustionAt = &value
+		}
+		if forecast.QuotaAccountsBlocked > 0 || forecast.QuotaAccountsPredicted > 0 {
+			forecast.Reason = "quota_curve_ready"
+			if forecast.QuotaAccountsPredicted > 0 {
+				forecast.Confidence = "normal"
+			}
+		}
+		if forecast.QuotaState == "unavailable" || forecast.QuotaState == "partial" {
+			forecast.Confidence = "low"
+		}
+	}
 	return forecast
 }
 
@@ -309,6 +361,25 @@ func customerHubSupplyAt(forecast *CustomerHubSupplyForecast, at time.Time) (int
 		return 0, false
 	}
 	return max(value, 0), true
+}
+
+func customerHubMinimumSupplyUntil(forecast *CustomerHubSupplyForecast, until time.Time) (int, bool) {
+	if forecast == nil || forecast.State != "ready" || len(forecast.Points) == 0 {
+		return 0, false
+	}
+	until = until.UTC()
+	minimum := forecast.Points[0].SchedulableAccounts
+	seen := false
+	for _, point := range forecast.Points {
+		if point.At.IsZero() || point.At.After(until) {
+			break
+		}
+		seen = true
+		if point.SchedulableAccounts < minimum {
+			minimum = point.SchedulableAccounts
+		}
+	}
+	return max(minimum, 0), seen
 }
 
 func customerHubForecastLead(settings CustomerAutoReplenishSettings) time.Duration {
@@ -369,7 +440,7 @@ func customerHubCapacityRequiredForPolicy(settings CustomerAutoReplenishSettings
 // customerHubForecastDecision is shared by preview and the live worker. It
 // fails closed when the expiry curve is incomplete: only an exact ready curve
 // can replace the current normal-account count with its lead-time projection.
-func customerHubForecastDecision(snapshot CustomerHubCapacitySnapshot, backlog, threshold int) (available int, forecastTrigger bool) {
+func customerHubForecastDecision(snapshot CustomerHubCapacitySnapshot, backlog, threshold int, useWindowMinimum bool) (available int, forecastTrigger bool) {
 	current := snapshot.Available
 	if snapshot.CurrentAvailable != nil {
 		current = *snapshot.CurrentAvailable
@@ -382,7 +453,11 @@ func customerHubForecastDecision(snapshot CustomerHubCapacitySnapshot, backlog, 
 		return current, false
 	}
 	if snapshot.SupplyForecast != nil && snapshot.SupplyForecast.State == "ready" {
-		if projected := snapshot.SupplyForecast.ProjectedSchedulableAtLead; projected != nil {
+		projected := snapshot.SupplyForecast.ProjectedSchedulableAtLead
+		if useWindowMinimum && snapshot.SupplyForecast.MinimumSchedulableWithinLead != nil {
+			projected = snapshot.SupplyForecast.MinimumSchedulableWithinLead
+		}
+		if projected != nil {
 			projectedAvailable := *projected + max(backlog, 0)
 			if projectedAvailable <= threshold {
 				return projectedAvailable, true
@@ -464,10 +539,13 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 		if projected, ok := customerHubSupplyAt(forecast, now.Add(lead)); ok {
 			forecast.ProjectedSchedulableAtLead = &projected
 		}
+		if minimum, ok := customerHubMinimumSupplyUntil(forecast, now.Add(lead)); ok {
+			forecast.MinimumSchedulableWithinLead = &minimum
+		}
 		snapshot := CustomerHubCapacitySnapshot{
 			Available: forecast.AvailableNow, CurrentAvailable: &forecast.AvailableNow, SupplyForecast: forecast,
 		}
-		available, forecastTriggered = customerHubForecastDecision(snapshot, queued, threshold)
+		available, forecastTriggered = customerHubForecastDecision(snapshot, queued, threshold, settings.ProjectedInterruptionEnabled)
 		forecast.EffectiveAvailable = &available
 	}
 	scheduleCatchup := settings.ReplenishOnSchedule && settings.ScheduleRemaining > 0

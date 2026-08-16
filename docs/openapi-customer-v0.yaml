@@ -2366,6 +2366,28 @@ components:
         projected_schedulable_at_lead:
           type: integer
           minimum: 0
+        minimum_schedulable_within_lead:
+          type: integer
+          minimum: 0
+          description: Lowest normal schedulable account count at any point before the configured lead.
+        quota_state:
+          type: string
+          enum: [unavailable, partial, ready]
+        quota_accounts_observed:
+          type: integer
+          minimum: 0
+        quota_accounts_blocked:
+          type: integer
+          minimum: 0
+        quota_accounts_predicted:
+          type: integer
+          minimum: 0
+        quota_accounts_unknown:
+          type: integer
+          minimum: 0
+        quota_next_exhaustion_at:
+          type: string
+          format: date-time
         depletion_at:
           type: string
           format: date-time

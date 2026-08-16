@@ -184,7 +184,7 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 			return result, nil
 		}
 		decisionAvailable, hubForecastTriggered := customerHubForecastDecision(
-			snapshot, pushBacklog, customerHubForecastThreshold(settings),
+			snapshot, pushBacklog, customerHubForecastThreshold(settings), settings.ProjectedInterruptionEnabled,
 		)
 		forecastTriggered = forecastTriggered || hubForecastTriggered
 		targetAvailable := decisionAvailable
@@ -948,7 +948,7 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 			return false, nil
 		}
 		decisionAvailable, hubForecastTriggered := customerHubForecastDecision(
-			snapshot, pushBacklog, forecastThreshold,
+			snapshot, pushBacklog, forecastThreshold, policy.ProjectedInterruptionEnabled,
 		)
 		forecastTriggered = forecastTriggered || hubForecastTriggered
 		targetAvailable := decisionAvailable

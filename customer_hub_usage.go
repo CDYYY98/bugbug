@@ -26,6 +26,7 @@ type sub2CapacityInventory struct {
 	Total                     int
 	Expiries                  []time.Time
 	NormalExpiryTimes         []time.Time
+	NormalSupplyEvents        []customerHubSupplyEvent
 	NonExpiringNormalAccounts int
 	ExpiredAccounts           int
 	ExpiryOverrideAccounts    int
@@ -38,6 +39,7 @@ type sub2CapacityInventory struct {
 	SupplyHorizonOpenEnded    bool
 	SupplyHorizonUnknown      bool
 	Exact                     bool
+	Quota                     customerHubQuotaSummary
 }
 
 type sub2CapacityPage struct {
@@ -47,6 +49,7 @@ type sub2CapacityPage struct {
 	Pages                     int
 	Expiries                  []time.Time
 	NormalExpiryTimes         []time.Time
+	NormalSupplyEvents        []customerHubSupplyEvent
 	NonExpiringNormalAccounts int
 	ExpiredAccounts           int
 	ExpiryOverrideAccounts    int
@@ -59,6 +62,7 @@ type sub2CapacityPage struct {
 	SupplyHorizonOpenEnded    bool
 	SupplyHorizonUnknown      bool
 	Exact                     bool
+	Quota                     customerHubQuotaSummary
 }
 
 type sub2UsageTrendWirePoint struct {
@@ -128,13 +132,16 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2CapacityWithTrend(ctx context
 	// forecast decisions. Expiry overrides remain visible in the breakdown and
 	// never enter the normal supply curve.
 	exactForecast := inventory.Exact && !inventory.SupplyHorizonUnknown
-	supply := buildCustomerHubSupplyForecast(now, forecastLead, inventory.NormalAvailable, inventory.NormalExpiryTimes, exactForecast)
+	supply := buildCustomerHubSupplyForecastWithEvents(now, forecastLead, inventory.NormalAvailable, inventory.NormalSupplyEvents, exactForecast, inventory.Quota)
 	current := inventory.NormalAvailable
 	note := fmt.Sprintf(
-		"live sub2 monitor_group=%d active_schedulable_unexpired=%d total_active=%d",
+		"live sub2 monitor_group=%d active_schedulable_unexpired=%d total_active=%d quota_observed=%d quota_blocked=%d quota_predicted=%d",
 		adapter.config.MonitorGroupID,
 		current,
 		inventory.Total,
+		inventory.Quota.AccountsObserved,
+		inventory.Quota.AccountsBlocked,
+		inventory.Quota.AccountsPredicted,
 	)
 	if !inventory.Exact {
 		note += " (approximate: schedulable or expiry data is incomplete)"
@@ -154,6 +161,7 @@ func (adapter *CustomerHubHTTPAdapter) snapshotSub2CapacityWithTrend(ctx context
 		SupplyHorizonOpenEnded:    inventory.SupplyHorizonOpenEnded,
 		SupplyHorizonUnknown:      inventory.SupplyHorizonUnknown,
 		NormalExpiryTimes:         inventory.NormalExpiryTimes,
+		NormalSupplyEvents:        inventory.NormalSupplyEvents,
 		NonExpiringNormalAccounts: inventory.NonExpiringNormalAccounts,
 		UsageTrend:                usage,
 		ObservedAt:                now,
@@ -170,7 +178,9 @@ func (adapter *CustomerHubHTTPAdapter) readSub2CapacityInventory(ctx context.Con
 		return sub2CapacityInventory{}, errors.New(errSub2MonitorGroupNotReady)
 	}
 
-	inventory := sub2CapacityInventory{Exact: true, Expiries: []time.Time{}, NormalExpiryTimes: []time.Time{}}
+	inventory := sub2CapacityInventory{
+		Exact: true, Expiries: []time.Time{}, NormalExpiryTimes: []time.Time{}, NormalSupplyEvents: []customerHubSupplyEvent{},
+	}
 	pages := 1
 	for page := 1; page <= pages; page++ {
 		query := url.Values{}
@@ -189,7 +199,12 @@ func (adapter *CustomerHubHTTPAdapter) readSub2CapacityInventory(ctx context.Con
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			return sub2CapacityInventory{}, fmt.Errorf("hub capacity http_%d", response.StatusCode)
 		}
-		parsed, err := parseSub2CapacityInventoryPage(body, now)
+		parsed, err := parseSub2CapacityInventoryPageWithQuota(
+			body,
+			now,
+			customerHubQuotaCacheHubID(adapter.config),
+			sharedCustomerHubQuotaCache,
+		)
 		if err != nil {
 			return sub2CapacityInventory{}, err
 		}
@@ -207,6 +222,7 @@ func (adapter *CustomerHubHTTPAdapter) readSub2CapacityInventory(ctx context.Con
 		inventory.NormalAvailable += parsed.NormalAvailable
 		inventory.Expiries = append(inventory.Expiries, parsed.Expiries...)
 		inventory.NormalExpiryTimes = append(inventory.NormalExpiryTimes, parsed.NormalExpiryTimes...)
+		inventory.NormalSupplyEvents = append(inventory.NormalSupplyEvents, parsed.NormalSupplyEvents...)
 		inventory.NonExpiringNormalAccounts += parsed.NonExpiringNormalAccounts
 		inventory.ExpiredAccounts += parsed.ExpiredAccounts
 		inventory.ExpiryOverrideAccounts += parsed.ExpiryOverrideAccounts
@@ -216,6 +232,7 @@ func (adapter *CustomerHubHTTPAdapter) readSub2CapacityInventory(ctx context.Con
 		inventory.ExpiringWithin24Hours += parsed.ExpiringWithin24Hours
 		inventory.SupplyHorizonOpenEnded = inventory.SupplyHorizonOpenEnded || parsed.SupplyHorizonOpenEnded
 		inventory.SupplyHorizonUnknown = inventory.SupplyHorizonUnknown || parsed.SupplyHorizonUnknown
+		mergeCustomerHubQuotaSummary(&inventory.Quota, parsed.Quota)
 		if parsed.NextExpiryAt != nil && (inventory.NextExpiryAt == nil || parsed.NextExpiryAt.Before(*inventory.NextExpiryAt)) {
 			value := parsed.NextExpiryAt.UTC()
 			inventory.NextExpiryAt = &value
@@ -230,6 +247,11 @@ func (adapter *CustomerHubHTTPAdapter) readSub2CapacityInventory(ctx context.Con
 }
 
 func parseSub2CapacityInventoryPage(body []byte, now time.Time) (sub2CapacityPage, error) {
+	return parseSub2CapacityInventoryPageWithQuota(body, now, "", nil)
+}
+
+func parseSub2CapacityInventoryPageWithQuota(body []byte, now time.Time, hubID string, quotaCache *customerHubQuotaCache) (sub2CapacityPage, error) {
+	now = now.UTC()
 	var decoded map[string]any
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		return sub2CapacityPage{}, fmt.Errorf("decode sub2 capacity response: %w", err)
@@ -300,34 +322,28 @@ func parseSub2CapacityInventoryPage(body []byte, now time.Time) (sub2CapacityPag
 			parsed.SupplyHorizonUnknown = true
 			continue
 		}
-		if expiresRaw == nil {
-			// An explicit null is a valid open-ended account. It contributes to
-			// the current normal count but cannot produce a finite depletion ETA.
-			parsed.Current++
-			parsed.NormalAvailable++
-			parsed.SupplyHorizonOpenEnded = true
-			parsed.NonExpiringNormalAccounts++
-			continue
+		var expiresAt *time.Time
+		if expiresRaw != nil {
+			expiresAt = hubExpiryTime(expiresRaw)
+			if expiresAt == nil {
+				parsed.Exact = false
+				parsed.UnknownExpiryAccounts++
+				parsed.SupplyHorizonUnknown = true
+				continue
+			}
+			autoPause, autoPauseKnown := boolFromAny(item["auto_pause_on_expired"])
+			if !autoPauseKnown {
+				// Sub2 defaults this control to true. The health endpoint historically
+				// omitted the field, so use the documented default without degrading
+				// an otherwise complete account page.
+				autoPause = true
+			}
+			if !expiresAt.After(now) && autoPause {
+				parsed.ExpiredAccounts++
+				continue
+			}
 		}
-		expiresAt := hubExpiryTime(expiresRaw)
-		if expiresAt == nil {
-			parsed.Exact = false
-			parsed.UnknownExpiryAccounts++
-			parsed.SupplyHorizonUnknown = true
-			continue
-		}
-		autoPause, autoPauseKnown := boolFromAny(item["auto_pause_on_expired"])
-		if !autoPauseKnown {
-			// Sub2 defaults this control to true. The health endpoint historically
-			// omitted the field, so use the documented default without degrading
-			// an otherwise complete account page.
-			autoPause = true
-		}
-		if !expiresAt.After(now) && autoPause {
-			parsed.ExpiredAccounts++
-			continue
-		}
-		if !expiresAt.After(now) {
+		if expiresAt != nil && !expiresAt.After(now) {
 			// The Hub can be configured to keep an expired account schedulable.
 			// Preserve its native count, but exclude it from the normal supply
 			// curve and make the horizon explicitly unknown.
@@ -336,20 +352,40 @@ func parseSub2CapacityInventoryPage(body []byte, now time.Time) (sub2CapacityPag
 			parsed.SupplyHorizonUnknown = true
 			continue
 		}
+
 		parsed.Current++
-		parsed.NormalAvailable++
-		parsed.Expiries = append(parsed.Expiries, expiresAt.UTC())
-		parsed.NormalExpiryTimes = append(parsed.NormalExpiryTimes, expiresAt.UTC())
-		if expiresAt.Before(now.Add(24*time.Hour)) || expiresAt.Equal(now.Add(24*time.Hour)) {
-			parsed.ExpiringWithin24Hours++
+		quotaAssessment := quotaCache.assess(parseCustomerHubQuotaObservation(item, hubID), now)
+		quotaAssessment = limitCustomerHubQuotaAssessmentToExpiry(quotaAssessment, expiresAt)
+		parsed.Quota.add(quotaAssessment)
+		initialAvailable, supplyEvents := buildCustomerHubQuotaAccountSupplyEvents(now, expiresAt, quotaAssessment)
+		parsed.NormalSupplyEvents = append(parsed.NormalSupplyEvents, supplyEvents...)
+		if !initialAvailable {
+			// Keep this local to the forecast. Do not PATCH schedulable or
+			// rate_limit_reset_at in Sub2: the Hub owns those state transitions.
+			parsed.TemporarilyUnavailable++
+		} else {
+			parsed.NormalAvailable++
 		}
-		if parsed.NextExpiryAt == nil || expiresAt.Before(*parsed.NextExpiryAt) {
-			value := expiresAt.UTC()
-			parsed.NextExpiryAt = &value
-		}
-		if parsed.SupplyUntilAt == nil || expiresAt.After(*parsed.SupplyUntilAt) {
-			value := expiresAt.UTC()
-			parsed.SupplyUntilAt = &value
+		if expiresAt != nil {
+			expiry := expiresAt.UTC()
+			parsed.Expiries = append(parsed.Expiries, expiry)
+			parsed.NormalExpiryTimes = append(parsed.NormalExpiryTimes, expiry)
+			if expiresAt.Before(now.Add(24*time.Hour)) || expiresAt.Equal(now.Add(24*time.Hour)) {
+				parsed.ExpiringWithin24Hours++
+			}
+			if parsed.NextExpiryAt == nil || expiresAt.Before(*parsed.NextExpiryAt) {
+				value := expiresAt.UTC()
+				parsed.NextExpiryAt = &value
+			}
+			if parsed.SupplyUntilAt == nil || expiresAt.After(*parsed.SupplyUntilAt) {
+				value := expiresAt.UTC()
+				parsed.SupplyUntilAt = &value
+			}
+		} else {
+			parsed.SupplyHorizonOpenEnded = true
+			if initialAvailable {
+				parsed.NonExpiringNormalAccounts++
+			}
 		}
 	}
 	return parsed, nil

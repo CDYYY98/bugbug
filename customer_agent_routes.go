@@ -10,6 +10,8 @@ func registerAgentRoutes(server *Server, publicMux, adminMux *http.ServeMux) {
 	publicMux.HandleFunc("POST /api/customer/agent/children", server.customerAgentChildren)
 	publicMux.HandleFunc("POST /api/customer/agent/topup", server.customerAgentTopup)
 	publicMux.HandleFunc("POST /api/customer/agent/topup/preview", server.customerAgentTopupPreview)
+	publicMux.HandleFunc("POST /api/customer/agent/deduct", server.customerAgentDeduct)
+	publicMux.HandleFunc("POST /api/customer/agent/deduct/preview", server.customerAgentDeductPreview)
 	publicMux.HandleFunc("POST /api/customer/agent/rate", server.customerAgentRateLegacy)
 	publicMux.HandleFunc("POST /api/customer/agent/rate/preview", server.customerAgentRatePreview)
 	publicMux.HandleFunc("POST /api/customer/agent/rate/commit", server.customerAgentRateCommit)

@@ -110,6 +110,16 @@ func loadPayerAgentFlags(ctx context.Context, querier agentRowQuerier, organizat
 	return uid, siteAdmin, allowCross, err
 }
 
+func authorizeAgentDeduct(actorOrgID string, target agentOrgRow) error {
+	if target.ID == actorOrgID {
+		return ErrAgentSelfTopup
+	}
+	if !target.ParentID.Valid || target.ParentID.String != actorOrgID {
+		return ErrAgentNotDirectChild
+	}
+	return nil
+}
+
 func authorizeAgentTopup(payerOrgID string, payerSiteAdmin, payerAllowCross bool, target agentOrgRow, raw string) (cross bool, err error) {
 	if target.ID == payerOrgID {
 		return false, ErrAgentSelfTopup

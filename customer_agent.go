@@ -14,31 +14,33 @@ import (
 )
 
 var (
-	ErrAgentInviteRequired        = errors.New("invite code is required")
-	ErrAgentInviteInvalid         = errors.New("invite code is invalid")
-	ErrAgentInviteRateUnset       = errors.New("invite default rate is not set")
-	ErrAgentRateInvalid           = errors.New("agent rate is invalid")
-	ErrAgentNotDirectChild        = errors.New("target is not a direct child organization")
-	ErrAgentInsufficientBalance   = errors.New("insufficient available balance")
-	ErrAgentForbidden             = errors.New("agent operation forbidden")
-	ErrAgentDisabled              = errors.New("agent system is disabled")
-	ErrAgentSelfTopup             = errors.New("cannot top up self")
-	ErrAgentIdempotencyConflict   = errors.New("agent topup idempotency conflict")
-	ErrAgentNotTopAgent           = errors.New("only top agents may redeem platform codes")
-	ErrAgentTierInvalid           = errors.New("rate tier is invalid")
-	ErrAgentRateResidualHold      = errors.New("rate decrease blocked by residual wallet hold")
-	ErrAgentRateUnusedCDK         = errors.New("rate decrease blocked by unused self-issued CDK")
-	ErrAgentRateCooldown          = errors.New("rate change is cooling down")
-	ErrAgentExpectedStateConflict = errors.New("agent rate expected state conflict")
-	ErrAgentTopupExpectedRequired = errors.New("agent topup expected debit is required")
-	ErrAgentTopupExpectedConflict = errors.New("agent topup expected debit conflict")
-	ErrAgentCDKRateInversion      = errors.New("agent CDK is missing issuer rate snapshot")
-	ErrAgentCDKCreditTooSmall     = errors.New("agent CDK credit is less than one fen after rate conversion")
-	ErrAgentCrossTopupForbidden   = errors.New("cross-account topup is not allowed")
-	ErrAgentSiteAdminRequired     = errors.New("site admin permission required")
-	ErrAgentReparentInvalid       = errors.New("agent reparent is invalid")
-	ErrAgentListQueryInvalid      = errors.New("agent list query is invalid")
-	ErrAgentContactInvalid        = errors.New("agent contact info is invalid")
+	ErrAgentInviteRequired         = errors.New("invite code is required")
+	ErrAgentInviteInvalid          = errors.New("invite code is invalid")
+	ErrAgentInviteRateUnset        = errors.New("invite default rate is not set")
+	ErrAgentRateInvalid            = errors.New("agent rate is invalid")
+	ErrAgentNotDirectChild         = errors.New("target is not a direct child organization")
+	ErrAgentInsufficientBalance    = errors.New("insufficient available balance")
+	ErrAgentForbidden              = errors.New("agent operation forbidden")
+	ErrAgentDisabled               = errors.New("agent system is disabled")
+	ErrAgentSelfTopup              = errors.New("cannot top up self")
+	ErrAgentIdempotencyConflict    = errors.New("agent topup idempotency conflict")
+	ErrAgentNotTopAgent            = errors.New("only top agents may redeem platform codes")
+	ErrAgentTierInvalid            = errors.New("rate tier is invalid")
+	ErrAgentRateResidualHold       = errors.New("rate decrease blocked by residual wallet hold")
+	ErrAgentRateUnusedCDK          = errors.New("rate decrease blocked by unused self-issued CDK")
+	ErrAgentRateCooldown           = errors.New("rate change is cooling down")
+	ErrAgentExpectedStateConflict  = errors.New("agent rate expected state conflict")
+	ErrAgentTopupExpectedRequired  = errors.New("agent topup expected debit is required")
+	ErrAgentTopupExpectedConflict  = errors.New("agent topup expected debit conflict")
+	ErrAgentDeductExpectedRequired = errors.New("agent deduct expected refund is required")
+	ErrAgentDeductExpectedConflict = errors.New("agent deduct expected refund conflict")
+	ErrAgentCDKRateInversion       = errors.New("agent CDK is missing issuer rate snapshot")
+	ErrAgentCDKCreditTooSmall      = errors.New("agent CDK credit is less than one fen after rate conversion")
+	ErrAgentCrossTopupForbidden    = errors.New("cross-account topup is not allowed")
+	ErrAgentSiteAdminRequired      = errors.New("site admin permission required")
+	ErrAgentReparentInvalid        = errors.New("agent reparent is invalid")
+	ErrAgentListQueryInvalid       = errors.New("agent list query is invalid")
+	ErrAgentContactInvalid         = errors.New("agent contact info is invalid")
 )
 
 const maxAgentContactInfoRunes = 2000
@@ -131,6 +133,29 @@ type AgentTopupPreview struct {
 	ChildRate               float64 `json:"child_rate"`
 	EstimatedSpreadFen      int64   `json:"estimated_spread_fen"`
 	Cross                   bool    `json:"cross"`
+}
+
+type AgentDeductPreview struct {
+	ChildOrganizationPublic string  `json:"child_organization_id"`
+	Uid                     int64   `json:"uid"`
+	Account                 string  `json:"account"`
+	DeductFen               int64   `json:"deduct_fen"`
+	RefundFen               int64   `json:"refund_fen"`
+	ParentRate              float64 `json:"parent_rate"`
+	ChildRate               float64 `json:"child_rate"`
+	EstimatedSpreadFen      int64   `json:"estimated_spread_fen"`
+	ChildAvailableFen       int64   `json:"child_available_fen"`
+	ParentAvailableFen      int64   `json:"parent_available_fen"`
+}
+
+type AgentDeductResult struct {
+	ChildOrganizationPublic string `json:"child_organization_id"`
+	Uid                     int64  `json:"uid"`
+	Account                 string `json:"account"`
+	DeductFen               int64  `json:"deduct_fen"`
+	RefundFen               int64  `json:"refund_fen"`
+	ParentAvailableFen      int64  `json:"parent_available_fen"`
+	ChildAvailableFen       int64  `json:"child_available_fen"`
 }
 
 type AgentRateChangePreview struct {

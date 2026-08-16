@@ -61,3 +61,26 @@ func TestAuthorizeAgentTopupMatrix(t *testing.T) {
 		t.Fatalf("R-KHCZ-03 self topup want self, got %v", err)
 	}
 }
+
+func TestAuthorizeAgentDeductMatrix(t *testing.T) {
+	payer := "org-payer"
+	direct := agentOrgRow{
+		ID:       "org-child",
+		ParentID: sql.NullString{String: payer, Valid: true},
+		UID:      1002,
+	}
+	stranger := agentOrgRow{
+		ID:       "org-other",
+		ParentID: sql.NullString{String: "org-else", Valid: true},
+		UID:      1003,
+	}
+	if err := authorizeAgentDeduct(payer, direct); err != nil {
+		t.Fatalf("R-DEDUCT-07 direct want nil, got %v", err)
+	}
+	if err := authorizeAgentDeduct(payer, stranger); err != ErrAgentNotDirectChild {
+		t.Fatalf("R-DEDUCT-07 non-direct want not-direct, got %v", err)
+	}
+	if err := authorizeAgentDeduct(payer, agentOrgRow{ID: payer, UID: 1004}); err != ErrAgentSelfTopup {
+		t.Fatalf("R-DEDUCT-06 self want self, got %v", err)
+	}
+}

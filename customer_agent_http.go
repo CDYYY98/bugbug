@@ -248,6 +248,78 @@ func (s *Server) customerAgentCDKBatches(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, map[string]any{"batches": batches}, http.StatusOK)
 }
 
+func (s *Server) customerAgentDeduct(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	body, ok := decodeCustomerJSON[struct {
+		Uid                 *int64 `json:"uid"`
+		ChildOrganizationID string `json:"child_organization_id"`
+		DeductFen           int64  `json:"deduct_fen"`
+		ExpectedRefundFen   *int64 `json:"expected_refund_fen"`
+		Reason              string `json:"reason"`
+		IdempotencyKey      string `json:"idempotency_key"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if body.IdempotencyKey == "" {
+		body.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	result, err := s.customers.AgentDeductWithExpectedRefund(r.Context(), principal, agentTargetKey(body.Uid, body.ChildOrganizationID), body.DeductFen, body.ExpectedRefundFen, body.Reason, body.IdempotencyKey, time.Now())
+	switch {
+	case errors.Is(err, ErrAgentNotDirectChild), errors.Is(err, ErrAgentSelfTopup), errors.Is(err, ErrAgentForbidden):
+		writeError(w, errors.New("只能扣除直属下级余额"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentInsufficientBalance):
+		writeError(w, errors.New("下级可用余额不足"), http.StatusPaymentRequired)
+	case errors.Is(err, ErrAgentIdempotencyConflict):
+		writeError(w, errors.New("幂等键已用于不同扣除请求"), http.StatusConflict)
+	case errors.Is(err, ErrAgentDeductExpectedRequired):
+		writeFieldError(w, errors.New("必须先预览并提交预期返还金额"), http.StatusBadRequest, "deduct_expected_refund_required", "expected_refund_fen")
+	case errors.Is(err, ErrAgentDeductExpectedConflict):
+		writeError(w, errors.New("扣除预期返还已变化，请重新预览"), http.StatusConflict)
+	case errors.Is(err, ErrAgentRateInvalid):
+		writeError(w, errors.New("扣除参数无效"), http.StatusBadRequest)
+	case err != nil:
+		writeError(w, errors.New("扣除失败"), http.StatusBadRequest)
+	default:
+		writeJSON(w, result, http.StatusOK)
+	}
+}
+
+func (s *Server) customerAgentDeductPreview(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	body, ok := decodeCustomerJSON[struct {
+		Uid                 *int64 `json:"uid"`
+		ChildOrganizationID string `json:"child_organization_id"`
+		DeductFen           int64  `json:"deduct_fen"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	preview, err := s.customers.PreviewAgentDeduct(r.Context(), principal, agentTargetKey(body.Uid, body.ChildOrganizationID), body.DeductFen)
+	switch {
+	case errors.Is(err, ErrAgentNotDirectChild), errors.Is(err, ErrAgentSelfTopup), errors.Is(err, ErrAgentForbidden):
+		writeError(w, errors.New("只能扣除直属下级余额"), http.StatusForbidden)
+	case errors.Is(err, ErrAgentRateInvalid):
+		writeError(w, errors.New("扣除参数无效"), http.StatusBadRequest)
+	case err != nil:
+		writeError(w, errors.New("无法预览扣除"), http.StatusBadRequest)
+	default:
+		writeJSON(w, preview, http.StatusOK)
+	}
+}
+
 func (s *Server) customerAgentTopupPreview(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAgentEnabled(w) {
 		return

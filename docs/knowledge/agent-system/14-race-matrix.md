@@ -60,6 +60,20 @@
 | R-REPARENT-01 | 站长按 uid 改上级 | 查环 + 不倒挂 |
 | R-SITEADMIN-01 | 非站长授跨户权 | 拒绝 |
 
+## R-DEDUCT
+
+| ID | 场景 | 期望 |
+|----|------|------|
+| R-DEDUCT-01 | 公式 | refund=halfUp(D*rp/rc)；child −D |
+| R-DEDUCT-02 | available < D | 拒绝 |
+| R-DEDUCT-03 | posted 足但 hold 占满 | 拒绝 |
+| R-DEDUCT-04 | 并发打干 | 至多一成功；不负 |
+| R-DEDUCT-06 | 自扣 | 拒绝 |
+| R-DEDUCT-07 | 非直属（含跨户权） | 拒绝 |
+| R-DEDUCT-08 | 购买力 | \|refund/rp − D/rc\|≤ε |
+| R-DEDUCT-09 | Idempotency-Key | 不重复入账 |
+| R-DEDUCT-10 | preview 后子级费率变化或提交缺少 expected refund | 409/400；双方余额和 ledger 均不变 |
+
 ## R-PRICE
 
 | ID | 场景 | 期望 |
@@ -100,10 +114,10 @@
 |----|------|
 | R-AUTH-01 | 二级兑平台码 API → 4xx |
 | R-AUTH-02 | 二级无平台自助加款 |
-| R-AUTH-03 | 列表：站长全站 / 代理整条下线；改价与重置密码仍仅直属 |
+| R-AUTH-03 | 列表：站长全站 / 代理整条下线；改价、重置密码与余额扣除仍仅直属 |
 | R-AUTH-04 | 种子码轮换；已顶级保留 |
 
 ## 合并门禁
 
-- Phase2：L0+L1 全绿；R-TOPUP-04/10 L2 在 staging/CI（有库时）绿
+- Phase2：L0+L1 全绿；R-TOPUP-04/10、R-DEDUCT-04/10 L2 在 staging/CI（有库时）绿
 - Phase4：R-CDK-01/05/09 L2 绿

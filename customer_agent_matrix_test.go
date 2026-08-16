@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -242,6 +243,33 @@ func TestAgent_R_TOPUP_equalRatesDebitEqualsCredit(t *testing.T) {
 	}
 }
 
+func TestAgent_R_DEDUCT_01_refundMirrorsTopup(t *testing.T) {
+	cases := []struct {
+		name          string
+		amount        int64
+		parent, child float64
+		wantRefund    int64
+	}{
+		{"strict-ladder-example", 12000, 1.0, 1.2, 10000},
+		{"wider-spread", 1400, 1.0, 1.4, 1000},
+		{"equal-rate", 10000, 1.4, 1.4, 10000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := agentDeductRefundFen(tc.amount, tc.parent, tc.child)
+			if got != tc.wantRefund {
+				t.Fatalf("R-DEDUCT-01 refund=%d want %d", got, tc.wantRefund)
+			}
+			if got != agentTopupDebitFen(tc.amount, tc.parent, tc.child) {
+				t.Fatal("deduct refund must reuse topup debit map")
+			}
+			if delta := purchasingPowerDeltaMicros(got, tc.parent, tc.amount, tc.child); delta > 1 {
+				t.Fatalf("R-DEDUCT-08 purchasing power delta=%d", delta)
+			}
+		})
+	}
+}
+
 func TestAgent_R_CDK_redeemConvertsPurchasingPower(t *testing.T) {
 	cases := []struct {
 		face      int64
@@ -331,6 +359,19 @@ func TestAgent_R_AUTH_listDirectOnlyContract(t *testing.T) {
 func TestAgent_R_TOPUP_09_idempotencySentinel(t *testing.T) {
 	if ErrAgentIdempotencyConflict == nil {
 		t.Fatal("R-TOPUP-09")
+	}
+}
+
+func TestAgent_R_DEDUCT_sentinels(t *testing.T) {
+	if ErrAgentDeductExpectedRequired == nil || ErrAgentDeductExpectedConflict == nil {
+		t.Fatal("R-DEDUCT-10 sentinels")
+	}
+	if _, err := normalizeAgentDeductReason(strings.Repeat("废", 201)); err != ErrAgentRateInvalid {
+		t.Fatalf("reason over 200 runes error=%v", err)
+	}
+	got, err := normalizeAgentDeductReason("  废码追款\n ")
+	if err != nil || got != "废码追款" {
+		t.Fatalf("reason normalize=%q err=%v", got, err)
 	}
 }
 

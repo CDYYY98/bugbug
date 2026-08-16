@@ -28,6 +28,26 @@ debit_fen = halfUp(M * parent.rate / child.rate)
 
 购买力：`debit/payer.rate ≈ M/target.rate`（允许 1 fen ε）。跨户不走路经，1001 不抽成。
 
+## 余额扣除（充值镜像）
+
+输入：`deduct_fen = D`（下级可用余额实扣）。
+
+```
+refund_fen = halfUp(D * parent.rate / child.rate)
+```
+
+同一事务：
+
+1. `FOR UPDATE` 双方钱包（按 org id 排序锁）
+2. **仅直属**；跨户权 / 站长看孙级都不能扣
+3. `available(child) >= D`
+4. child `posted -= D`，ledger `agent_deduct_debit`（amount 负）
+5. parent `posted += refund`，ledger `agent_deduct_credit`（amount 正）
+6. note 带 uid、parent_uid、deduct/refund、可选 reason；幂等键 `(操作组织, key)`
+7. commit 必须带 `expected_refund_fen`
+
+购买力：`refund/parent.rate ≈ D/child.rate`（允许 1 fen ε）。同额充再扣应回到原 posted（舍入 ε 内）。总充值列不回冲。
+
 ## 手动开户
 
 1. 创建 child org/user/wallet（rate 选自档）

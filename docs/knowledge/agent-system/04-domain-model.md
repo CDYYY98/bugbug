@@ -45,9 +45,9 @@ active 公共档必须恰为 `1.0..3.0`、步长 `0.2`。开户所选 rate 必�
 
 ## 账本 kind 扩展
 
-`agent_topup_debit` | `agent_topup_credit` | `agent_open_fee` | `agent_cdk_mint` | `agent_cdk_mint_refund` | `agent_rate_revaluation_burn`（及既有 kinds）。
+`agent_topup_debit` | `agent_topup_credit` | `agent_open_fee` | `agent_cdk_mint` | `agent_cdk_mint_refund` | `agent_rate_revaluation_burn` | `agent_deduct_debit` | `agent_deduct_credit`（及既有 kinds）。
 
-可选：`idempotency_key` 表或 ledger note + 唯一索引防重放。
+可选：`idempotency_key` 表或 ledger note + 唯一索引防重放。扣除用 `agent_deduct_idempotency`，键为 `(操作组织, key)`。
 
 ## 订单快照
 

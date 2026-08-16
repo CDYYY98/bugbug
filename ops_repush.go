@@ -45,7 +45,7 @@ func runOpsCPAProbe(ctx context.Context, repository *CustomerRepository, hubPubl
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(config.BaseURL, "/")+"/v0/management/auth-files?limit=1", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(config.BaseURL, "/")+cpaAuthFileByNamePath(cpaAuthFileProbeName), nil)
 	if err != nil {
 		return err
 	}

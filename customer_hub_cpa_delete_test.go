@@ -67,6 +67,9 @@ func TestEnsureCPAAuthFileEnabledStillDisabledIsRetryable(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath:
+			if r.URL.Query().Get("name") != filename {
+				t.Fatalf("name=%q want %q", r.URL.Query().Get("name"), filename)
+			}
 			_, _ = w.Write([]byte(`{"files":[{"name":"` + filename + `","disabled":true}]}`))
 		case r.Method == http.MethodPatch && r.URL.Path == cpaAuthFilesStatusPath:
 			patches++
@@ -231,6 +234,9 @@ func TestEnsureCPAAuthFileEnabledMissingIsUncertain(t *testing.T) {
 	filename := "missing@example.com.ab12cd34.json"
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == cpaAuthFilesPath {
+			if r.URL.Query().Get("name") != filename {
+				t.Fatalf("name=%q want %q", r.URL.Query().Get("name"), filename)
+			}
 			_, _ = w.Write([]byte(`{"files":[]}`))
 			return
 		}
@@ -333,11 +339,13 @@ func TestUniqueCPAAuthFileNames(t *testing.T) {
 
 func TestRememberCPAAuthFileClearsDisabledCache(t *testing.T) {
 	adapter := &CustomerHubHTTPAdapter{
-		authNames:    map[string]struct{}{},
-		authDisabled: map[string]bool{"seat.ab12cd34.json": true},
+		authNames: map[string]struct{}{},
+		authLookups: map[string]cpaAuthFileLookup{
+			"seat.ab12cd34.json": {present: true, disabled: true},
+		},
 	}
 	adapter.rememberCPAAuthFile("seat.ab12cd34.json")
-	if adapter.authDisabled["seat.ab12cd34.json"] {
+	if adapter.authLookups["seat.ab12cd34.json"].disabled {
 		t.Fatal("remembered import must not stay cached disabled")
 	}
 }

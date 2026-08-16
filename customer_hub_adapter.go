@@ -28,9 +28,15 @@ const (
 	sub2UsageOverviewPath     = "/api/v1/admin/ops/dashboard/overview"
 	cpaAuthFilesPath          = "/v0/management/auth-files"
 	cpaAuthFilesStatusPath    = "/v0/management/auth-files/status"
+	cpaAuthFileProbeName      = "__codexflow_probe__.json"
 	cpaAuthNamesCacheTTL      = 15 * time.Second
 	customerHubBodyLimit      = int64(8 << 20)
+	// A named GET must stay tiny. A 1MiB unfiltered list is the hang we are
+	// avoiding; treat oversized bodies as "filter ignored" instead of buffering.
+	cpaAuthFileByNameBodyLimit = int64(64 << 10)
 )
+
+var errCPAAuthNameFilterIgnored = errors.New("cpa auth-files name filter ignored")
 
 const customerHubUsageWindow = time.Hour
 
@@ -187,28 +193,26 @@ type CustomerHubHTTPAdapter struct {
 	monitorGroup          CustomerHubGroup
 	monitorGroupErr       error
 
-	// Short-lived CPA auth-files list cache. AuthFilePresent used to GET the
-	// full management list per name; during multi-hundred reconcile/import that
-	// storms CPA and cancels the AR worker ctx (uncertain latch amplifier).
+	// Per-name CPA auth-file lookups. Never cache or fetch the full management
+	// list: that path hangs once a warehouse has ~1000 files with recent_requests.
 	authNamesMu        sync.Mutex
 	authNames          map[string]struct{}
-	authDisabled       map[string]bool
+	authLookups        map[string]cpaAuthFileLookup
+	authLookupInflight map[string]*cpaAuthNameFlight
 	authDeadShort      map[string]struct{}
-	authNamesFetchedAt time.Time
-	authNamesInflight  *cpaAuthNamesFlight
 }
 
-type cpaAuthNamesFlight struct {
-	done      chan struct{}
-	names     map[string]struct{}
-	disabled  map[string]bool
-	deadShort map[string]struct{}
-	err       error
+type cpaAuthFileLookup struct {
+	present   bool
+	disabled  bool
+	fetchedAt time.Time
 }
 
-type cpaWorkspaceDisabledStat struct {
-	Total    int
-	Disabled int
+type cpaAuthNameFlight struct {
+	done     chan struct{}
+	present  bool
+	disabled bool
+	err      error
 }
 
 func NewCustomerHubHTTPAdapter(config CustomerHubAdapterConfig, client *http.Client) (*CustomerHubHTTPAdapter, error) {
@@ -291,11 +295,33 @@ func (adapter *CustomerHubHTTPAdapter) Probe(ctx context.Context) (CustomerHubPr
 	if adapter == nil {
 		return CustomerHubProbeResult{}, errors.New("hub adapter is nil")
 	}
-	probePath := sub2HealthPath + "?limit=1"
 	if adapter.config.HubType == "cpa" {
-		probePath = cpaAuthFilesPath
+		response, body, err := adapter.doCPAAuthFileNameGET(ctx, cpaAuthFileProbeName)
+		if err != nil {
+			if errors.Is(err, errCPAAuthNameFilterIgnored) {
+				return CustomerHubProbeResult{OK: false, Status: "uncertain", Note: err.Error()}, nil
+			}
+			return CustomerHubProbeResult{}, err
+		}
+		ok := response.StatusCode >= 200 && response.StatusCode < 300
+		status := "valid_live"
+		note := trimHubBody(body, response.Status)
+		if !ok {
+			status, note = classifyHubManagementFailure(response.StatusCode, note)
+			return CustomerHubProbeResult{StatusCode: response.StatusCode, OK: ok, Status: status, Note: note}, nil
+		}
+		if _, _, parseErr := parseCPAAuthFileByName(body, cpaAuthFileProbeName); parseErr != nil {
+			return CustomerHubProbeResult{
+				StatusCode: response.StatusCode, OK: false, Status: "uncertain",
+				Note: parseErr.Error(),
+			}, nil
+		}
+		return CustomerHubProbeResult{
+			StatusCode: response.StatusCode, OK: true, Status: "valid_live",
+			Note: "cpa management name lookup ok",
+		}, nil
 	}
-	request, err := adapter.newJSONRequest(ctx, http.MethodGet, probePath, nil)
+	request, err := adapter.newJSONRequest(ctx, http.MethodGet, sub2HealthPath+"?limit=1", nil)
 	if err != nil {
 		return CustomerHubProbeResult{}, err
 	}
@@ -308,6 +334,7 @@ func (adapter *CustomerHubHTTPAdapter) Probe(ctx context.Context) (CustomerHubPr
 	note := trimHubBody(body, response.Status)
 	if !ok {
 		status, note = classifyHubManagementFailure(response.StatusCode, note)
+		return CustomerHubProbeResult{StatusCode: response.StatusCode, OK: ok, Status: status, Note: note}, nil
 	}
 	return CustomerHubProbeResult{StatusCode: response.StatusCode, OK: ok, Status: status, Note: note}, nil
 }
@@ -335,36 +362,21 @@ func (adapter *CustomerHubHTTPAdapter) SnapshotCapacity(ctx context.Context, now
 		}
 		return adapter.snapshotSub2Capacity(ctx, now, forecastLead)
 	}
-	pathname := cpaAuthFilesPath
-	request, err := adapter.newJSONRequest(ctx, http.MethodGet, pathname, nil)
-	if err != nil {
-		return CustomerHubCapacitySnapshot{}, err
-	}
-	response, body, err := adapter.do(request)
-	if err != nil {
-		return CustomerHubCapacitySnapshot{}, err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return CustomerHubCapacitySnapshot{}, fmt.Errorf("hub capacity http_%d", response.StatusCode)
-	}
-	available, ok := extractExplicitHubTotal(body)
-	if !ok && adapter.config.HubType == "cpa" {
-		available, ok = extractCompleteCPAFileCount(body)
-	}
-	if !ok || available < 0 {
-		return CustomerHubCapacitySnapshot{}, errors.New("hub capacity response did not include an explicit total")
-	}
+	return cpaUnsampledCapacitySnapshot(now), nil
+}
+
+func cpaUnsampledCapacitySnapshot(now time.Time) CustomerHubCapacitySnapshot {
+	now = now.UTC()
 	return CustomerHubCapacitySnapshot{
-		Available: available, NormalAvailable: available,
-		// CPA exposes a count but no account-expiry contract. Keep its capacity
-		// exact and usable while refusing to invent a continuous-supply horizon.
+		// Do not GET the CPA auth-files list. A nil current count is "not sampled",
+		// distinct from a measured zero, and must not drive watermark purchases.
 		SupplyHorizonUnknown: true,
-		CurrentAvailable:     &available,
-		ObservedAt:           now.UTC(), Status: "available",
-		Note:           fmt.Sprintf("live %s capacity total=%d (expiry forecast unsupported)", adapter.config.HubType, available),
-		UsageTrend:     customerHubUnsupportedUsageTrend(now.UTC(), "cpa_usage_endpoint_unsupported"),
-		SupplyForecast: customerHubUnsupportedSupplyForecast(now.UTC(), "cpa_supply_forecast_unsupported"),
-	}, nil
+		ObservedAt:           now,
+		Status:               "available",
+		Note:                 "cpa capacity is not sampled from the auth-files list",
+		UsageTrend:           customerHubUnsupportedUsageTrend(now, "cpa_usage_endpoint_unsupported"),
+		SupplyForecast:       customerHubUnsupportedSupplyForecast(now, "cpa_supply_forecast_unsupported"),
+	}
 }
 
 // SnapshotConcurrency reads the optional Sub2 operations-concurrency endpoint.
@@ -1343,7 +1355,7 @@ func (adapter *CustomerHubHTTPAdapter) forgetCPAAuthFiles(names []string) {
 	for _, name := range names {
 		name = normalizeCPAAuthFileName(name)
 		delete(adapter.authNames, name)
-		delete(adapter.authDisabled, name)
+		delete(adapter.authLookups, name)
 	}
 }
 
@@ -1401,28 +1413,14 @@ func (adapter *CustomerHubHTTPAdapter) enableCPAAuthFile(ctx context.Context, na
 }
 
 // AuthFilePresent reports whether CPA lists an auth-file with the given name.
-// Uses a short-lived in-adapter list cache so reconcile/import storms do not
-// issue one management GET per seat.
+// Lookups are always GET ?name=; the full management list is never fetched.
 func (adapter *CustomerHubHTTPAdapter) AuthFilePresent(ctx context.Context, name string) (bool, error) {
 	return adapter.authFilePresent(ctx, name, false)
 }
 
-// CPAAuthFileNameSet returns the normalized CPA auth-file name set (cached).
-func (adapter *CustomerHubHTTPAdapter) CPAAuthFileNameSet(ctx context.Context) (map[string]struct{}, error) {
-	return adapter.loadCPAAuthFileNameSet(ctx, false)
-}
-
 func (adapter *CustomerHubHTTPAdapter) authFilePresent(ctx context.Context, name string, forceRefresh bool) (bool, error) {
-	name = normalizeCPAAuthFileName(name)
-	if adapter == nil || name == "" {
-		return false, fmt.Errorf("cpa auth-file name is required")
-	}
-	names, err := adapter.loadCPAAuthFileNameSet(ctx, forceRefresh)
-	if err != nil {
-		return false, err
-	}
-	_, ok := names[name]
-	return ok, nil
+	present, _, err := adapter.lookupCPAAuthFile(ctx, name, forceRefresh)
+	return present, err
 }
 
 func (adapter *CustomerHubHTTPAdapter) rememberCPAAuthFile(name string) {
@@ -1436,146 +1434,144 @@ func (adapter *CustomerHubHTTPAdapter) rememberCPAAuthFile(name string) {
 		adapter.authNames = map[string]struct{}{}
 	}
 	adapter.authNames[name] = struct{}{}
-	if adapter.authDisabled == nil {
-		adapter.authDisabled = map[string]bool{}
+	if adapter.authLookups == nil {
+		adapter.authLookups = map[string]cpaAuthFileLookup{}
 	}
-	adapter.authDisabled[name] = false
-	if adapter.authNamesFetchedAt.IsZero() {
-		adapter.authNamesFetchedAt = time.Now()
-	}
+	adapter.authLookups[name] = cpaAuthFileLookup{present: true, disabled: false, fetchedAt: time.Now()}
 }
 
-func cloneCPAAuthFileIndex(names map[string]struct{}, disabled map[string]bool, deadShort map[string]struct{}) (map[string]struct{}, map[string]bool, map[string]struct{}) {
-	namesCopy := map[string]struct{}{}
-	for name := range names {
-		namesCopy[name] = struct{}{}
-	}
-	disabledCopy := map[string]bool{}
-	for name, value := range disabled {
-		disabledCopy[name] = value
-	}
-	deadShortCopy := map[string]struct{}{}
-	for short := range deadShort {
-		deadShortCopy[short] = struct{}{}
-	}
-	return namesCopy, disabledCopy, deadShortCopy
-}
-
-func (adapter *CustomerHubHTTPAdapter) loadCPAAuthFileNameSet(ctx context.Context, force bool) (map[string]struct{}, error) {
-	names, _, err := adapter.loadCPAAuthFileIndex(ctx, force)
-	return names, err
-}
-
-func (adapter *CustomerHubHTTPAdapter) loadCPAAuthFileIndex(ctx context.Context, force bool) (map[string]struct{}, map[string]bool, error) {
+func (adapter *CustomerHubHTTPAdapter) lookupCPAAuthFile(ctx context.Context, name string, force bool) (present bool, disabled bool, err error) {
+	name = normalizeCPAAuthFileName(name)
 	if adapter == nil {
-		return nil, nil, fmt.Errorf("cpa adapter is nil")
+		return false, false, fmt.Errorf("cpa adapter is nil")
+	}
+	if name == "" {
+		return false, false, fmt.Errorf("cpa auth-file name is required")
 	}
 	for {
 		adapter.authNamesMu.Lock()
 		if force {
-			adapter.authNames = nil
-			adapter.authDisabled = nil
-			adapter.authDeadShort = nil
-			adapter.authNamesFetchedAt = time.Time{}
-		}
-		if adapter.authNames != nil && time.Since(adapter.authNamesFetchedAt) < cpaAuthNamesCacheTTL {
-			names, disabled, _ := cloneCPAAuthFileIndex(adapter.authNames, adapter.authDisabled, adapter.authDeadShort)
+			delete(adapter.authLookups, name)
+		} else if lookup, ok := adapter.authLookups[name]; ok && time.Since(lookup.fetchedAt) < cpaAuthNamesCacheTTL {
 			adapter.authNamesMu.Unlock()
-			return names, disabled, nil
+			return lookup.present, lookup.disabled, nil
 		}
-		if adapter.authNamesInflight != nil {
-			flight := adapter.authNamesInflight
-			adapter.authNamesMu.Unlock()
-			select {
-			case <-ctx.Done():
-				return nil, nil, ctx.Err()
-			case <-flight.done:
-				if force && (flight.err != nil || flight.names == nil) {
-					continue
+		if adapter.authLookupInflight != nil {
+			if flight := adapter.authLookupInflight[name]; flight != nil {
+				adapter.authNamesMu.Unlock()
+				select {
+				case <-ctx.Done():
+					return false, false, ctx.Err()
+				case <-flight.done:
+					if force {
+						// Post-upload verify must not reuse a GET that started
+						// before the file could have landed.
+						continue
+					}
+					return flight.present, flight.disabled, flight.err
 				}
-				return flight.names, flight.disabled, flight.err
 			}
+		} else {
+			adapter.authLookupInflight = map[string]*cpaAuthNameFlight{}
 		}
-		flight := &cpaAuthNamesFlight{done: make(chan struct{})}
-		adapter.authNamesInflight = flight
+		flight := &cpaAuthNameFlight{done: make(chan struct{})}
+		adapter.authLookupInflight[name] = flight
 		adapter.authNamesMu.Unlock()
 
-		names, disabled, deadShort, err := adapter.fetchCPAAuthFileIndex(ctx)
+		present, disabled, err := adapter.fetchCPAAuthFileByName(ctx, name)
 
 		adapter.authNamesMu.Lock()
-		flight.names, flight.disabled, flight.deadShort = cloneCPAAuthFileIndex(names, disabled, deadShort)
-		flight.err = err
+		flight.present, flight.disabled, flight.err = present, disabled, err
 		if err == nil {
-			adapter.authNames = names
-			adapter.authDisabled = disabled
-			adapter.authDeadShort = deadShort
-			adapter.authNamesFetchedAt = time.Now()
+			if adapter.authLookups == nil {
+				adapter.authLookups = map[string]cpaAuthFileLookup{}
+			}
+			adapter.authLookups[name] = cpaAuthFileLookup{present: present, disabled: disabled, fetchedAt: time.Now()}
+			if present {
+				if adapter.authNames == nil {
+					adapter.authNames = map[string]struct{}{}
+				}
+				adapter.authNames[name] = struct{}{}
+			} else {
+				delete(adapter.authNames, name)
+			}
 		}
-		adapter.authNamesInflight = nil
+		delete(adapter.authLookupInflight, name)
 		close(flight.done)
-		outNames, outDisabled, _ := cloneCPAAuthFileIndex(names, disabled, deadShort)
 		adapter.authNamesMu.Unlock()
-		return outNames, outDisabled, err
+		return present, disabled, err
 	}
 }
 
-func (adapter *CustomerHubHTTPAdapter) fetchCPAAuthFileNameSet(ctx context.Context) (map[string]struct{}, error) {
-	names, _, _, err := adapter.fetchCPAAuthFileIndex(ctx)
-	return names, err
+func cpaAuthFileByNamePath(name string) string {
+	return cpaAuthFilesPath + "?name=" + url.QueryEscape(name)
 }
 
-func (adapter *CustomerHubHTTPAdapter) fetchCPAAuthFileIndex(ctx context.Context) (map[string]struct{}, map[string]bool, map[string]struct{}, error) {
-	request, err := adapter.newJSONRequest(ctx, http.MethodGet, cpaAuthFilesPath+"?limit=5000", nil)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	response, body, err := adapter.do(request)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, nil, nil, fmt.Errorf("cpa auth-files list http_%d", response.StatusCode)
-	}
-	names, disabled := cpaAuthFileIndexFromList(body)
-	return names, disabled, cpaDeadWorkspaceShortsFromList(body), nil
-}
-
-func (adapter *CustomerHubHTTPAdapter) cpaAuthFileDisabled(ctx context.Context, name string, force bool) (disabled bool, present bool, err error) {
+func (adapter *CustomerHubHTTPAdapter) doCPAAuthFileNameGET(ctx context.Context, name string) (*http.Response, []byte, error) {
 	name = normalizeCPAAuthFileName(name)
-	if name == "" {
-		return false, false, fmt.Errorf("cpa auth-file name is required")
+	if adapter == nil {
+		return nil, nil, fmt.Errorf("cpa adapter is nil")
 	}
-	_, disabledMap, err := adapter.loadCPAAuthFileIndex(ctx, force)
+	if name == "" {
+		return nil, nil, fmt.Errorf("cpa auth-file name is required")
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, hubGroupsHTTPTimeout())
+	defer cancel()
+	request, err := adapter.newJSONRequest(lookupCtx, http.MethodGet, cpaAuthFileByNamePath(name), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	response, err := adapter.doRaw(request)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer response.Body.Close()
+	body, err := readCustomerHubResponseBody(response, cpaAuthFileByNameBodyLimit)
+	if err != nil {
+		var tooLarge *CustomerHubResponseTooLargeError
+		if errors.As(err, &tooLarge) {
+			return response, nil, errCPAAuthNameFilterIgnored
+		}
+		return response, nil, err
+	}
+	return response, body, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) fetchCPAAuthFileByName(ctx context.Context, name string) (present bool, disabled bool, err error) {
+	response, body, err := adapter.doCPAAuthFileNameGET(ctx, name)
 	if err != nil {
 		return false, false, err
 	}
-	if disabledMap == nil {
-		return false, false, nil
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return false, false, fmt.Errorf("cpa auth-files name http_%d", response.StatusCode)
 	}
-	value, ok := disabledMap[name]
-	return value, ok, nil
+	return parseCPAAuthFileByName(body, name)
 }
 
-// CPAWorkspaceDisabledStats aggregates list entries by filename workspace short id.
-func (adapter *CustomerHubHTTPAdapter) CPAWorkspaceDisabledStats(ctx context.Context, force bool) (map[string]cpaWorkspaceDisabledStat, error) {
-	_, disabledMap, err := adapter.loadCPAAuthFileIndex(ctx, force)
-	if err != nil {
-		return nil, err
+func parseCPAAuthFileByName(body []byte, want string) (present bool, disabled bool, err error) {
+	want = normalizeCPAAuthFileName(want)
+	if want == "" {
+		return false, false, fmt.Errorf("cpa auth-file name is required")
 	}
-	out := map[string]cpaWorkspaceDisabledStat{}
-	for name, disabled := range disabledMap {
-		short := cpaWorkspaceShortFromFilename(name)
-		if short == "" {
-			continue
-		}
-		st := out[short]
-		st.Total++
-		if disabled {
-			st.Disabled++
-		}
-		out[short] = st
+	names, disabledMap := cpaAuthFileIndexFromList(body)
+	if len(names) > 1 {
+		return false, false, errCPAAuthNameFilterIgnored
 	}
-	return out, nil
+	for name := range names {
+		if name != want {
+			return false, false, errCPAAuthNameFilterIgnored
+		}
+	}
+	_, present = names[want]
+	if present {
+		disabled = disabledMap[want]
+	}
+	return present, disabled, nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) cpaAuthFileDisabled(ctx context.Context, name string, force bool) (disabled bool, present bool, err error) {
+	present, disabled, err = adapter.lookupCPAAuthFile(ctx, name, force)
+	return disabled, present, err
 }
 
 func normalizeCPAAuthFileName(name string) string {
@@ -1714,14 +1710,6 @@ func (adapter *CustomerHubHTTPAdapter) cpaWorkspaceDead(workspaceID string) bool
 	_, ok := adapter.authDeadShort[short]
 	adapter.authNamesMu.Unlock()
 	return ok
-}
-
-func (adapter *CustomerHubHTTPAdapter) refreshCPADeadWorkspaces(ctx context.Context) error {
-	if adapter == nil {
-		return nil
-	}
-	_, _, err := adapter.loadCPAAuthFileIndex(ctx, true)
-	return err
 }
 
 func cpaWorkspaceShortFromFilename(name string) string {

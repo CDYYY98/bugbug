@@ -332,10 +332,7 @@ func TestCPASnapshotMarksUsageAndSupplyUnsupported(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 16, 12, 30, 0, 0, time.UTC)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != cpaAuthFilesPath {
-			t.Fatalf("unexpected %s", request.URL.Path)
-		}
-		_, _ = w.Write([]byte(`{"total":2}`))
+		t.Fatalf("unexpected %s %s", request.Method, request.URL.Path)
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
@@ -347,6 +344,9 @@ func TestCPASnapshotMarksUsageAndSupplyUnsupported(t *testing.T) {
 	snapshot, err := adapter.SnapshotCapacity(t.Context(), now, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if snapshot.CurrentAvailable != nil {
+		t.Fatalf("unsampled current=%v", snapshot.CurrentAvailable)
 	}
 	if snapshot.UsageTrend == nil || snapshot.UsageTrend.State != "unsupported" ||
 		snapshot.SupplyForecast == nil || snapshot.SupplyForecast.State != "unsupported" {

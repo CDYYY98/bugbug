@@ -837,12 +837,12 @@ func newPickupHubAdapterWithProxyFallback(
 	client *http.Client,
 	proxyID *int64,
 ) (*CustomerHubHTTPAdapter, CustomerHubAdapterConfig, bool, error) {
-	if proxyID != nil && (!strings.EqualFold(strings.TrimSpace(config.HubType), "sub2api") || *proxyID <= 0) {
-		return nil, config, false, ErrCustomerSub2Proxy
-	}
 	_ = ctx
 	config.Sub2ProxyFallbackFromID = nil
-	if proxyID == nil {
+	// Sub2 proxy IDs are Hub-scoped. CPA (and any non-Sub2 target) must ignore
+	// a leftover auto-replenish proxy snapshot instead of failing closed before
+	// any import is attempted.
+	if proxyID == nil || *proxyID <= 0 || !strings.EqualFold(strings.TrimSpace(config.HubType), "sub2api") {
 		config.Sub2ProxyID = nil
 		adapter, err := NewCustomerHubHTTPAdapter(config, client)
 		if err != nil {

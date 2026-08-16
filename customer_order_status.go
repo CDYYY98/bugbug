@@ -98,6 +98,8 @@ func classifyPickupPushErrorCode(jobState, lastError string, authStatus int) str
 	switch {
 	case strings.Contains(message, "ws_killed") || strings.Contains(message, "payment required"):
 		return "402"
+	case strings.Contains(message, "proxy configuration"):
+		return "config"
 	case strings.Contains(message, "cpa import http_402") || strings.Contains(message, "cpa enable http_402"):
 		return "timeout"
 	case strings.Contains(message, "http_402"):
@@ -123,6 +125,8 @@ func pickupPushErrorLabel(code string) string {
 		return "已跳过"
 	case "401":
 		return "Hub 密钥无效"
+	case "config":
+		return "代理配置无效"
 	case "429", "5xx", "lease_busy", "timeout":
 		return "重试中"
 	default:

@@ -213,6 +213,7 @@ func TestClassifyPickupPushErrorCode_B_UI_02(t *testing.T) {
 		label      string
 	}{
 		{"failed", "hub unauthorized", http.StatusUnauthorized, "401", "Hub 密钥无效"},
+		{"retryable", "customer Sub2 proxy configuration is invalid", 0, "config", "代理配置无效"},
 		{"retryable", "ws_killed:sub2api", 0, "402", "已跳过"},
 		{"retryable", "cpa import http_402", 0, "timeout", "重试中"},
 		{"retryable", "cpa enable http_402", 0, "timeout", "重试中"},

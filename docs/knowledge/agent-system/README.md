@@ -7,7 +7,7 @@
 | 序 | 文档 | 用途 |
 |----|------|------|
 | 0 | [00-overview.md](00-overview.md) | 这台是什么、与 wk / 现有客户台关系 |
-| 1 | [01-decisions-locked.md](01-decisions-locked.md) | 已锁定决策 1A–7 与否决项 |
+| 1 | [01-decisions-locked.md](01-decisions-locked.md) | 已锁定决策 1A–10 与否决项 |
 | 2 | [02-wk-reference.md](02-wk-reference.md) | wk 调研摘要（无密钥） |
 | 3 | [03-bugteam-baseline.md](03-bugteam-baseline.md) | 改造前 org/钱包/计价缺口 |
 | 4 | [04-domain-model.md](04-domain-model.md) | 领域模型与落库字段 |
@@ -22,6 +22,9 @@
 | 13 | [13-acceptance-criteria.md](13-acceptance-criteria.md) | 分期验收出门标准 |
 | 14 | [14-race-matrix.md](14-race-matrix.md) | 竞态矩阵 ID 与测试映射 |
 | 15 | [15-reconcile.sql](15-reconcile.sql) | 账本/树不变式对账 SQL |
+| 16 | [16-http-route-verification.md](16-http-route-verification.md) | HTTP 路由注册与发布验收 |
+
+实施 plan（知识库外）：[代理售后查单](../../agent-aftercare-order-lookup-plan-2026-08-16.md)（决策 10）。
 
 ## 工程入口（实现后）
 

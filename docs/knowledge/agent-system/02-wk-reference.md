@@ -50,6 +50,7 @@ wk 历史例：上级 0.4、下级 0.8、M=100 → 上级扣 50，下级 +100。
 | `adduser` | 选等级开户；可扣开户费+初值费率差 | `OpenAgentChild` |
 | `usergj` | 改费率；`new_money=money/old*new` + 手续费 | API 改价已有；**余额重算可选未启用** |
 | `user_czmm` | **重置下级密码**（固定临时口令） | `POST /api/customer/agent/reset-password` |
+| `orderlist` | 仅站长全站列表 + 按 oid 搜 | 决策 10 代理售后查单；不移植退款删单 / 无登录 `chadan` |
 | `szyqm` / `yqprice` | 设邀请码/默认费率（可能扣手续费） | `SetOwnInviteCode` |
 | `bs` / 订单补刷 | 网课履约补刷 | 业务域不同，不移植 |
 
@@ -66,3 +67,4 @@ wk 历史例：上级 0.4、下级 0.8、M=100 → 上级扣 50，下级 +100。
 | `money` 单列 | `customer_wallets.posted` + holds + ledger |
 | `czk` | `customer_redeem_*` + `issuer_organization_id` |
 | `user_czmm` | `ResetChildPassword` |
+| `orderlist` 仅 `uid=1` 全站 + 按 oid 搜 | 决策 10：1001 **及直属顶级** 只读查单；客户订单 API 不改。国王无登录 `chadan`、站长退款删单不移植 |

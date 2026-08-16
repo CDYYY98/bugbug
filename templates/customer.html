@@ -154,6 +154,17 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
 .agent-pager-pages button:disabled{opacity:.45}
 .agent-pager-meta{display:flex;flex-wrap:wrap;gap:10px;align-items:center;color:var(--muted);font-size:12px}
 .agent-pager-meta select{min-height:32px;padding:4px 8px;border:1px solid var(--line2);border-radius:7px;background:var(--panel);color:var(--ink)}
+#agent-order-lookup-box .agent-table{min-width:760px}
+#agent-order-lookup-box .inline-error{padding:0 16px}
+#agent-order-lookup-box tbody tr[data-order-id]{cursor:pointer}
+#agent-order-lookup-box tbody tr.selected{background:color-mix(in srgb,var(--accent-soft) 70%,transparent)}
+#agent-order-detail{padding:12px 16px 16px;border-top:1px solid var(--line);background:var(--panel2)}
+#agent-order-detail h4{margin:0 0 10px;font-size:13px;font-weight:800}
+#agent-order-detail h5{margin:12px 0 6px;font-size:12px;font-weight:800}
+.agent-order-facts{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:0;font-size:13px}
+.agent-order-facts dt{color:var(--muted);font-weight:700}
+.agent-order-facts dd{margin:0;word-break:break-word}
+.agent-order-pushes{margin:8px 0 0;padding-left:18px;font-size:13px}
 .agent-admin-tools{display:grid;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel2)}
 .agent-admin-tools .agent-admin-row{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
 .agent-dir-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
@@ -508,6 +519,34 @@ body:has(#workspace[hidden]) .top{inset:0 0 auto 0;width:100%;height:68px;paddin
           </div>
         </div>
       </div>
+      <div class="agent-panel" id="agent-order-lookup-box" hidden>
+        <div class="agent-panel-head">
+          <h3>售后查单</h3>
+        </div>
+        <div class="agent-filter">
+          <input id="agent-order-id" placeholder="订单号 cus_…" autocomplete="off">
+          <input id="agent-order-uid" inputmode="numeric" placeholder="下单 UID（可选）" autocomplete="off">
+          <select id="agent-order-page-size" aria-label="每页条数">
+            <option value="10">10</option>
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+          <button class="primary mini" id="agent-order-search" type="button">查询</button>
+        </div>
+        <p class="inline-error" id="agent-order-error" role="alert"></p>
+        <div class="agent-table-wrap">
+          <table class="agent-table">
+            <thead><tr><th>订单号</th><th>UID</th><th>账号</th><th>商品</th><th>数量</th><th>状态</th><th>时间</th></tr></thead>
+            <tbody id="agent-order-rows"><tr><td colspan="7" class="empty">输入订单号或 UID 后查询</td></tr></tbody>
+          </table>
+        </div>
+        <div class="agent-pager" id="agent-order-pager">
+          <ul class="agent-pager-pages" id="agent-order-pager-pages"></ul>
+          <div class="agent-pager-meta"><span id="agent-order-pager-total">共 0 单</span></div>
+        </div>
+        <div id="agent-order-detail" hidden></div>
+      </div>
       <div class="agent-subgrid">
         <article class="agent-panel">
           <div class="agent-panel-head"><h3>当前邀请码</h3></div>
@@ -814,7 +853,7 @@ const MODULE_HELP={
   api:{title:'API 接入',blurb:'通过服务端 Token 程序化下单，规则与网页端一致。',html:'<h5>凭据</h5><ul><li>Token 仅在创建时完整显示一次，之后只保留前缀。</li><li>Token 仅适合保存在服务端密钥配置中，不得写入网页、客户端安装包或公开仓库。</li><li>请求头使用 <code>X-Customer-Token</code>。</li></ul><h5>常见状态</h5><ul><li>201 已锁款建单；202 仍在等待补货；200 查询成功或已发货。</li><li>402 余额不足，订单不会创建。</li><li>409 幂等冲突，或订单已取消并释放锁款。</li></ul><p>结算公式与网页端相同：商品基准价 × 剩余秒数 ÷ 商品计费时长。</p>'},
   community:{title:'交流群',blurb:'售后与策略讨论入口。群内不得发送密钥或账号凭据。',html:'<h5>安全边界</h5><ul><li>群内不得发送 Admin Key、API Token、账号 JSON 或密码。</li><li>客服不会通过私聊索要密钥或凭据。</li><li>到账和补货争议以「订单与余额」中的订单、账本记录为准。</li></ul>'},
   wallet:{title:'订单与余额',blurb:'展示账面余额、订单冻结、可用余额，以及锁款与入账流水。',html:'<h5>余额含义</h5><ul><li><b>账面余额</b>：账户总额。</li><li><b>订单冻结</b>：已下单、尚未结算的锁款。</li><li><b>可用余额</b>：账面余额减去冻结金额，即可用于新订单的额度。</li></ul><h5>历史下载</h5><ul><li>全部订单表可为已交付订单重新下载 Sub2 JSON / CPA ZIP。</li><li>新预定不会覆盖或删除历史订单。</li></ul><h5>流水</h5><ul><li>CDK 兑换成功后立即入账。</li><li>hold / capture / release 分别对应锁款、实扣、退回。</li><li>代理充值、造码记录也会写入账本。</li></ul><h5>点击充值</h5><p>打开弹窗查看上游联系方式和上级公告；公告可单独关闭，联系方式会留下。</p>'},
-  agent:{title:'代理',blurb:'查看整条下线：按 UID 开户、充值、扣除、调整费率与余额造码。',html:'<h5>工具栏</h5><ul><li><b>添加用户</b>：创建直属下级，选择费率档，并可写入初始到账金额。</li><li><b>配置联系方式</b>：填写本组织联系方式，纯文本不限格式。下级顶栏「上游联系方式」显示直属上级这段文字。</li><li><b>配置公告</b>：填写本组织公告。下级通过「查看上级公告」或「点击充值」看到。</li><li><b>查看上级公告</b>：只读查看直属上级公告，可关闭。</li><li><b>跨户充值</b>：持跨户权时按精确 UID 给任意组织充值。</li><li><b>邀请码</b>：生成可重复使用的注册码；再次生成会轮换旧码。</li><li><b>余额造码</b>：从当前组织可用余额扣款生成 CDK，明文仅显示一次；兑入按购买力折算到账。</li><li><b>用户规则</b>：展示充值与造码规则。</li></ul><h5>下线列表</h5><ul><li>站长看全站，普通代理看自己整条下线；查询和翻页都在服务端完成。</li><li>客户面身份只认数字 UID，不展示 <code>cus_</code>。</li><li><b>余额充值</b>：直属可充；非直属需跨户权。先预览实扣，勾选「线下已收款」后再提交。</li><li><b>扣除余额</b>：仅直属。按当前费率把扣除额折算返还上级；先预览再确认。不开放跨户扣除。</li><li><b>修改费率 / 重置密码</b>：仅直属。</li><li><b>总充值</b>：该组织累计收到的费率差充值，扣除不回冲该列。</li></ul><p>下级费率不得低于当前组织费率。</p>'}
+  agent:{title:'代理',blurb:'查看整条下线：按 UID 开户、充值、扣除、调整费率与余额造码。',html:'<h5>工具栏</h5><ul><li><b>添加用户</b>：创建直属下级，选择费率档，并可写入初始到账金额。</li><li><b>配置联系方式</b>：填写本组织联系方式，纯文本不限格式。下级顶栏「上游联系方式」显示直属上级这段文字。</li><li><b>配置公告</b>：填写本组织公告。下级通过「查看上级公告」或「点击充值」看到。</li><li><b>查看上级公告</b>：只读查看直属上级公告，可关闭。</li><li><b>跨户充值</b>：持跨户权时按精确 UID 给任意组织充值。</li><li><b>邀请码</b>：生成可重复使用的注册码；再次生成会轮换旧码。</li><li><b>余额造码</b>：从当前组织可用余额扣款生成 CDK，明文仅显示一次；兑入按购买力折算到账。</li><li><b>用户规则</b>：展示充值与造码规则。</li></ul><h5>下线列表</h5><ul><li>站长看全站，普通代理看自己整条下线；查询和翻页都在服务端完成。</li><li>客户面身份只认数字 UID，不展示 <code>cus_</code>。</li><li><b>余额充值</b>：直属可充；非直属需跨户权。先预览实扣，勾选「线下已收款」后再提交。</li><li><b>扣除余额</b>：仅直属。按当前费率把扣除额折算返还上级；先预览再确认。不开放跨户扣除。</li><li><b>修改费率 / 重置密码</b>：仅直属。</li><li><b>总充值</b>：该组织累计收到的费率差充值，扣除不回冲该列。</li></ul><h5>售后查单</h5><ul><li>仅站长及其直属顶级代理可见。</li><li>按订单号或下单 UID 查询全站提货单状态与售后计数，只读。</li><li>不能替别人取消、推送、下载凭据或检查 401。</li></ul><p>下级费率不得低于当前组织费率。</p>'}
 };
 const MODULE_HELP_ORDER=['overview','automation','pickup','api','community','wallet','agent'];
 let currentHelpId='';
@@ -1395,7 +1434,7 @@ $$('.tab').forEach(tab=>tab.onclick=()=>activateCustomerTab(tab.dataset.tab));
 $$('.help-open').forEach(btn=>btn.onclick=()=>showModuleHelp(btn.dataset.help));
 $('#help-reset-tips')?.addEventListener('click',()=>{writeHelpDismissed({});helpSeenThisSession.clear();renderHelpCatalog();toast('已恢复各模块自动弹出','success')});
 $('#help-ack-btn')?.addEventListener('click',()=>closeModuleHelp(true));
-let agentKids=[],agentMyRate=0,agentMyUid=0,agentIsSiteAdmin=false,agentAllowCross=false,agentTiers=[],agentTopupPreview=null,agentDeductPreview=null,agentRatePreview=null,currentInviteCode='',currentInviteDefaultRate=null,currentContactInfo='',currentAnnouncement='',currentParentContactInfo='',currentParentAnnouncement='',currentParentUid=null,agentNoticeMetaLoaded=false,agentPage=1,agentPageSize=10,agentLastPage=1,agentTotal=0,agentDirHit=null;
+let agentKids=[],agentMyRate=0,agentMyUid=0,agentIsSiteAdmin=false,agentAllowCross=false,agentCanLookupAllOrders=false,agentTiers=[],agentTopupPreview=null,agentDeductPreview=null,agentRatePreview=null,currentInviteCode='',currentInviteDefaultRate=null,currentContactInfo='',currentAnnouncement='',currentParentContactInfo='',currentParentAnnouncement='',currentParentUid=null,agentNoticeMetaLoaded=false,agentPage=1,agentPageSize=10,agentLastPage=1,agentTotal=0,agentDirHit=null,agentOrderPage=1,agentOrderPageSize=20,agentOrderLastPage=1,agentOrderTotal=0;
 function openAgentModal(id){const el=$(id);if(el)el.hidden=false}
 function closeAgentModal(node){const layer=node?.closest?.('.modal-layer')||node;if(layer)layer.hidden=true}
 function legalAgentTiers(minRate=agentMyRate){return agentTiers.filter(t=>t.status==='active'&&Number(t.rate)>=1&&Number(t.rate)<=3&&Number(t.rate)>=Number(minRate)).sort((a,b)=>Number(a.rate)-Number(b.rate))}
@@ -1432,6 +1471,7 @@ async function loadAgent(){
   agentMyUid=Number(data.uid||0);
   agentIsSiteAdmin=!!data.is_site_admin;
   agentAllowCross=!!data.allow_cross_topup;
+  agentCanLookupAllOrders=!!data.can_lookup_all_orders;
   agentTiers=tiers.tiers||[];
   agentKids=data.children||[];
   agentPage=Number(data.page||agentPage)||1;
@@ -1448,6 +1488,7 @@ async function loadAgent(){
   $('#agent-top').textContent=data.is_top_agent?'是':'否';
   setAgentUpstreamContact(data.parent_uid?data.parent_contact_info:currentContactInfo);
   const adminBox=$('#agent-admin-box');if(adminBox)adminBox.hidden=!agentIsSiteAdmin;
+  const lookupBox=$('#agent-order-lookup-box');if(lookupBox)lookupBox.hidden=!agentCanLookupAllOrders;
   const crossBtn=$('#agent-cross-topup-btn');if(crossBtn)crossBtn.hidden=!canCrossTopup();
   const uidField=$('#agent-topup-uid-field');if(uidField)uidField.hidden=!canCrossTopup();
   $('#agent-available').textContent=money((dash.wallet||{}).available_fen);
@@ -1473,12 +1514,22 @@ async function loadAgent(){
     td.append(btn);brow.append(tr);
   }
 }
+function normalizeAgentOrderPageSize(value){const n=Number(value);return n===10||n===20||n===50||n===100?n:20}
+function agentOrderStateLabel(order){return orderStateMeta(order?.state||'').label}
+function renderAgentOrderPager(){const box=$('#agent-order-pager-pages');if(!box)return;box.replaceChildren();const mk=(label,page,opts={})=>{const li=document.createElement('li');const b=document.createElement('button');b.type='button';b.textContent=label;if(opts.active)b.className='active';b.disabled=!!opts.disabled;b.onclick=()=>{if(b.disabled||page===agentOrderPage)return;agentOrderPage=page;loadAgentOrders().catch(error=>toast(apiErrorText(error),'error'))};li.append(b);box.append(li)};mk('首页',1,{disabled:agentOrderPage<=1});mk('上一页',Math.max(1,agentOrderPage-1),{disabled:agentOrderPage<=1});for(let p=agentOrderPage-3;p<=agentOrderPage+3;p++){if(p<1||p>agentOrderLastPage)continue;mk(String(p),p,{active:p===agentOrderPage})}mk('下一页',Math.min(agentOrderLastPage,agentOrderPage+1),{disabled:agentOrderPage>=agentOrderLastPage});mk('尾页',agentOrderLastPage,{disabled:agentOrderPage>=agentOrderLastPage});$('#agent-order-pager-total').textContent=`共 ${agentOrderTotal} 单`;const sizeSel=$('#agent-order-page-size');if(sizeSel)sizeSel.value=String(agentOrderPageSize)}
+function renderAgentOrderDetail(order){const box=$('#agent-order-detail');if(!box)return;if(!order){box.hidden=true;box.replaceChildren();return}box.hidden=false;box.replaceChildren();const title=document.createElement('h4');title.textContent='订单详情';box.append(title);const after=order.aftercare_summary||{};const facts=[['订单号',order.order_id||'—'],['下单 UID',String(order.owner_uid||'—')],['账号',order.owner_account||'—'],['组织',order.owner_organization_name||'—'],['商品',order.product_name||order.product||'—'],['数量',String(order.quantity||0)],['来源',order.source||'—'],['状态',agentOrderStateLabel(order)],['推送状态',order.hub_push_state||'—'],['报价',money(order.quoted_total_fen)],['已扣',money(order.charged_fen)],['已释放',money(order.released_fen)],['单价',money(order.unit_price_fen)],['目录单价',order.catalog_unit_price_fen==null?'—':money(order.catalog_unit_price_fen)],['费率快照',order.rate_snapshot==null?'—':Number(order.rate_snapshot).toFixed(1)],['已交付',`${Number(order.delivered_quantity||0)}/${Number(order.quantity||0)}`],['未交付',String(order.outstanding_quantity||0)],['创建',formatOrderTime(order.created_at,true)],['完成',order.completed_at?formatOrderTime(order.completed_at,true):'—'],['锁款截止',formatOrderTime(order.reservation_expires_at,true)],['售后',`401 ${Number(after.detected_401||0)} · 重授权 ${Number(after.reauthorized||0)} · 重推 ${Number(after.repushed||0)} · 状态 ${after.state||'—'}`]];const dl=document.createElement('dl');dl.className='agent-order-facts';for(const [label,value] of facts){const dt=document.createElement('dt');dt.textContent=label;const dd=document.createElement('dd');dd.textContent=value;dl.append(dt,dd)}box.append(dl);const pushes=order.hub_push_summaries||[];if(!pushes.length)return;const heading=document.createElement('h5');heading.textContent='Hub 推送';box.append(heading);const ul=document.createElement('ul');ul.className='agent-order-pushes';for(const summary of pushes){const li=document.createElement('li');li.textContent=`${summary.label||summary.hub_id||'Hub'} · ${summary.state||'—'} · 成功 ${Number(summary.succeeded||0)}/${Number(summary.total||0)}`;ul.append(li)}box.append(ul)}
+function renderAgentOrders(orders){const rows=$('#agent-order-rows');if(!rows)return;const list=orders||[];if(!list.length){rows.innerHTML='<tr><td colspan="7" class="empty">'+(agentOrderTotal?'本页无订单':'没有匹配的订单')+'</td></tr>';renderAgentOrderDetail(null);return}rows.replaceChildren();const select=order=>{for(const row of rows.querySelectorAll('tr'))row.classList.toggle('selected',row.dataset.orderId===String(order.order_id||''));renderAgentOrderDetail(order)};for(const order of list){const tr=document.createElement('tr');tr.tabIndex=0;tr.dataset.orderId=order.order_id||'';const cells=[order.order_id||'—',String(order.owner_uid||'—'),order.owner_account||'—',order.product_name||order.product||'—',String(order.quantity||0),agentOrderStateLabel(order),formatOrderTime(order.created_at,true)];for(const value of cells){const td=document.createElement('td');td.textContent=value;tr.append(td)}tr.onclick=()=>select(order);tr.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();select(order)}};rows.append(tr)}if(list.length===1)select(list[0]);else renderAgentOrderDetail(null)}
+async function loadAgentOrders(){if(!agentCanLookupAllOrders)return;setInlineError('#agent-order-error',null);agentOrderPageSize=normalizeAgentOrderPageSize(agentOrderPageSize);const q=new URLSearchParams({page:String(agentOrderPage),page_size:String(agentOrderPageSize)});const orderId=($('#agent-order-id')?.value||'').trim();const uid=($('#agent-order-uid')?.value||'').trim();if(orderId)q.set('order_id',orderId);if(uid)q.set('uid',uid);try{const data=await api('/api/customer/agent/orders?'+q);agentOrderPage=Number(data.page||agentOrderPage)||1;agentOrderPageSize=normalizeAgentOrderPageSize(data.page_size||agentOrderPageSize);agentOrderTotal=Number(data.total||0);agentOrderLastPage=Number(data.last_page||1)||1;renderAgentOrders(data.orders||[]);renderAgentOrderPager()}catch(error){agentOrderTotal=0;agentOrderLastPage=1;renderAgentOrders([]);renderAgentOrderPager();setInlineError('#agent-order-error',error);throw error}}
 document.addEventListener('click',e=>{if(e.target?.closest?.('[data-close-help]')){closeModuleHelp(true);return}if(e.target?.id==='modal-module-help'){closeModuleHelp(true);return}if(e.target?.closest?.('[data-close-hub]')||e.target?.id==='modal-hub'){closeHubModal();return}if(e.target?.matches?.('[data-close-modal]')){closeAgentModal(e.target);return}if(e.target?.classList?.contains('modal-layer'))e.target.hidden=true});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')$$('.modal-layer:not([hidden])').forEach(modal=>modal.id==='modal-hub'?closeHubModal():modal.hidden=true)});
 $('#agent-refresh').onclick=()=>loadAgent().then(()=>toast('代理数据已刷新','success')).catch(error=>toast(apiErrorText(error),'error'));
 $('#agent-filter-btn').onclick=()=>{agentPage=1;loadAgent().catch(error=>toast(apiErrorText(error),'error'))};
 $('#agent-filter-q').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();agentPage=1;loadAgent().catch(error=>toast(apiErrorText(error),'error'))}};
 $('#agent-page-size')?.addEventListener('change',()=>{agentPageSize=normalizeAgentPageSize($('#agent-page-size').value||10);agentPage=1;loadAgent().catch(error=>toast(apiErrorText(error),'error'))});
+$('#agent-order-search')?.addEventListener('click',()=>{agentOrderPage=1;loadAgentOrders().catch(error=>toast(apiErrorText(error),'error'))});
+$('#agent-order-id')?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();agentOrderPage=1;loadAgentOrders().catch(error=>toast(apiErrorText(error),'error'))}});
+$('#agent-order-uid')?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();agentOrderPage=1;loadAgentOrders().catch(error=>toast(apiErrorText(error),'error'))}});
+$('#agent-order-page-size')?.addEventListener('change',()=>{agentOrderPageSize=normalizeAgentOrderPageSize($('#agent-order-page-size').value||20);agentOrderPage=1;loadAgentOrders().catch(error=>toast(apiErrorText(error),'error'))});
 $('#agent-cross-topup-btn')?.addEventListener('click',()=>openAgentTopup('','',agentMyRate,true));
 $('#agent-open-modal-btn').onclick=()=>{fillRateOptions($('#agent-open-rate'),agentMyRate,null,true);fillRateOptions($('#agent-open-invite-rate'),Number($('#agent-open-rate').value||agentMyRate),null,true);setInlineError('#agent-open-error',null);openAgentModal('#modal-agent-add')};
 $('#agent-contact-modal-btn').onclick=()=>{const input=$('#agent-contact-input');if(input)input.value=currentContactInfo;setInlineError('#agent-contact-error',null);openAgentModal('#modal-agent-contact')};

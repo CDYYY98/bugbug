@@ -158,3 +158,56 @@ func TestCustomerAgentMoneyAndInviteUIContracts(t *testing.T) {
 		t.Fatal("announcement must not appear on the agent-meta bar")
 	}
 }
+
+func TestCustomerAgentOrderLookupUIContracts(t *testing.T) {
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`id="agent-order-lookup-box" hidden`,
+		`<h3>售后查单</h3>`,
+		`id="agent-order-id"`,
+		`id="agent-order-uid"`,
+		`id="agent-order-page-size"`,
+		`id="agent-order-search"`,
+		`id="agent-order-rows"`,
+		`id="agent-order-detail"`,
+		`agentCanLookupAllOrders=!!data.can_lookup_all_orders`,
+		`lookupBox.hidden=!agentCanLookupAllOrders`,
+		`async function loadAgentOrders()`,
+		`api('/api/customer/agent/orders?'+q)`,
+		`<h5>售后查单</h5>`,
+		`不能替别人取消、推送、下载凭据或检查 401。`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("agent order lookup UI missing %q", fragment)
+		}
+	}
+	start := strings.Index(page, `id="agent-order-lookup-box"`)
+	end := strings.Index(page, `class="agent-subgrid"`)
+	if start < 0 || end < 0 || end <= start {
+		t.Fatal("agent order lookup panel bounds missing")
+	}
+	panel := page[start:end]
+	for _, forbidden := range []string{"国王", "wk", "推送入池", "检查 401", "下载凭据", "/download", "/push", "/cancel", "/take"} {
+		if strings.Contains(panel, forbidden) {
+			t.Fatalf("lookup panel must not contain %q", forbidden)
+		}
+	}
+	fnStart := strings.Index(page, "async function loadAgentOrders()")
+	if fnStart < 0 {
+		t.Fatal("loadAgentOrders missing")
+	}
+	relEnd := strings.Index(page[fnStart:], "document.addEventListener('click'")
+	if relEnd < 0 {
+		t.Fatal("loadAgentOrders trailing click listener missing")
+	}
+	lookupJS := page[fnStart : fnStart+relEnd]
+	for _, forbidden := range []string{"/pickup/orders/", "/download", "检查 401", "推送入池", "国王", "wk"} {
+		if strings.Contains(lookupJS, forbidden) {
+			t.Fatalf("lookup JS must not contain %q", forbidden)
+		}
+	}
+}

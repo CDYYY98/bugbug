@@ -41,6 +41,7 @@ func TestRegisterAgentRoutes(t *testing.T) {
 		{name: "directory", mux: publicMux, method: http.MethodGet, path: "/api/customer/agent/directory", pattern: "GET /api/customer/agent/directory"},
 		{name: "permissions", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/permissions", pattern: "POST /api/customer/agent/permissions"},
 		{name: "reparent", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/reparent", pattern: "POST /api/customer/agent/reparent"},
+		{name: "lookup orders", mux: publicMux, method: http.MethodGet, path: "/api/customer/agent/orders", pattern: "GET /api/customer/agent/orders"},
 		{name: "set top agent", mux: adminMux, method: http.MethodPost, path: "/api/agent/top-agent", pattern: "POST /api/agent/top-agent"},
 		{name: "list admin tiers", mux: adminMux, method: http.MethodGet, path: "/api/agent/tiers", pattern: "GET /api/agent/tiers"},
 		{name: "save admin tier", mux: adminMux, method: http.MethodPost, path: "/api/agent/tiers", pattern: "POST /api/agent/tiers"},
@@ -188,5 +189,11 @@ func TestNewServerExposesCustomerAgentChildren(t *testing.T) {
 	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/customer/agent/children", nil))
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d; body=%q", response.Code, http.StatusServiceUnavailable, response.Body.String())
+	}
+
+	orderResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(orderResponse, httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders", nil))
+	if orderResponse.Code != http.StatusServiceUnavailable {
+		t.Fatalf("orders status = %d, want %d; body=%q", orderResponse.Code, http.StatusServiceUnavailable, orderResponse.Body.String())
 	}
 }

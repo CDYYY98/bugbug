@@ -617,6 +617,32 @@ func (s *Server) customerAgentReparent(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) customerAgentOrders(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAgentEnabled(w) {
+		return
+	}
+	principal, ok := s.requireCustomerSession(w, r)
+	if !ok {
+		return
+	}
+	meta, err := s.customers.LoadOrganizationAgentPortalMeta(r.Context(), principal.OrganizationID)
+	if err != nil {
+		writeError(w, errors.New("无法查询订单"), http.StatusServiceUnavailable)
+		return
+	}
+	query, err := parseAuthorizedAgentOrderLookupQuery(meta.CanLookupAllOrders, r)
+	if err != nil {
+		writeAgentOrderLookupError(w, err)
+		return
+	}
+	listed, err := s.customers.ListAgentPickupOrders(r.Context(), principal, query)
+	if err != nil {
+		writeAgentOrderLookupError(w, err)
+		return
+	}
+	writeJSON(w, listed, http.StatusOK)
+}
+
 func (s *Server) customerAgentTiers(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAgentEnabled(w) {
 		return

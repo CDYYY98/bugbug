@@ -203,6 +203,7 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 	var defaultRate sql.NullFloat64
 	var parentUID sql.NullInt64
 	var parentAgentName sql.NullString
+	var parentIsSiteAdmin bool
 	err := repository.database.pool.QueryRow(ctx, `
 		SELECT
 			COALESCE(org.uid, 0),
@@ -217,11 +218,12 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 			COALESCE(org.contact_info, ''),
 			COALESCE(parent.contact_info, ''),
 			COALESCE(org.announcement, ''),
-			COALESCE(parent.announcement, '')
+			COALESCE(parent.announcement, ''),
+			COALESCE(parent.is_site_admin, FALSE)
 		FROM customer_organizations org
 		LEFT JOIN customer_organizations parent ON parent.id = org.parent_organization_id
 		WHERE org.id=$1`, organizationID).Scan(
-		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate, &parentAgentName, &meta.ContactInfo, &meta.ParentContactInfo, &meta.Announcement, &meta.ParentAnnouncement)
+		&meta.Uid, &parentUID, &meta.Rate, &meta.IsTopAgent, &meta.IsSiteAdmin, &meta.AllowCrossTopup, &meta.InviteCode, &defaultRate, &parentAgentName, &meta.ContactInfo, &meta.ParentContactInfo, &meta.Announcement, &meta.ParentAnnouncement, &parentIsSiteAdmin)
 	if err != nil {
 		return AgentOrganizationPortalMeta{}, err
 	}
@@ -237,6 +239,7 @@ func (repository *CustomerRepository) LoadOrganizationAgentPortalMeta(ctx contex
 		name := parentAgentName.String
 		meta.ParentAgentName = &name
 	}
+	meta.CanLookupAllOrders = agentCanLookupAllPickupOrders(meta.IsSiteAdmin, meta.IsTopAgent, parentIsSiteAdmin)
 	return meta, nil
 }
 

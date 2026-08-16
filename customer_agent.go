@@ -41,6 +41,8 @@ var (
 	ErrAgentReparentInvalid        = errors.New("agent reparent is invalid")
 	ErrAgentListQueryInvalid       = errors.New("agent list query is invalid")
 	ErrAgentContactInvalid         = errors.New("agent contact info is invalid")
+	ErrAgentOrderLookupForbidden   = errors.New("agent order lookup forbidden")
+	ErrAgentOrderIDInvalid         = errors.New("agent order id is invalid")
 )
 
 const maxAgentContactInfoRunes = 2000
@@ -101,6 +103,7 @@ type AgentOrganizationPortalMeta struct {
 	ParentContactInfo  string   `json:"parent_contact_info"`
 	Announcement       string   `json:"announcement"`
 	ParentAnnouncement string   `json:"parent_announcement"`
+	CanLookupAllOrders bool     `json:"can_lookup_all_orders"`
 }
 
 type CustomerAgentChildrenResponse struct {

@@ -719,7 +719,7 @@ func TestRetail401RefreshFailuresA13A21A22A23A24A25(t *testing.T) {
 	database, store, repository, ctx := openRetail401Repo(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
-	t.Run("A13_sse_unauthorized", func(t *testing.T) {
+	t.Run("A13_usage_unauthorized", func(t *testing.T) {
 		const workspaceID = "workspace-retail-a13"
 		email := "a13@example.test"
 		access := supplyUploadTestJWT(t, map[string]any{
@@ -729,7 +729,7 @@ func TestRetail401RefreshFailuresA13A21A22A23A24A25(t *testing.T) {
 		fp := supplyCredentialFingerprint(access, "rt", "id")
 		_, _ = seedRetail401DeliveredOrder(t, ctx, database, store, repository, "retail-a13", workspaceID, email, access, "rt", "id", fp, now)
 		up := newRetail401Upstream(http.StatusOK, access, "rt", "id")
-		up.setProbe(http.StatusOK, "data: {\"type\":\"error\",\"error\":\"unauthorized\"}\n\n")
+		up.setProbe(http.StatusUnauthorized, `{"error":"unauthorized"}`)
 		server := httptest.NewServer(http.HandlerFunc(up.serveHTTP))
 		t.Cleanup(server.Close)
 		t.Setenv("CODEXFLOW_CHATGPT_BASE_URL", server.URL)

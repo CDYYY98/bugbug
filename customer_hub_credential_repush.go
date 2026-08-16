@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -304,6 +305,9 @@ func (repository *CustomerRepository) ProcessCredentialRepushRound(ctx context.C
 	if err := repository.deferIneligibleCredentialRepushJobs(ctx, now); err != nil {
 		credentialRepushBreaker.failure()
 		return 0, err
+	}
+	if _, reconErr := repository.reconcileMissingCPAAuthFiles(ctx, now, client); reconErr != nil {
+		log.Printf("credential repush: missing cpa reconcile: %v", reconErr)
 	}
 	if err := repository.skipStaleCredentialRepushJobs(ctx, now); err != nil {
 		credentialRepushBreaker.failure()
@@ -1359,6 +1363,7 @@ func (repository *CustomerRepository) applyCredentialRepushCPAJob(
 			markCPAWorkspaceCooldown(job.WorkspaceID)
 		}
 		if errors.Is(err, errCPAWorkspacePaymentRequired) {
+			markCPAWorkspaceKilled(job.WorkspaceID)
 			_ = repository.persistWorkspaceDead(ctx, KillHubWorkspaceInput{
 				HubID: job.Config.InternalID, HubPublicID: job.Config.HubID, HubType: job.Config.HubType,
 				WorkspaceID: job.WorkspaceID, Class: probeClassWorkspaceDead,

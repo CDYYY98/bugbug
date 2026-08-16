@@ -126,14 +126,66 @@ func TestCpaAccountHealthSkipReason(t *testing.T) {
 	if got := cpaAccountHealthSkipReason("unauthorized", 3, 401, ""); !strings.Contains(got, "unauthorized") {
 		t.Fatalf("unauthorized=%q", got)
 	}
-	if got := cpaAccountHealthSkipReason("healthy", 0, 402, ""); !strings.Contains(got, "payment required") {
-		t.Fatalf("402=%q", got)
+	if got := cpaAccountHealthSkipReason("healthy", 0, 402, ""); got != "" {
+		t.Fatalf("single-seat 402 must not skip the workspace: %q", got)
 	}
 	if got := cpaAccountHealthSkipReason("transient", 0, 0, "workspace_collapsed_deactivated"); !strings.Contains(got, "collapsed") {
 		t.Fatalf("collapsed=%q", got)
 	}
-	if !cpaWorkspaceSkipShouldComplementDelete("supply account health payment required") {
-		t.Fatal("402 skip should complement-delete")
+	if cpaWorkspaceSkipShouldComplementDelete("supply account health unauthorized") {
+		t.Fatal("unauthorized must not complement-delete the workspace")
+	}
+	if !cpaWorkspaceSkipShouldComplementDelete("cpa workspace payment required") {
+		t.Fatal("usage-402 killed workspace should complement-delete")
+	}
+}
+
+func TestSingleSeatHealth402DoesNotSkipSiblingCPARepush(t *testing.T) {
+	t.Cleanup(func() {
+		cpaWorkspaceCooldownMu.Lock()
+		cpaWorkspaceKilled = map[string]struct{}{}
+		cpaWorkspaceCooldownMu.Unlock()
+	})
+	got := (&CustomerRepository{}).cpaWorkspacePushSkipReason(t.Context(), nil, "", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+	if got != "" {
+		t.Fatalf("live workspace skip=%q", got)
+	}
+}
+
+func TestDisabledRatioDoesNotSkipRestoreWhenUsage200(t *testing.T) {
+	t.Cleanup(func() {
+		cpaWorkspaceCooldownMu.Lock()
+		cpaWorkspaceKilled = map[string]struct{}{}
+		cpaWorkspaceCooldownMu.Unlock()
+	})
+	if cpaWorkspaceCollapsedFromStats(40, 100) == false {
+		t.Fatal("ratio helper still marks collapsed")
+	}
+	got := (&CustomerRepository{}).cpaWorkspacePushSkipReason(t.Context(), nil, "", "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff")
+	if got != "" {
+		t.Fatalf("disabled ratio must not skip restore when usage is not 402: %q", got)
+	}
+}
+
+func TestUsage402AllowsComplementDelete(t *testing.T) {
+	if !cpaWorkspaceSkipShouldComplementDelete("cpa workspace payment required") {
+		t.Fatal("killed workspace complement delete")
+	}
+	if cpaWorkspaceSkipShouldComplementDelete("cpa workspace cooling after disabled readback") {
+		t.Fatal("cooldown must not complement-delete")
+	}
+}
+
+func TestClearCPAWorkspaceKilledAllowsPush(t *testing.T) {
+	ws := "cccccccc-dddd-4eee-8fff-000000000000"
+	t.Cleanup(func() { clearCPAWorkspaceKilled(ws) })
+	markCPAWorkspaceKilled(ws)
+	if (&CustomerRepository{}).cpaWorkspacePushSkipReason(t.Context(), nil, "", ws) == "" {
+		t.Fatal("killed workspace must skip")
+	}
+	clearCPAWorkspaceKilled(ws)
+	if got := (&CustomerRepository{}).cpaWorkspacePushSkipReason(t.Context(), nil, "", ws); got != "" {
+		t.Fatalf("cleared killed must allow push: %q", got)
 	}
 }
 

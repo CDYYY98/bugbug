@@ -62,10 +62,11 @@ type retail401DeliveryItem struct {
 type retail401ProbeClass string
 
 const (
-	retail401ClassHealthy      retail401ProbeClass = "healthy"
-	retail401ClassUnauthorized retail401ProbeClass = "unauthorized"
-	retail401ClassRateLimited  retail401ProbeClass = "rate_limited"
-	retail401ClassTransient    retail401ProbeClass = "transient"
+	retail401ClassHealthy       retail401ProbeClass = "healthy"
+	retail401ClassUnauthorized  retail401ProbeClass = "unauthorized"
+	retail401ClassRateLimited   retail401ProbeClass = "rate_limited"
+	retail401ClassTransient     retail401ProbeClass = "transient"
+	retail401ClassWorkspaceDead retail401ProbeClass = "workspace_dead"
 )
 
 type retail401ProbeDecision struct {
@@ -110,6 +111,8 @@ func classifyRetail401Probe(result centralAccountProbeResult) retail401ProbeClas
 		return retail401ClassUnauthorized
 	case http.StatusTooManyRequests:
 		return retail401ClassRateLimited
+	case http.StatusPaymentRequired:
+		return retail401ClassWorkspaceDead
 	default:
 		return retail401ClassTransient
 	}
@@ -124,6 +127,10 @@ func decideRetail401Probe(state string, consecutive, repairCount int, class reta
 	case retail401ClassHealthy:
 		return retail401ProbeDecision{
 			NextState: "healthy", Consecutive: 0, NextProbeAt: now.Add(retail401HealthyDelay), ResetLease: true,
+		}
+	case retail401ClassWorkspaceDead:
+		return retail401ProbeDecision{
+			NextState: "idle", Consecutive: 0, NextProbeAt: now.Add(retail401HealthyDelay), ResetLease: true,
 		}
 	case retail401ClassRateLimited:
 		return retail401ProbeDecision{
@@ -462,7 +469,8 @@ func (repository *CustomerRepository) probeRetail401Identity(ctx context.Context
 	if err != nil || strings.TrimSpace(accessToken) == "" {
 		return retail401ClassTransient, 0, "stored account has no valid access_token", 0, err
 	}
-	result := probeCentralSupplyAccount(ctx, client, retail401ChatGPTBaseURL(), probe.WorkspaceID, accessToken)
+	result := probeCentralSupplyUsage(ctx, client, retail401ChatGPTBaseURL(), probe.WorkspaceID, accessToken)
+	applyCentralUsageProbeWorkspaceLatch(result, probe.WorkspaceID)
 	return classifyRetail401Probe(result), result.StatusCode, safeManualAccountError(result.Message), result.RetryAfter, nil
 }
 

@@ -79,18 +79,19 @@ func TestWorkerRetryForever_B_WK_02_04(t *testing.T) {
 
 func TestLeaseSkipBusy_B_ISO_10_D_01_D_14(t *testing.T) {
 	delivery := readRepoFile(t, "customer_pickup_delivery.go")
-	if !strings.Contains(delivery, "withHubWorkspaceLeasesSkippingBusy") {
-		t.Fatal("D-01/B-ISO-10: pickup push must skip busy workspaces")
+	if strings.Contains(delivery, "withHubWorkspaceLeasesSkippingBusy") {
+		t.Fatal("D-01: pickup push must not take workspace leases")
 	}
-	if !strings.Contains(delivery, "pickupPushLeaseWorkspaceIDs") || !strings.Contains(delivery, "loadPickupPushLatestImportStates") {
-		t.Fatal("D-01/B-ISO-10: pickup push must lease this wave's unpushed workspaces only")
+	if !strings.Contains(delivery, "pushPickupOrderWithAdapter") {
+		t.Fatal("D-01: pickup push must run the import hot path without a workspace mutex")
 	}
 	lock := readRepoFile(t, "customer_hub_workspace_lock.go")
 	if strings.Contains(lock, "for {") {
 		t.Fatal("D-14: workspace lease try must not spin")
 	}
-	if !strings.Contains(lock, "skipBusy") {
-		t.Fatal("D-01: skipBusy lease mode is required")
+	kill := readRepoFile(t, "customer_hub_workspace_kill.go")
+	if !strings.Contains(kill, "withHubWorkspaceLeases(") {
+		t.Fatal("402 kill must still take a workspace lease")
 	}
 }
 
@@ -142,12 +143,22 @@ func TestSub2Adapt_B_S2_01_04_05_06_09(t *testing.T) {
 		t.Fatal("B-S2-02: repush must keep update_existing=true")
 	}
 
-	if got := hubPushWriteConcurrency("sub2api", 20, 100); got != 8 {
-		t.Fatalf("B-S2-09/B-ISO-06: Sub2 write concurrency=%d want 8", got)
+	if got := hubPushWriteConcurrency("sub2api", 20, 100); got != 32 {
+		t.Fatalf("B-S2-09/B-ISO-06: Sub2 write concurrency=%d want 32", got)
 	}
-	if got := hubPushWriteConcurrency("cpa", 32, 100); got != 16 {
-		t.Fatalf("B-CPA: CPA write concurrency=%d want 16", got)
+	if got := hubPushWriteConcurrency("cpa", 8, 100); got != 64 {
+		t.Fatalf("B-CPA: CPA write concurrency=%d want 64", got)
 	}
+	t.Setenv("CODEXFLOW_SUB2_WRITE_CONCURRENCY", "48")
+	t.Setenv("CODEXFLOW_CPA_WRITE_CONCURRENCY", "96")
+	if got := hubPushWriteConcurrency("sub2api", 8, 100); got != 48 {
+		t.Fatalf("Sub2 write concurrency override=%d want 48", got)
+	}
+	if got := hubPushWriteConcurrency("cpa", 8, 100); got != 96 {
+		t.Fatalf("CPA write concurrency override=%d want 96", got)
+	}
+	t.Setenv("CODEXFLOW_SUB2_WRITE_CONCURRENCY", "")
+	t.Setenv("CODEXFLOW_CPA_WRITE_CONCURRENCY", "")
 	if got := hubPushWriteConcurrency("sub2api", 20, 3); got != 3 {
 		t.Fatalf("Sub2 write concurrency must clamp to item count, got %d", got)
 	}

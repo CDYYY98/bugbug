@@ -403,50 +403,12 @@ func containsJSONKey(payload []byte, key string) bool {
 	return json.Unmarshal(payload, &object) == nil && object[key] != nil
 }
 
-func TestPickupPushLeaseWorkspaceIDs_B_ISO_10_D_01(t *testing.T) {
-	now := time.Date(2026, time.August, 17, 6, 0, 0, 0, time.UTC)
-	items := []SupplyDeliveryItem{
-		{ID: "item-1", WorkspaceID: "ws-a"},
-		{ID: "item-2", WorkspaceID: "ws-b"},
-		{ID: "item-3", WorkspaceID: "ws-c"},
-		{ID: "item-4", WorkspaceID: "ws-d"},
-		{ID: "item-5", WorkspaceID: "ws-killed"},
+func TestPickupPushDoesNotLeaseChatGPTWorkspace(t *testing.T) {
+	source := readRepoFile(t, "customer_pickup_delivery.go")
+	if strings.Contains(source, "withHubWorkspaceLeases") {
+		t.Fatal("pickup push must not mutex on ChatGPT workspace_id")
 	}
-	latest := map[string]pickupPushLatestImport{
-		"item-1": {state: "succeeded", updatedAt: now.Add(-time.Hour)},
-		"item-2": {state: "cancelled", updatedAt: now.Add(-time.Hour)},
-		"item-3": {state: "retryable", updatedAt: now.Add(-time.Minute)},
-	}
-	got := pickupPushLeaseWorkspaceIDs(items, latest, now, 100, func(workspaceID string) string {
-		if workspaceID == "ws-killed" {
-			return "ws_killed"
-		}
-		return ""
-	})
-	if len(got) != 2 || got[0] != "ws-c" || got[1] != "ws-d" {
-		t.Fatalf("lease workspaces=%v want [ws-c ws-d]", got)
-	}
-
-	wave := pickupPushLeaseWorkspaceIDs(items[:4], nil, now, 1, nil)
-	if len(wave) != 1 || wave[0] != "ws-a" {
-		t.Fatalf("claim-limit lease=%v want [ws-a]", wave)
-	}
-
-	unique := pickupPushLeaseWorkspaceIDs([]SupplyDeliveryItem{
-		{ID: "a", WorkspaceID: "same"},
-		{ID: "b", WorkspaceID: "same"},
-		{ID: "c", WorkspaceID: "other"},
-	}, nil, now, 100, nil)
-	if len(unique) != 2 || unique[0] != "same" || unique[1] != "other" {
-		t.Fatalf("unique lease=%v", unique)
-	}
-
-	freshRunning := pickupPushLeaseWorkspaceIDs(
-		[]SupplyDeliveryItem{{ID: "run", WorkspaceID: "ws-run"}},
-		map[string]pickupPushLatestImport{"run": {state: "running", updatedAt: now.Add(-time.Second)}},
-		now, 100, nil,
-	)
-	if len(freshRunning) != 0 {
-		t.Fatalf("fresh running must not be leased: %v", freshRunning)
+	if !strings.Contains(source, "pushPickupOrderWithAdapter(withWorkspaceLeaseStack(ctx)") {
+		t.Fatal("pickup push must take the no-lease hot path")
 	}
 }

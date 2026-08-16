@@ -392,11 +392,11 @@ func customerHubForecastDecision(snapshot CustomerHubCapacitySnapshot, backlog, 
 	return current, false
 }
 
-func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings CustomerAutoReplenishSettings, backlog int, now time.Time) (available, quantity int, reason string) {
+func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings CustomerAutoReplenishSettings, backlog int, utilizationPercent *int, now time.Time) (available, quantity int, reason string) {
 	if forecast == nil {
 		forecast = &CustomerHubSupplyForecast{State: "unsupported", Confidence: "low", Reason: "supply_forecast_unavailable"}
 	}
-	low, target, queued := settings.LowWatermark, settings.TargetWatermark, max(backlog, 0)
+	target, queued := settings.TargetWatermark, max(backlog, 0)
 	forecast.LowWatermark = nil
 	forecast.TargetWatermark = nil
 	forecast.PushBacklog = nil
@@ -422,16 +422,18 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 
 	forecastEnabled := settings.ReplenishOnETA || settings.ProjectedInterruptionEnabled
 	available = rawAvailable
+	forecast.EffectiveAvailable = &available
 	forecastTriggered := false
 	if forecastEnabled {
 		lead := customerHubForecastLead(settings)
+		threshold := customerHubForecastThreshold(settings)
 		// A persisted forecast carries the effective lead used to build its
 		// curve. Keep previews and older policies aligned when the settings
 		// row predates the explicit lead-minute field.
 		if lead <= 0 && forecast.LeadMinutes > 0 {
 			lead = time.Duration(forecast.LeadMinutes) * time.Minute
 		}
-		forecast.LowWatermark = &low
+		forecast.LowWatermark = &threshold
 		forecast.TargetWatermark = &target
 		forecast.PushBacklog = &queued
 		if forecast.State != "ready" {
@@ -453,7 +455,7 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 			effective := forecast.Points[index].SchedulableAccounts + queued
 			forecast.Points[index].EffectiveAvailable = &effective
 		}
-		forecast.WatermarkAt = customerHubSupplyWatermarkAt(forecast, queued, low)
+		forecast.WatermarkAt = customerHubSupplyWatermarkAt(forecast, queued, threshold)
 		if forecast.WatermarkAt != nil {
 			watermarkAt := forecast.WatermarkAt.UTC()
 			forecast.TriggerAt = &watermarkAt
@@ -465,10 +467,25 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 		snapshot := CustomerHubCapacitySnapshot{
 			Available: forecast.AvailableNow, CurrentAvailable: &forecast.AvailableNow, SupplyForecast: forecast,
 		}
-		available, forecastTriggered = customerHubForecastDecision(snapshot, queued, customerHubForecastThreshold(settings))
+		available, forecastTriggered = customerHubForecastDecision(snapshot, queued, threshold)
 		forecast.EffectiveAvailable = &available
 	}
-	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, available, now, nil)
+	scheduleCatchup := settings.ReplenishOnSchedule && settings.ScheduleRemaining > 0
+	if !scheduleCatchup && settings.LastExecutionAt != nil {
+		cooldownUntil := settings.LastExecutionAt.UTC().Add(time.Duration(max(settings.CooldownMinutes, 0)) * time.Minute)
+		if now.UTC().Before(cooldownUntil) {
+			wouldTrigger := false
+			zero := 0
+			forecast.WouldTrigger = &wouldTrigger
+			forecast.SuggestedQuantity = &zero
+			forecast.PolicyReason = "cooldown_active"
+			if forecast.ReplenishAt != nil && forecast.ReplenishAt.Before(cooldownUntil) {
+				forecast.ReplenishAt = &cooldownUntil
+			}
+			return available, 0, "cooldown_active"
+		}
+	}
+	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, available, now, utilizationPercent)
 	if forecastTriggered && reason == "low_watermark" {
 		reason = "forecast_watermark"
 	}

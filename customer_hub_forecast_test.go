@@ -116,7 +116,7 @@ func TestCustomerHubSupplyForecastSeparatesCoverageWatermarkAndReplenish(t *test
 		Enabled: true, ReplenishOnETA: true, LowWatermark: 1,
 		TargetWatermark: 4, ReplenishLimit: 10,
 	}
-	available, quantity, reason := applyCustomerHubSupplyPolicy(&forecast, settings, 0, now)
+	available, quantity, reason := applyCustomerHubSupplyPolicy(&forecast, settings, 0, nil, now)
 	if available != 2 || quantity != 0 || reason != "above_watermark" {
 		t.Fatalf("policy available=%d quantity=%d reason=%q", available, quantity, reason)
 	}
@@ -205,7 +205,7 @@ func TestApplyCustomerHubSupplyPolicyFailsClosedWhenForecastUnsupported(t *testi
 		Enabled: true, ProjectedInterruptionEnabled: true,
 		ReplenishMinimum: 1, ReplenishLimit: 10,
 	}
-	available, quantity, reason := applyCustomerHubSupplyPolicy(forecast, settings, 0, now)
+	available, quantity, reason := applyCustomerHubSupplyPolicy(forecast, settings, 0, nil, now)
 	if available != 0 || quantity != 0 || reason != "supply_forecast_unsupported" {
 		t.Fatalf("unsupported forecast available=%d quantity=%d reason=%q", available, quantity, reason)
 	}
@@ -226,7 +226,7 @@ func TestApplyCustomerHubSupplyPolicyMatchesWatermarkQuantity(t *testing.T) {
 		Enabled: true, ReplenishOnETA: true, LowWatermark: 1,
 		TargetWatermark: 5, ReplenishLimit: 10,
 	}
-	available, quantity, reason := applyCustomerHubSupplyPolicy(forecast, settings, 0, now)
+	available, quantity, reason := applyCustomerHubSupplyPolicy(forecast, settings, 0, nil, now)
 	if available != 1 || quantity != 4 || reason != "forecast_watermark" {
 		t.Fatalf("policy available=%d quantity=%d reason=%q", available, quantity, reason)
 	}
@@ -238,6 +238,121 @@ func TestApplyCustomerHubSupplyPolicyMatchesWatermarkQuantity(t *testing.T) {
 	}
 	if forecast.PolicyReason != "forecast_watermark" {
 		t.Fatalf("policy_reason=%q want forecast_watermark", forecast.PolicyReason)
+	}
+}
+
+func TestApplyCustomerHubSupplyPolicyUsesActiveForecastThreshold(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	expiries := []time.Time{now.Add(30 * time.Minute)}
+	for range 5 {
+		expiries = append(expiries, now.Add(60*time.Minute))
+	}
+	newForecast := func() CustomerHubSupplyForecast {
+		return buildCustomerHubSupplyForecast(now, 10*time.Minute, 6, expiries, true)
+	}
+
+	projected := CustomerAutoReplenishSettings{
+		Enabled: true, ReplenishOnETA: true, ProjectedInterruptionEnabled: true,
+		InterruptionLeadMinutes: 10, LowWatermark: 5, TargetWatermark: 8,
+		ReplenishMinimum: 2, ReplenishLimit: 10,
+	}
+	forecast := newForecast()
+	available, quantity, reason := applyCustomerHubSupplyPolicy(&forecast, projected, 0, nil, now)
+	if available != 6 || quantity != 0 || reason != "projected_capacity_available" {
+		t.Fatalf("projected policy available=%d quantity=%d reason=%q", available, quantity, reason)
+	}
+	if forecast.LowWatermark == nil || *forecast.LowWatermark != 0 ||
+		forecast.WatermarkAt == nil || !forecast.WatermarkAt.Equal(now.Add(60*time.Minute)) ||
+		forecast.ReplenishAt == nil || !forecast.ReplenishAt.Equal(now.Add(50*time.Minute)) {
+		t.Fatalf("projected threshold=%v watermark=%v replenish=%v", forecast.LowWatermark, forecast.WatermarkAt, forecast.ReplenishAt)
+	}
+
+	legacy := projected
+	legacy.ProjectedInterruptionEnabled = false
+	legacy.ForecastLeadMinutes = 10
+	forecast = newForecast()
+	_, _, _ = applyCustomerHubSupplyPolicy(&forecast, legacy, 0, nil, now)
+	if forecast.LowWatermark == nil || *forecast.LowWatermark != 5 ||
+		forecast.WatermarkAt == nil || !forecast.WatermarkAt.Equal(now.Add(30*time.Minute)) ||
+		forecast.ReplenishAt == nil || !forecast.ReplenishAt.Equal(now.Add(20*time.Minute)) {
+		t.Fatalf("legacy threshold=%v watermark=%v replenish=%v", forecast.LowWatermark, forecast.WatermarkAt, forecast.ReplenishAt)
+	}
+
+	forecast = newForecast()
+	available, quantity, reason = applyCustomerHubSupplyPolicy(&forecast, projected, 1, nil, now)
+	if available != 7 || quantity != 0 || reason != "projected_capacity_available" || forecast.WatermarkAt != nil {
+		t.Fatalf("backlog policy available=%d quantity=%d reason=%q watermark=%v", available, quantity, reason, forecast.WatermarkAt)
+	}
+}
+
+func TestApplyCustomerHubSupplyPolicyHonorsWorkerCooldown(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	newForecast := func() CustomerHubSupplyForecast {
+		return buildCustomerHubSupplyForecast(now, 10*time.Minute, 0, nil, true)
+	}
+	lastExecution := now.Add(-5 * time.Minute)
+	settings := CustomerAutoReplenishSettings{
+		Enabled: true, ProjectedInterruptionEnabled: true, InterruptionLeadMinutes: 10,
+		ReplenishMinimum: 2, ReplenishLimit: 10, CooldownMinutes: 10, LastExecutionAt: &lastExecution,
+	}
+	forecast := newForecast()
+	available, quantity, reason := applyCustomerHubSupplyPolicy(&forecast, settings, 0, nil, now)
+	if available != 0 || quantity != 0 || reason != "cooldown_active" ||
+		forecast.WouldTrigger == nil || *forecast.WouldTrigger ||
+		forecast.SuggestedQuantity == nil || *forecast.SuggestedQuantity != 0 ||
+		forecast.ReplenishAt == nil || !forecast.ReplenishAt.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("cooldown overlay available=%d quantity=%d reason=%q forecast=%+v", available, quantity, reason, forecast)
+	}
+
+	lastExecution = now.Add(-10 * time.Minute)
+	settings.LastExecutionAt = &lastExecution
+	forecast = newForecast()
+	_, quantity, reason = applyCustomerHubSupplyPolicy(&forecast, settings, 0, nil, now)
+	if quantity != 2 || reason != "projected_interruption" {
+		t.Fatalf("cooldown boundary quantity=%d reason=%q", quantity, reason)
+	}
+
+	lastExecution = now
+	settings.LastExecutionAt = &lastExecution
+	settings.ReplenishOnSchedule = true
+	settings.ScheduleRemaining = 3
+	forecast = newForecast()
+	_, quantity, reason = applyCustomerHubSupplyPolicy(&forecast, settings, 0, nil, now)
+	if quantity != 3 || reason == "cooldown_active" {
+		t.Fatalf("schedule catchup quantity=%d reason=%q", quantity, reason)
+	}
+}
+
+func TestApplyCustomerHubSupplyPolicyUsesSampledUtilization(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	newForecast := func() CustomerHubSupplyForecast {
+		return buildCustomerHubSupplyForecast(now, 0, 8, nil, true)
+	}
+	settings := CustomerAutoReplenishSettings{
+		Enabled: true, UtilizationTriggerEnabled: true, UtilizationThresholdPercent: 75,
+		ReplenishMinimum: 4, ReplenishLimit: 20,
+	}
+	below, triggered := 70, 80
+
+	for _, test := range []struct {
+		name        string
+		utilization *int
+		quantity    int
+		reason      string
+	}{
+		{name: "unavailable", quantity: 0, reason: "utilization_unavailable"},
+		{name: "below", utilization: &below, quantity: 0, reason: "utilization_below_threshold"},
+		{name: "triggered", utilization: &triggered, quantity: 4, reason: "utilization_threshold"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			forecast := newForecast()
+			available, quantity, reason := applyCustomerHubSupplyPolicy(&forecast, settings, 0, test.utilization, now)
+			if available != 8 || quantity != test.quantity || reason != test.reason ||
+				forecast.EffectiveAvailable == nil || *forecast.EffectiveAvailable != 8 ||
+				forecast.WouldTrigger == nil || *forecast.WouldTrigger != (test.quantity > 0) {
+				t.Fatalf("utilization overlay available=%d quantity=%d reason=%q forecast=%+v", available, quantity, reason, forecast)
+			}
+		})
 	}
 }
 

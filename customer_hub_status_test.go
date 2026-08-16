@@ -15,6 +15,12 @@ import (
 	"time"
 )
 
+type customerHubStatusTargetScannerFunc func(dest ...any) error
+
+func (scan customerHubStatusTargetScannerFunc) Scan(dest ...any) error {
+	return scan(dest...)
+}
+
 func TestCustomerHubStatusJSONIsSanitized(t *testing.T) {
 	now := time.Date(2026, time.August, 15, 10, 30, 0, 0, time.UTC)
 	zero := int64(0)
@@ -203,6 +209,90 @@ func TestCustomerHubProjectionDueLimitsLargeJSONPersistence(t *testing.T) {
 	checkedAt = now.Add(-customerHubProjectionInterval)
 	if !customerHubProjectionDue(&checkedAt, now) {
 		t.Fatal("projection was not due at the persistence interval")
+	}
+}
+
+func TestScanCustomerHubStatusTargetKeepsCooldownState(t *testing.T) {
+	lastExecution := time.Date(2026, time.August, 16, 11, 55, 0, 0, time.UTC)
+	scanner := customerHubStatusTargetScannerFunc(func(dest ...any) error {
+		if len(dest) != 24 {
+			t.Fatalf("scan destinations=%d want 24", len(dest))
+		}
+		*dest[2].(*string) = "hub-selected"
+		*dest[6].(*bool) = true
+		*dest[7].(*bool) = true
+		*dest[8].(*int) = 1
+		*dest[9].(*int) = 4
+		*dest[13].(*int) = 30
+		*dest[14].(*bool) = true
+		*dest[15].(*int) = 10
+		*dest[22].(*int) = 15
+		*dest[23].(**time.Time) = &lastExecution
+		return nil
+	})
+	var target customerHubStatusTarget
+	if err := scanCustomerHubStatusTarget(scanner, &target); err != nil {
+		t.Fatal(err)
+	}
+	if !target.PolicySettings.Enabled || target.PolicySettings.CooldownMinutes != 15 ||
+		target.PolicySettings.LastExecutionAt == nil || !target.PolicySettings.LastExecutionAt.Equal(lastExecution) {
+		t.Fatalf("scanned policy=%+v", target.PolicySettings)
+	}
+}
+
+func TestSnapshotCustomerHubPolicyUtilizationIsProjectionLimitedAndSelectedOnly(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	var fail atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || request.URL.Path != sub2ConcurrencyPath {
+			t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
+		}
+		calls.Add(1)
+		if fail.Load() {
+			http.Error(w, "unavailable", http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"active":8,"capacity":10}}`))
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", BaseURL: server.URL, APIKey: "sub2-admin-api-key",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := CustomerAutoReplenishSettings{Enabled: true, UtilizationTriggerEnabled: true}
+	if got := snapshotCustomerHubPolicyUtilization(t.Context(), adapter, settings, false, now); got != nil {
+		t.Fatalf("non-due projection returned utilization %v", *got)
+	}
+	settings.Enabled = false
+	if got := snapshotCustomerHubPolicyUtilization(t.Context(), adapter, settings, true, now); got != nil {
+		t.Fatalf("unselected policy returned utilization %v", *got)
+	}
+	settings.Enabled = true
+	settings.UtilizationTriggerEnabled = false
+	if got := snapshotCustomerHubPolicyUtilization(t.Context(), adapter, settings, true, now); got != nil {
+		t.Fatalf("disabled utilization trigger returned %v", *got)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("guarded utilization requests=%d want 0", calls.Load())
+	}
+
+	settings.UtilizationTriggerEnabled = true
+	if got := snapshotCustomerHubPolicyUtilization(t.Context(), adapter, settings, true, now); got == nil || *got != 80 {
+		t.Fatalf("sampled utilization=%v want 80", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("due utilization requests=%d want 1", calls.Load())
+	}
+	fail.Store(true)
+	if got := snapshotCustomerHubPolicyUtilization(t.Context(), adapter, settings, true, now); got != nil {
+		t.Fatalf("failed utilization endpoint returned %v", *got)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("failed utilization requests=%d want 2", calls.Load())
 	}
 }
 

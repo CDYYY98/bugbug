@@ -124,7 +124,8 @@ func (repository *CustomerRepository) BuildLocalHubPreviewSnapshot(ctx context.C
 	if settingsErr != nil {
 		settings = defaultCustomerAutoReplenishSettings(now)
 	}
-	forecastLead := customerHubForecastLead(settings)
+	policySettings := customerHubSupplyPolicySettingsForTarget(settings, selected.PublicID)
+	forecastLead := customerHubForecastLead(policySettings)
 	if forecastLead <= 0 {
 		forecastLead = customerHubForecastDefaultLead
 	}
@@ -141,7 +142,9 @@ func (repository *CustomerRepository) BuildLocalHubPreviewSnapshot(ctx context.C
 		note += " (approximate)"
 	}
 	if snapshot.SupplyForecast != nil {
-		_, _, _ = applyCustomerHubSupplyPolicy(snapshot.SupplyForecast, settings, 0, now)
+		capacityReady := !customerHubCapacityRequiredForPolicy(policySettings) || !customerHubCapacityDataIncomplete(snapshot)
+		utilizationPercent := snapshotCustomerHubPolicyUtilization(ctx, adapter, policySettings, capacityReady, now)
+		_, _, _ = applyCustomerHubSupplyPolicy(snapshot.SupplyForecast, policySettings, 0, utilizationPercent, now)
 	}
 	selectedHubID := selected.PublicID
 	status := "healthy"

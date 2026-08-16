@@ -176,6 +176,7 @@ func scanCustomerHubStatusTarget(scanner customerHubStatusTargetScanner, target 
 		&settings.UtilizationTriggerEnabled, &settings.UtilizationThresholdPercent,
 		&settings.ReplenishOnSchedule, &settings.ScheduleQuantity,
 		&settings.ScheduleRemaining, &settings.NextScheduleAt,
+		&settings.CooldownMinutes, &settings.LastExecutionAt,
 	); err != nil {
 		return err
 	}
@@ -255,6 +256,18 @@ func snapshotCustomerHubReadOnlyCapacityAtLead(ctx context.Context, adapter *Cus
 	return adapter.SnapshotCapacity(ctx, now, forecastLead)
 }
 
+func snapshotCustomerHubPolicyUtilization(ctx context.Context, adapter *CustomerHubHTTPAdapter, settings CustomerAutoReplenishSettings, projectionDue bool, now time.Time) *int {
+	if adapter == nil || !projectionDue || !settings.Enabled || !settings.UtilizationTriggerEnabled {
+		return nil
+	}
+	concurrency, err := adapter.SnapshotConcurrency(ctx, now)
+	if err != nil {
+		return nil
+	}
+	percent := concurrency.UtilizationPercent
+	return &percent
+}
+
 func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.Context, now time.Time, limit int) ([]customerHubStatusTarget, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return nil, errors.New("customer repository is not initialized")
@@ -276,7 +289,8 @@ func (repository *CustomerRepository) listCustomerHubStatusTargets(ctx context.C
 		       COALESCE(settings.utilization_threshold_percent, 100),
 		       COALESCE(settings.replenish_on_schedule, FALSE),
 		       COALESCE(settings.schedule_quantity, 1),
-		       COALESCE(settings.schedule_remaining_quantity, 0), settings.next_schedule_at
+		       COALESCE(settings.schedule_remaining_quantity, 0), settings.next_schedule_at,
+		       COALESCE(settings.cooldown_minutes, 0), settings.last_execution_at
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status
 		  ON status.hub_connection_id = connection.id
@@ -329,7 +343,8 @@ func (repository *CustomerRepository) loadCustomerHubStatusTarget(ctx context.Co
 		       COALESCE(settings.utilization_threshold_percent, 100),
 		       COALESCE(settings.replenish_on_schedule, FALSE),
 		       COALESCE(settings.schedule_quantity, 1),
-		       COALESCE(settings.schedule_remaining_quantity, 0), settings.next_schedule_at
+		       COALESCE(settings.schedule_remaining_quantity, 0), settings.next_schedule_at,
+		       COALESCE(settings.cooldown_minutes, 0), settings.last_execution_at
 		FROM customer_hub_connections AS connection
 		LEFT JOIN customer_hub_status_latest AS status ON status.hub_connection_id = connection.id
 		LEFT JOIN customer_auto_replenish_settings AS settings
@@ -415,6 +430,8 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 		sample.Supply = snapshot.SupplyForecast
 		if sample.Supply != nil {
 			settings := target.PolicySettings
+			capacityReady := !customerHubCapacityRequiredForPolicy(settings) || !customerHubCapacityDataIncomplete(snapshot)
+			utilizationPercent := snapshotCustomerHubPolicyUtilization(requestContext, adapter, settings, projectionDue && capacityReady, now)
 			backlog := 0
 			if settings.Enabled {
 				var backlogErr error
@@ -422,10 +439,10 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 				if backlogErr != nil {
 					sample.Supply.PolicyReason = "push_backlog_unavailable"
 				} else {
-					_, _, _ = applyCustomerHubSupplyPolicy(sample.Supply, settings, backlog, now)
+					_, _, _ = applyCustomerHubSupplyPolicy(sample.Supply, settings, backlog, utilizationPercent, now)
 				}
 			} else {
-				_, _, _ = applyCustomerHubSupplyPolicy(sample.Supply, settings, 0, now)
+				_, _, _ = applyCustomerHubSupplyPolicy(sample.Supply, settings, 0, nil, now)
 			}
 		}
 	}

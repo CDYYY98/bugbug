@@ -30,6 +30,7 @@ func TestCustomerHubForecastUIContract(t *testing.T) {
 		`token_trend`,
 		`supply_forecast`,
 		`function hubInsightState(insight,hub,kind)`,
+		`leftTrigger=leftSupply?.would_trigger===true,rightTrigger=rightSupply?.would_trigger===true`,
 		`const HUB_INSIGHT_STATES=new Set(['ready','cold_start','stale','unsupported','unknown','unavailable'])`,
 		`function hubRenderTokenChart(usage,state)`,
 		`function hubRenderSupplyChart(supply,state,policyEnabled=true,etaStrategyEnabled=hubEtaStrategyEnabled())`,

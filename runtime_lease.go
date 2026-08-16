@@ -124,6 +124,31 @@ func clearWorkspaceLeaseStack(ctx context.Context) {
 	stack.held = nil
 }
 
+type skippedPushWorkspacesKey struct{}
+
+func withSkippedPushWorkspaces(ctx context.Context, workspaceIDs []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	skipped := map[string]struct{}{}
+	for _, workspaceID := range workspaceIDs {
+		workspaceID = normalizeHubWorkspaceID(workspaceID)
+		if workspaceID == "" {
+			continue
+		}
+		skipped[workspaceID] = struct{}{}
+	}
+	return context.WithValue(ctx, skippedPushWorkspacesKey{}, skipped)
+}
+
+func skippedPushWorkspacesFrom(ctx context.Context) map[string]struct{} {
+	if ctx == nil {
+		return nil
+	}
+	skipped, _ := ctx.Value(skippedPushWorkspacesKey{}).(map[string]struct{})
+	return skipped
+}
+
 func sortWorkspaceLeaseIDs(workspaceIDs []string) []string {
 	seen := map[string]struct{}{}
 	out := make([]string, 0, len(workspaceIDs))

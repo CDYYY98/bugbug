@@ -946,26 +946,24 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 		return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 updated account response omitted account_id", ErrSupplyOperationUncertain)
 	}
 	if outcome.AccountID <= 0 {
-		matched, matchErr := adapter.ResolveSub2Account(ctx, "", operation.Item.Email, operation.Item.WorkspaceID)
-		if matchErr != nil {
-			log.Printf("customer hub sub2 import omitted account_id hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), matchErr)
-		} else {
-			outcome.AccountID = matched.ID
+		if outcome.Skipped > 0 && outcome.Created == 0 && outcome.Updated == 0 {
+			return SupplyImportReceipt{ExternalReference: name}, nil
 		}
+		return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 import omitted account_id", ErrSupplyOperationUncertain)
 	}
-	// Sub2API applies the requested name when creating an account, but its
-	// update_existing branch only replaces credentials. Explicitly rename an
-	// updated account so its display name stays aligned with the CPA auth-file
-	// name (without the .json suffix).
-	if outcome.Updated > 0 && outcome.AccountID > 0 {
+	if outcome.Updated > 0 {
 		if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
 			log.Printf("customer hub sub2 rename skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
 		}
 	}
-	if outcome.AccountID > 0 {
-		if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
-			log.Printf("customer hub sub2 monitor membership skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
+	if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
+		log.Printf("customer hub sub2 monitor membership skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
+	}
+	if err := adapter.forceEnableSub2Account(ctx, outcome.AccountID); err != nil {
+		if isSub2AccountNotFound(err) {
+			return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 account deleted before schedulable", err)
 		}
+		return SupplyImportReceipt{}, err
 	}
 	receipt := SupplyImportReceipt{ExternalReference: name}
 	receipt.AccountID = outcome.AccountID
@@ -994,6 +992,7 @@ func containsHubGroupID(groupIDs []int, want int) bool {
 type sub2ImportOutcome struct {
 	Created   int
 	Updated   int
+	Skipped   int
 	Failed    int
 	AccountID int64
 }
@@ -1013,7 +1012,8 @@ func parseSub2ImportOutcome(body []byte) (sub2ImportOutcome, error) {
 	if !createdOK || !updatedOK || !failedOK {
 		return sub2ImportOutcome{}, fmt.Errorf("%w: sub2 import response omitted result counters", ErrSupplyOperationUncertain)
 	}
-	outcome := sub2ImportOutcome{Created: created, Updated: updated, Failed: failed}
+	skipped, _ := nonNegativeIntFromAny(stats["skipped"])
+	outcome := sub2ImportOutcome{Created: created, Updated: updated, Skipped: skipped, Failed: failed}
 	if accountID, ok := nonNegativeIntFromAny(stats["account_id"]); ok && accountID > 0 {
 		outcome.AccountID = int64(accountID)
 	}
@@ -1030,22 +1030,46 @@ func parseSub2ImportOutcome(body []byte) (sub2ImportOutcome, error) {
 }
 
 func (adapter *CustomerHubHTTPAdapter) updateSub2AccountName(ctx context.Context, accountID int64, name string) error {
-	return adapter.patchSub2Account(ctx, accountID, map[string]any{"name": name, "schedulable": true}, "rename")
+	return adapter.patchSub2Account(ctx, accountID, map[string]any{"name": name}, "rename")
+}
+
+func (adapter *CustomerHubHTTPAdapter) recoverSub2AccountState(ctx context.Context, accountID int64) error {
+	if accountID <= 0 {
+		return errors.New("sub2 account id must be positive")
+	}
+	request, err := adapter.newJSONRequest(ctx, http.MethodPost, fmt.Sprintf("%s/%d/recover-state", sub2HealthPath, accountID), map[string]any{})
+	if err != nil {
+		return err
+	}
+	response, _, err := adapter.do(request)
+	if err != nil {
+		return nil
+	}
+	if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed {
+		return nil
+	}
+	return nil
+}
+
+func (adapter *CustomerHubHTTPAdapter) forceEnableSub2Account(ctx context.Context, accountID int64) error {
+	_ = adapter.recoverSub2AccountState(ctx, accountID)
+	return adapter.enableSub2AccountScheduling(ctx, accountID)
 }
 
 func (adapter *CustomerHubHTTPAdapter) enableSub2AccountScheduling(ctx context.Context, accountID int64) error {
 	if accountID <= 0 {
 		return errors.New("sub2 account id must be positive")
 	}
-	// Sub2's PUT /accounts/:id UpdateAccountRequest has no schedulable field.
-	// The dedicated toggle is POST /accounts/:id/schedulable.
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, fmt.Sprintf("%s/%d/schedulable", sub2HealthPath, accountID), map[string]any{"schedulable": true})
 	if err != nil {
 		return err
 	}
-	response, _, err := adapter.do(request)
+	response, body, err := adapter.do(request)
 	if err != nil {
 		return fmt.Errorf("%w: sub2 account enable_schedulable request failed", ErrSupplyOperationUncertain)
+	}
+	if response.StatusCode == http.StatusNotFound {
+		return newCustomerHubManagementError("enable_schedulable", response.StatusCode, body, response.Status)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return fmt.Errorf("%w: sub2 account enable_schedulable http_%d", ErrSupplyOperationUncertain, response.StatusCode)
@@ -1215,10 +1239,10 @@ func validateSub2ImportResult(body []byte) error {
 		return err
 	}
 	if outcome.Failed > 0 {
-		return fmt.Errorf("sub2 import reported failure: created=%d updated=%d failed=%d", outcome.Created, outcome.Updated, outcome.Failed)
+		return fmt.Errorf("sub2 import reported failure: created=%d updated=%d skipped=%d failed=%d", outcome.Created, outcome.Updated, outcome.Skipped, outcome.Failed)
 	}
-	if outcome.Created+outcome.Updated != 1 {
-		return fmt.Errorf("%w: sub2 import reported unexpected affected account count: created=%d updated=%d", ErrSupplyOperationUncertain, outcome.Created, outcome.Updated)
+	if outcome.Created+outcome.Updated+outcome.Skipped < 1 {
+		return fmt.Errorf("%w: sub2 import reported unexpected affected account count: created=%d updated=%d skipped=%d", ErrSupplyOperationUncertain, outcome.Created, outcome.Updated, outcome.Skipped)
 	}
 	return nil
 }
@@ -1264,8 +1288,7 @@ func (adapter *CustomerHubHTTPAdapter) importCPA(ctx context.Context, operation 
 			return SupplyImportReceipt{}, fmt.Errorf("cpa import transport failed and auth-file absent")
 		}
 	} else if response.StatusCode == http.StatusPaymentRequired {
-		adapter.rememberCPADeadWorkspaceShort(cpaWorkspaceShortID(operation.Item.WorkspaceID))
-		return SupplyImportReceipt{}, fmt.Errorf("%w: cpa import http_402", errCPAWorkspacePaymentRequired)
+		return SupplyImportReceipt{}, fmt.Errorf("cpa import http_402")
 	} else if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return SupplyImportReceipt{}, fmt.Errorf("cpa import http_%d", response.StatusCode)
 	}
@@ -1398,8 +1421,11 @@ func (adapter *CustomerHubHTTPAdapter) enableCPAAuthFile(ctx context.Context, na
 		return fmt.Errorf("cpa enable transport failed and auth-file absent")
 	}
 	if response.StatusCode == http.StatusPaymentRequired {
-		adapter.rememberCPADeadWorkspaceShort(cpaWorkspaceShortFromFilename(name))
-		return fmt.Errorf("%w: cpa enable http_402", errCPAWorkspacePaymentRequired)
+		present, verifyErr := adapter.authFilePresent(ctx, name, true)
+		if verifyErr == nil && present {
+			return nil
+		}
+		return fmt.Errorf("cpa enable http_402")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		present, verifyErr := adapter.authFilePresent(ctx, name, true)

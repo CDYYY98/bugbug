@@ -27,8 +27,8 @@ func TestOrderNeedsAttentionStateMatrix(t *testing.T) {
 		{name: "hub verifying", order: CustomerPickupOrder{State: "completed", HubPushState: "verifying"}, want: true},
 		{name: "hub retryable", order: CustomerPickupOrder{State: "completed", HubPushState: "retryable"}, want: true},
 		{name: "hub partial", order: CustomerPickupOrder{State: "completed", HubPushState: "partial"}, want: true},
-		{name: "aftercare pending", order: CustomerPickupOrder{State: "completed", AftercareSummary: CustomerAftercareSummary{State: "pending"}}, want: true},
-		{name: "aftercare manual", order: CustomerPickupOrder{State: "completed", AftercareSummary: CustomerAftercareSummary{State: "manual"}}, want: true},
+		{name: "aftercare pending", order: CustomerPickupOrder{State: "completed", AftercareSummary: CustomerAftercareSummary{State: "pending"}}, want: false},
+		{name: "aftercare manual", order: CustomerPickupOrder{State: "completed", AftercareSummary: CustomerAftercareSummary{State: "manual"}}, want: false},
 		{name: "completed", order: CustomerPickupOrder{State: "completed", HubPushState: "succeeded", AftercareSummary: CustomerAftercareSummary{State: "succeeded"}}},
 		{name: "completed with skips", order: CustomerPickupOrder{State: "completed", HubPushState: "completed_with_skips", AftercareSummary: CustomerAftercareSummary{State: "not_started"}}},
 		{name: "cancelled", order: CustomerPickupOrder{State: "cancelled"}},
@@ -213,8 +213,6 @@ func TestCustomerAttentionSQLMatchesActionableStates(t *testing.T) {
 		"push_job.state IN ('queued','running','retryable')",
 		"operation.state IN ('queued','running','uncertain','retryable')",
 		"scoped.state IN ('waiting_inventory','ready','partial','uncertain')",
-		"DISTINCT ON (candidate.hub_id)",
-		"ON hub.id=repush.hub_id\n\t AND hub.organization_id=$1",
 	} {
 		if !strings.Contains(customerAttentionOrdersCTE, fragment) {
 			t.Fatalf("attention query missing %q", fragment)

@@ -162,7 +162,8 @@ func customerHubProjectionDue(lastChecked *time.Time, now time.Time) bool {
 }
 
 func customerHubExplicitDisabledScanDue(hubType string, projectionDue bool) bool {
-	return strings.EqualFold(strings.TrimSpace(hubType), "cpa") || projectionDue
+	_ = projectionDue
+	return strings.EqualFold(strings.TrimSpace(hubType), "cpa")
 }
 
 type customerHubStatusTargetScanner interface {
@@ -423,20 +424,18 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 	sample.hubType = config.HubType
 	// Disabled-account discovery is an independent management read. Capacity
 	// may fail because a monitor group is stale or temporarily unavailable, but
-	// that must not suppress the explicit 401/429 inventory scan. CPA uses at
-	// most 20 exact local filenames per round; the full Sub2 scan runs only with
-	// the one-minute projection sample.
+	// that must not suppress CPA's named disabled scan. Sub2 no longer does a
+	// full ListSub2Accounts disabled sweep on the sampler path (B-ID-02).
 	if customerHubExplicitDisabledScanDue(config.HubType, projectionDue) {
 		defer func() {
 			disabledContext, disabledCancel := context.WithTimeout(ctx, customerHubStatusRequestTimeout)
 			defer disabledCancel()
-			if strings.EqualFold(strings.TrimSpace(config.HubType), "cpa") {
-				sample.disabledSignals, sample.disabledScanErr = repository.scanCustomerHubCPAExplicitDisabledSignals(
-					disabledContext, target, adapter,
-				)
+			if !strings.EqualFold(strings.TrimSpace(config.HubType), "cpa") {
 				return
 			}
-			sample.disabledSignals, sample.disabledScanErr = adapter.ScanExplicitDisabledWorkspaceSignals(disabledContext)
+			sample.disabledSignals, sample.disabledScanErr = repository.scanCustomerHubCPAExplicitDisabledSignals(
+				disabledContext, target, adapter,
+			)
 		}()
 	}
 	forecastLead := time.Duration(max(target.ForecastLeadMinutes, 0)) * time.Minute

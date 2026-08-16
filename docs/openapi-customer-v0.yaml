@@ -411,6 +411,19 @@ paths:
             enum: [sub2, cpa]
             default: sub2
           description: sub2 returns a standard Sub2 JSON document; cpa returns a ZIP containing manifest.json and one CPA auth-file per account.
+        - name: push
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [failed]
+          description: When `failed`, return only seats whose latest Hub import is cancelled, retryable, failed, or uncertain.
+        - name: hub
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Hub public id required with `push=failed`.
       responses:
         "200":
           description: Completed order artifact
@@ -700,7 +713,7 @@ paths:
     get:
       tags: [pickup]
       summary: Live orders that still need customer attention
-      description: Includes open fulfillment, active/retryable Hub push, and pending/manual 401 aftercare states. This live queue intentionally has no snapshot.
+      description: Includes open fulfillment and active/retryable Hub push. Aftercare.manual does not pin this queue.
       security:
         - CustomerSession: []
         - CustomerToken: []
@@ -1649,6 +1662,13 @@ components:
           enum: [queued, running, succeeded, retryable, failed]
         job_error:
           type: string
+        error_code:
+          type: string
+          enum: ["402", "401", "429", "5xx", "lease_busy", "timeout"]
+          description: Short Hub-chip code. `402` covers workspace 402 / ws_killed. `401` is management-key only.
+        error_label:
+          type: string
+          description: Chip copy. Skipped seats use 已跳过; retryable codes use 重试中.
     CustomerAftercareSummary:
       type: object
       required: [detected_401, reauthorized, repushed, total, pending, succeeded, manual, state]
@@ -1669,7 +1689,8 @@ components:
           type: integer
         state:
           type: string
-          enum: [not_started, pending, succeeded, manual]
+          enum: [not_started, pending, succeeded]
+          description: Aftercare is informational. `manual` is classified as pending and does not pin the attention queue.
     CustomerAftercareTarget:
       type: object
       required: [ordinal, hub_id, hub_type, label, state]

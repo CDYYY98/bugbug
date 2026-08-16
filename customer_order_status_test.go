@@ -42,7 +42,7 @@ func TestClassifyAftercareSummary(t *testing.T) {
 	}{
 		{"no targets", CustomerAftercareSummary{}, "not_started"},
 		{"pending", CustomerAftercareSummary{Total: 2, Succeeded: 1, Pending: 1}, "pending"},
-		{"manual wins", CustomerAftercareSummary{Total: 2, Succeeded: 1, Manual: 1}, "manual"},
+		{"manual is not terminal", CustomerAftercareSummary{Total: 2, Succeeded: 1, Manual: 1}, "pending"},
 		{"all verified", CustomerAftercareSummary{Total: 2, Succeeded: 2}, "succeeded"},
 	}
 	for _, test := range tests {

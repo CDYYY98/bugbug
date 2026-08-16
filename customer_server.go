@@ -401,9 +401,27 @@ func (s *Server) customerDownloadPickupOrder(w http.ResponseWriter, r *http.Requ
 		writeError(w, err, http.StatusBadRequest)
 		return
 	}
-	filename, contentType, payload, err := s.customers.DownloadPickupArtifact(r.Context(), principal, r.PathValue("id"), format, time.Now())
+	pushFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("push")))
+	hubPublicID := strings.TrimSpace(r.URL.Query().Get("hub"))
+	if pushFilter != "" && pushFilter != "failed" {
+		writeError(w, errors.New("下载参数无效"), http.StatusBadRequest)
+		return
+	}
+	if pushFilter == "failed" && hubPublicID == "" {
+		writeError(w, errors.New("下载失败号需要指定 Hub"), http.StatusBadRequest)
+		return
+	}
+	if pushFilter == "failed" && format != pickupDownloadSub2 {
+		writeError(w, errors.New("下载失败号仅支持 Sub2 JSON"), http.StatusBadRequest)
+		return
+	}
+	filename, contentType, payload, err := s.customers.DownloadPickupArtifactFiltered(r.Context(), principal, r.PathValue("id"), format, pushFilter, hubPublicID, time.Now())
 	if errors.Is(err, ErrPickupNotFound) {
 		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, ErrHubNotFound) {
+		writeError(w, errors.New("订单或 Hub 不存在"), http.StatusNotFound)
 		return
 	}
 	if errors.Is(err, ErrPickupNotReady) {
@@ -478,41 +496,10 @@ func (s *Server) customerPushPickupOrder(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) customerRefreshPickupOrderAftercare(w http.ResponseWriter, r *http.Request) {
-	principal, ok := s.requireCustomerSession(w, r)
-	if !ok {
+	if _, ok := s.requireCustomerSession(w, r); !ok {
 		return
 	}
-	if !retail401RecoveryEnabled() {
-		writeErrorContract(w, errors.New("散户 401 自动补授权未开启"), http.StatusConflict, "retail_401_recovery_disabled", "", nil)
-		return
-	}
-	if ok, retry := s.apiLimiter.allowRetail401Refresh(principal.OrganizationID, time.Now()); !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
-		writeErrorContract(w, errors.New("检查 401 过于频繁，请稍后再试"), http.StatusTooManyRequests, "rate_limited", "", nil)
-		return
-	}
-	order, err := s.customers.RefreshPickupOrderAftercare(r.Context(), principal, r.PathValue("id"), time.Now().UTC(), nil, nil)
-	if errors.Is(err, ErrPickupNotFound) {
-		writeError(w, errors.New("订单不存在"), http.StatusNotFound)
-		return
-	}
-	if errors.Is(err, ErrRetail401RecoveryDisabled) {
-		writeErrorContract(w, errors.New("散户 401 自动补授权未开启"), http.StatusConflict, "retail_401_recovery_disabled", "", nil)
-		return
-	}
-	if errors.Is(err, ErrRetail401RepairInProgress) {
-		writeErrorContract(w, errors.New("该账号正在补授权，请稍后再试"), http.StatusConflict, "retail_401_repair_in_progress", "", nil)
-		return
-	}
-	if errors.Is(err, ErrRetail401OrderExpired) {
-		writeErrorContract(w, errors.New("订单交付已过期，不再补授权"), http.StatusConflict, "retail_401_order_expired", "", nil)
-		return
-	}
-	if err != nil {
-		writeError(w, errors.New("检查 401 暂时失败"), http.StatusServiceUnavailable)
-		return
-	}
-	writeJSON(w, order, http.StatusOK)
+	writeErrorContract(w, errors.New("检查 401 已停用"), http.StatusGone, "aftercare_refresh_retired", "", nil)
 }
 
 func (s *Server) customerListOrders(w http.ResponseWriter, r *http.Request) {

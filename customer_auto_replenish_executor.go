@@ -179,10 +179,6 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 			result.Reason = "push_backlog_unavailable"
 			return result, nil
 		}
-		if pushBacklog >= autoReplenishPushBacklogLimit() {
-			result.Reason = "push_backlog_limit"
-			return result, nil
-		}
 		decisionAvailable, hubForecastTriggered := customerHubForecastDecision(
 			snapshot, pushBacklog, customerHubForecastThreshold(settings), settings.ProjectedInterruptionEnabled,
 		)
@@ -884,28 +880,12 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	capacityUnavailable := false
 	approximate := false
 	forecastTriggered := false
-	proxyFallbackDirect := false
 	var utilizationPercent *int
 	for _, config := range configs {
 		adapter, adapterErr := NewCustomerHubHTTPAdapter(config, client)
 		if adapterErr != nil {
 			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "hub_adapter_invalid", redactedAutoReplenishError(adapterErr, "Hub 配置不可用"), nil, now)
 			return false, nil
-		}
-		if config.Sub2ProxyID != nil && *config.Sub2ProxyID > 0 {
-			proxyCheckCtx, proxyCheckCancel := context.WithTimeout(ctx, 5*time.Second)
-			proxyHealth, proxyHealthErr := adapter.CheckSub2ProxyHealth(proxyCheckCtx, *config.Sub2ProxyID)
-			proxyCheckCancel()
-			if proxyHealthErr != nil || !proxyHealth.ProbeKnown {
-				repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "sub2_proxy_health_unknown", "Sub2API 代理状态无法确认，已暂停本轮补池", nil, now)
-				return false, nil
-			}
-			if proxyHealth.Healthy {
-				_ = repository.observeSub2ProxySuccess(ctx, policy.Principal.OrganizationID, config.InternalID, *config.Sub2ProxyID, now)
-			} else {
-				proxyFallbackDirect = true
-				repository.observeSub2ProxyFailureForOrder(ctx, policy.Principal, config, *config.Sub2ProxyID, now)
-			}
 		}
 		var snapshot CustomerHubCapacitySnapshot
 		var snapshotErr error
@@ -943,10 +923,6 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "push_backlog_unavailable", redactedAutoReplenishError(backlogErr, "待推送库存统计失败"), &available, now)
 			return false, nil
 		}
-		if pushBacklog >= autoReplenishPushBacklogLimit() {
-			repository.setAutoReplenishPolicyStatus(ctx, policy, "blocked_hub", "push_backlog_limit", fmt.Sprintf("Hub %s 待推送账号 %d 个达到安全上限", config.HubID, pushBacklog), &available, now)
-			return false, nil
-		}
 		decisionAvailable, hubForecastTriggered := customerHubForecastDecision(
 			snapshot, pushBacklog, forecastThreshold, policy.ProjectedInterruptionEnabled,
 		)
@@ -977,9 +953,6 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	}
 	if capacityUnavailable && quantity >= 1 {
 		reason = reason + "_capacity_soft"
-	}
-	if proxyFallbackDirect {
-		reason += "_proxy_fallback_direct"
 	}
 	if quantity < 1 {
 		if policy.UtilizationTriggerEnabled && reason == "utilization_unavailable" {
@@ -2414,21 +2387,6 @@ func (repository *CustomerRepository) blockAutoReplenishHub(ctx context.Context,
 		); err != nil {
 			return err
 		}
-	} else {
-		var nextSettingsVersion int64
-		err = tx.QueryRow(persistCtx, `
-			UPDATE customer_auto_replenish_settings
-			SET policy_state='blocked_hub', last_trigger_reason='hub_push_blocked',
-			    last_error=$2, updated_at=clock_timestamp(), version=version+1
-			WHERE organization_id=$1 AND version=$3
-			RETURNING version`, run.Principal.OrganizationID,
-			message, autoReplenishRunSettingsVersion(run)).Scan(&nextSettingsVersion)
-		if err != nil {
-			return err
-		}
-		if err := updateAutoReplenishRunSettingsVersion(persistCtx, tx, run, nextSettingsVersion); err != nil {
-			return err
-		}
 	}
 	return tx.Commit(persistCtx)
 }
@@ -2449,7 +2407,7 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 	case "blocked_hub":
 		policyState = "blocked_hub"
 	case "failed":
-		policyState = "manual_review"
+		policyState = "cooldown"
 	case "uncertain":
 		// Legacy terminal path: completed_at is set; do not enter manual_review latch.
 		policyState = "cooldown"
@@ -2512,7 +2470,7 @@ func (repository *CustomerRepository) finishAutoReplenishRun(ctx context.Context
 		// Finish the historical run, but leave the customer's newer policy intact.
 		return tx.Commit(persistCtx)
 	}
-	manualReview := state == "failed"
+	manualReview := false
 	var nextSettingsVersion int64
 	err = tx.QueryRow(persistCtx, `
 		UPDATE customer_auto_replenish_settings

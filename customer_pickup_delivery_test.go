@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -208,92 +206,48 @@ func TestAutoReplenishProxyBindingIsScopedToBoundHub(t *testing.T) {
 	}
 }
 
-func TestPickupHubAdapterFallsBackDirectWhenSub2ProxyIsUnhealthy(t *testing.T) {
+func TestPickupHubAdapterKeepsConfiguredProxyWithoutHealthProbe(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
-	for _, healthy := range []bool{true, false} {
-		name := "unhealthy"
-		if healthy {
-			name = "healthy"
-		}
-		t.Run(name, func(t *testing.T) {
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost || r.URL.Path != sub2ProxiesPath+"/42"+sub2ProxyTestPathSuffix {
-					http.NotFound(w, r)
-					return
-				}
-				if r.Header.Get("x-api-key") != "proxy-health-key" {
-					http.Error(w, "missing key", http.StatusUnauthorized)
-					return
-				}
-				_, _ = w.Write([]byte(`{"code":0,"data":{"success":` + fmt.Sprint(healthy) + `,"latency_ms":10}}`))
-			}))
-			defer server.Close()
-
-			proxyID := int64(42)
-			adapter, config, fallbackDirect, err := newPickupHubAdapterWithProxyFallback(
-				context.Background(),
-				CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "proxy-health-key"},
-				server.Client(),
-				&proxyID,
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if adapter == nil || fallbackDirect == healthy {
-				t.Fatalf("adapter=%v fallback_direct=%v healthy=%v", adapter != nil, fallbackDirect, healthy)
-			}
-			payload := BuildSub2ImportPayload(`{"access_token":"x"}`, "account", nil, 1, 0, false, config.Sub2ProxyID)
-			if healthy {
-				if config.Sub2ProxyID == nil || *config.Sub2ProxyID != proxyID || adapter.config.Sub2ProxyID == nil {
-					t.Fatalf("healthy proxy was not bound: config=%#v adapter=%#v", config.Sub2ProxyID, adapter.config.Sub2ProxyID)
-				}
-				if payload["proxy_id"] != proxyID {
-					t.Fatalf("healthy import payload proxy_id = %#v", payload["proxy_id"])
-				}
-			} else if config.Sub2ProxyID != nil || adapter.config.Sub2ProxyID != nil {
-				t.Fatalf("unhealthy proxy survived direct fallback: config=%#v adapter=%#v", config.Sub2ProxyID, adapter.config.Sub2ProxyID)
-			} else if _, exists := payload["proxy_id"]; exists {
-				t.Fatalf("direct fallback payload still contains proxy_id: %#v", payload)
-			}
-		})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("adapter must not probe proxy health: %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	proxyID := int64(42)
+	adapter, config, fallbackDirect, err := newPickupHubAdapterWithProxyFallback(
+		context.Background(),
+		CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "proxy-health-key"},
+		server.Client(),
+		&proxyID,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adapter == nil || fallbackDirect {
+		t.Fatalf("adapter=%v fallback_direct=%v", adapter != nil, fallbackDirect)
+	}
+	if config.Sub2ProxyID == nil || *config.Sub2ProxyID != proxyID {
+		t.Fatalf("proxy_id not bound: %#v", config.Sub2ProxyID)
+	}
+	payload := BuildSub2ImportPayload(`{"access_token":"x"}`, "account", nil, 1, 0, false, config.Sub2ProxyID)
+	if payload["proxy_id"] != proxyID {
+		t.Fatalf("import payload proxy_id = %#v", payload["proxy_id"])
 	}
 }
 
-func TestPickupHubAdapterDoesNotFallbackWhenProxyProbeIsNotTrustworthy(t *testing.T) {
+func TestPickupHubAdapterDoesNotProbeProxyHealth(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
-	tests := []struct {
-		name string
-		body string
-		code int
-	}{
-		{name: "management unauthorized", body: `{"detail":"invalid api key"}`, code: http.StatusUnauthorized},
-		{name: "malformed success", body: `not-json`, code: http.StatusOK},
-		{name: "missing probe result", body: `{"code":0,"data":{"message":"ok"}}`, code: http.StatusOK},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != sub2ProxiesPath+"/42"+sub2ProxyTestPathSuffix {
-					http.NotFound(w, r)
-					return
-				}
-				w.WriteHeader(test.code)
-				_, _ = w.Write([]byte(test.body))
-			}))
-			defer server.Close()
-			proxyID := int64(42)
-			_, _, fallback, err := newPickupHubAdapterWithProxyFallback(
-				context.Background(),
-				CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "admin-key"},
-				server.Client(), &proxyID,
-			)
-			if err == nil || !errors.Is(err, ErrCustomerSub2ProxyHealthUnavailable) {
-				t.Fatalf("expected health-unavailable error, got fallback=%v err=%v", fallback, err)
-			}
-			if fallback {
-				t.Fatal("untrustworthy proxy probe must not enable direct fallback")
-			}
-		})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("untrustworthy probe must not run: %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	proxyID := int64(42)
+	adapter, config, fallback, err := newPickupHubAdapterWithProxyFallback(
+		context.Background(),
+		CustomerHubAdapterConfig{HubType: "sub2api", BaseURL: server.URL, APIKey: "admin-key"},
+		server.Client(), &proxyID,
+	)
+	if err != nil || fallback || adapter == nil || config.Sub2ProxyID == nil || *config.Sub2ProxyID != proxyID {
+		t.Fatalf("expected bound proxy without probe, adapter=%v fallback=%v err=%v proxy=%v", adapter != nil, fallback, err, config.Sub2ProxyID)
 	}
 }
 
@@ -427,4 +381,52 @@ func bytesReplaceForTest(value json.RawMessage, old, replacement string) json.Ra
 func containsJSONKey(payload []byte, key string) bool {
 	var object map[string]json.RawMessage
 	return json.Unmarshal(payload, &object) == nil && object[key] != nil
+}
+
+func TestPickupPushLeaseWorkspaceIDs_B_ISO_10_D_01(t *testing.T) {
+	now := time.Date(2026, time.August, 17, 6, 0, 0, 0, time.UTC)
+	items := []SupplyDeliveryItem{
+		{ID: "item-1", WorkspaceID: "ws-a"},
+		{ID: "item-2", WorkspaceID: "ws-b"},
+		{ID: "item-3", WorkspaceID: "ws-c"},
+		{ID: "item-4", WorkspaceID: "ws-d"},
+		{ID: "item-5", WorkspaceID: "ws-killed"},
+	}
+	latest := map[string]pickupPushLatestImport{
+		"item-1": {state: "succeeded", updatedAt: now.Add(-time.Hour)},
+		"item-2": {state: "cancelled", updatedAt: now.Add(-time.Hour)},
+		"item-3": {state: "retryable", updatedAt: now.Add(-time.Minute)},
+	}
+	got := pickupPushLeaseWorkspaceIDs(items, latest, now, 100, func(workspaceID string) string {
+		if workspaceID == "ws-killed" {
+			return "ws_killed"
+		}
+		return ""
+	})
+	if len(got) != 2 || got[0] != "ws-c" || got[1] != "ws-d" {
+		t.Fatalf("lease workspaces=%v want [ws-c ws-d]", got)
+	}
+
+	wave := pickupPushLeaseWorkspaceIDs(items[:4], nil, now, 1, nil)
+	if len(wave) != 1 || wave[0] != "ws-a" {
+		t.Fatalf("claim-limit lease=%v want [ws-a]", wave)
+	}
+
+	unique := pickupPushLeaseWorkspaceIDs([]SupplyDeliveryItem{
+		{ID: "a", WorkspaceID: "same"},
+		{ID: "b", WorkspaceID: "same"},
+		{ID: "c", WorkspaceID: "other"},
+	}, nil, now, 100, nil)
+	if len(unique) != 2 || unique[0] != "same" || unique[1] != "other" {
+		t.Fatalf("unique lease=%v", unique)
+	}
+
+	freshRunning := pickupPushLeaseWorkspaceIDs(
+		[]SupplyDeliveryItem{{ID: "run", WorkspaceID: "ws-run"}},
+		map[string]pickupPushLatestImport{"run": {state: "running", updatedAt: now.Add(-time.Second)}},
+		now, 100, nil,
+	)
+	if len(freshRunning) != 0 {
+		t.Fatalf("fresh running must not be leased: %v", freshRunning)
+	}
 }

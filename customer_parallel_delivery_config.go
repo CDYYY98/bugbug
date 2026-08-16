@@ -215,6 +215,30 @@ func hubDeliveryPerHubWeight() int {
 }
 
 // hubPushInFlightSlots clamps requested concurrency to the per-hub in-flight cap.
+func hubPushWriteConcurrency(hubType string, accountConc, itemCount int) int {
+	if accountConc < 1 {
+		accountConc = 1
+	}
+	n := accountConc
+	if itemCount > 0 && itemCount < n {
+		n = itemCount
+	}
+	switch strings.ToLower(strings.TrimSpace(hubType)) {
+	case "sub2api":
+		if n > 8 {
+			n = 8
+		}
+	case "cpa":
+		if n > 16 {
+			n = 16
+		}
+	}
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
 func hubPushInFlightSlots(requested int) int {
 	if requested < 1 {
 		requested = 1

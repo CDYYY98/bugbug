@@ -222,7 +222,7 @@ func TestCustomerHubExplicitDisabledScanDue(t *testing.T) {
 		{name: "CPA between projection samples", hubType: "cpa", want: true},
 		{name: "CPA projection sample", hubType: "CPA", projectionDue: true, want: true},
 		{name: "Sub2 between projection samples", hubType: "sub2api", want: false},
-		{name: "Sub2 projection sample", hubType: "sub2api", projectionDue: true, want: true},
+		{name: "Sub2 projection sample", hubType: "sub2api", projectionDue: true, want: false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -832,8 +832,8 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 	if got := capacityReads.Load(); got != 1 {
 		t.Fatalf("capacity reads=%d want 1", got)
 	}
-	if got := disabledReads.Load(); got != 1 {
-		t.Fatalf("disabled scans=%d want 1", got)
+	if got := disabledReads.Load(); got != 0 {
+		t.Fatalf("B-ID-02: Sub2 sampler disabled scans=%d want 0", got)
 	}
 	if got := usageReads.Load(); got != 1 {
 		t.Fatalf("usage reads=%d want 1", got)

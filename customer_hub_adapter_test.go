@@ -49,8 +49,11 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload["concurrency"].(float64) != 77 || payload["priority"].(float64) != 4 || payload["load_factor"].(float64) != 81 || payload["schedulable"] != true || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
+		if payload["concurrency"].(float64) != 77 || payload["priority"].(float64) != 4 || payload["load_factor"].(float64) != 81 || payload["update_existing"].(bool) != false || payload["confirm_mixed_channel_risk"].(bool) != true {
 			t.Fatalf("unexpected payload flags: %#v", payload)
+		}
+		if _, exists := payload["schedulable"]; exists {
+			t.Fatalf("import JSON must not send schedulable: %#v", payload)
 		}
 		credentialExtras, ok := payload["credential_extras"].(map[string]any)
 		if !ok {
@@ -237,10 +240,14 @@ func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 			if payload["name"] != wantName {
 				t.Fatalf("updated account name = %v, want %q", payload["name"], wantName)
 			}
-			if payload["schedulable"] != true {
-				t.Fatalf("re-added account schedulable = %v, want true", payload["schedulable"])
+			if _, exists := payload["schedulable"]; exists {
+				t.Fatalf("PUT rename must not send schedulable: %#v", payload)
 			}
 			_, _ = w.Write([]byte(`{"data":{"id":321,"name":"ok"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == sub2HealthPath+"/321/recover-state":
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == sub2HealthPath+"/321/schedulable":
+			_, _ = w.Write([]byte(`{"success":true}`))
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
@@ -439,6 +446,7 @@ func TestValidateSub2ImportResult(t *testing.T) {
 		{name: "created", body: `{"created":1,"updated":0,"failed":0}`},
 		{name: "updated nested", body: `{"data":{"created":0,"updated":1,"failed":0}}`},
 		{name: "explicit failure", body: `{"created":0,"updated":0,"failed":1}`, wantError: true},
+		{name: "skipped is success", body: `{"created":0,"updated":0,"skipped":1,"failed":0}`},
 		{name: "zero effect", body: `{"created":0,"updated":0,"failed":0}`, wantError: true, uncertain: true},
 		{name: "missing counters", body: `{"ok":true}`, wantError: true, uncertain: true},
 		{name: "invalid json", body: `not-json`, wantError: true, uncertain: true},
@@ -1133,7 +1141,40 @@ func TestSub2HTTPAdapterUsesAdminAPIKeyOnly(t *testing.T) {
 	}
 }
 
-func TestSub2HTTPAdapterSucceedsWhenImportOmitsAccountIDAndListFails(t *testing.T) {
+func TestSub2HTTPAdapterSkippedWithoutAccountID_B_S2_04(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 17, 6, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-skipped", "item-skipped", "identity-skipped", "skipped@example.com", "workspace-skipped", 1, now)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == sub2ImportPath {
+			_, _ = w.Write([]byte(`{"created":0,"updated":0,"skipped":1,"failed":0}`))
+			return
+		}
+		t.Fatalf("B-S2-04: skipped without account_id must not resolve, list, or force-enable: %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_skipped", BaseURL: server.URL, APIKey: "sub2-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := RunSupplyImportBatch(t.Context(), adapter, item.OrderID, []SupplyDeliveryItem{item}, 1, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].State != supplyOperationSucceeded {
+		t.Fatalf("result=%#v, want succeeded skipped import", results)
+	}
+	if results[0].Receipt.AccountID != 0 {
+		t.Fatalf("account id=%d, want 0 for official skipped without account_id", results[0].Receipt.AccountID)
+	}
+}
+
+func TestSub2HTTPAdapterOmitsAccountIDWithoutListing_B_S2_05(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 15, 2, 0, 0, 0, time.UTC)
 	item := sub2AdapterFixtureItem(t, "order-omit-id", "item-omit-id", "identity-omit-id", "omit@example.com", "workspace-omit", 1, now)
@@ -1145,11 +1186,7 @@ func TestSub2HTTPAdapterSucceedsWhenImportOmitsAccountIDAndListFails(t *testing.
 			_, _ = w.Write([]byte(`{"created":1,"updated":0,"failed":0}`))
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.Path == sub2HealthPath {
-			http.Error(w, "list unavailable", http.StatusBadGateway)
-			return
-		}
-		t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		t.Fatalf("B-S2-05: omitted account_id must not list or resolve: %s %s", r.Method, r.URL.Path)
 	}))
 	defer server.Close()
 	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
@@ -1162,11 +1199,11 @@ func TestSub2HTTPAdapterSucceedsWhenImportOmitsAccountIDAndListFails(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(results) != 1 || results[0].State != supplyOperationSucceeded {
-		t.Fatalf("result=%#v, want succeeded without resolved account id", results)
+	if len(results) != 1 || results[0].State != supplyOperationUncertain {
+		t.Fatalf("result=%#v, want uncertain without Resolve/list", results)
 	}
 	if results[0].Receipt.AccountID != 0 {
-		t.Fatalf("account id=%d, want 0 when list_accounts fails", results[0].Receipt.AccountID)
+		t.Fatalf("account id=%d, want 0 when import omitted account_id", results[0].Receipt.AccountID)
 	}
 }
 

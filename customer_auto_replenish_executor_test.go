@@ -757,6 +757,13 @@ func TestManualReviewBlocksNewAutoReplenishClaim(t *testing.T) {
 	if !strings.Contains(text, "$3::int * interval '1 second'") {
 		t.Fatal("sweeper must use typed interval arithmetic, not bare make_interval param")
 	}
+	if !strings.Contains(text, `manualReview := false`) {
+		t.Fatal("B-BUY-04: failed finish must not latch policy_state=manual_review")
+	}
+	if strings.Contains(text, `case "failed":
+		policyState = "manual_review"`) {
+		t.Fatal("B-BUY-04: AR failed must not write policy_state=manual_review")
+	}
 }
 
 func TestAutoReplenishMigrationBackfillsHistoricalWatermarksBeforeRuntimeUse(t *testing.T) {

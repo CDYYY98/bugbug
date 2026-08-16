@@ -28,7 +28,22 @@ func sub2MonitorGroupResponseBody(path string) ([]byte, bool) {
 	return raw, true
 }
 
+func serveSub2ForceEnableAPI(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	if strings.HasSuffix(r.URL.Path, "/recover-state") || strings.HasSuffix(r.URL.Path, "/schedulable") {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
+		return true
+	}
+	return false
+}
+
 func serveSub2MonitorGroupAPI(w http.ResponseWriter, r *http.Request) bool {
+	if serveSub2ForceEnableAPI(w, r) {
+		return true
+	}
 	if r.Method == http.MethodPost && r.URL.Path == sub2GroupsPath {
 		var payload map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {

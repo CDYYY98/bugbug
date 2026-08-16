@@ -383,6 +383,9 @@ func TestSnapshotSub2CapacityRequiresMonitorGroupFilter(t *testing.T) {
 		if serveSub2MonitorGroupAPI(w, r) {
 			return
 		}
+		if serveSub2UsageSnapshotAPIForUsageTests(w, r) {
+			return
+		}
 		if r.Method != http.MethodGet || r.URL.Path != sub2HealthPath {
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
 		}

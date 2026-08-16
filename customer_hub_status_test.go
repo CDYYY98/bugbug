@@ -191,6 +191,21 @@ func TestCustomerHubUsageDueHonorsPerHubOneMinuteReadLimit(t *testing.T) {
 	}
 }
 
+func TestCustomerHubProjectionDueLimitsLargeJSONPersistence(t *testing.T) {
+	now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+	if !customerHubProjectionDue(nil, now) {
+		t.Fatal("first projection was not due")
+	}
+	checkedAt := now.Add(-customerHubProjectionInterval + time.Second)
+	if customerHubProjectionDue(&checkedAt, now) {
+		t.Fatal("projection became due before the persistence interval")
+	}
+	checkedAt = now.Add(-customerHubProjectionInterval)
+	if !customerHubProjectionDue(&checkedAt, now) {
+		t.Fatal("projection was not due at the persistence interval")
+	}
+}
+
 func TestCustomerHubStatusErrorCodeMapping(t *testing.T) {
 	tests := []struct {
 		name string
@@ -479,6 +494,109 @@ func TestCustomerHubStatusTenantIsolationAndRBAC(t *testing.T) {
 	}
 	if !customerHubManager(ownerA) || !customerHubManager(CustomerPrincipal{Role: "customer_operator"}) || customerHubManager(viewer) {
 		t.Fatalf("unexpected Hub role matrix owner=%v operator=%v viewer=%v", customerHubManager(ownerA), customerHubManager(CustomerPrincipal{Role: "customer_operator"}), customerHubManager(viewer))
+	}
+}
+
+func TestCustomerHubStatusProjectionPersistenceIsRateLimited(t *testing.T) {
+	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CODEXFLOW_TEST_DATABASE_URL is not configured")
+	}
+	t.Setenv("CODEXFLOW_MASTER_KEY", fmt.Sprintf("%064x", 0))
+
+	ctx := context.Background()
+	database, err := OpenSupplyPostgres(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resetCustomerTestData(t, database)
+	resetSupplyTestData(t, database)
+	defer func() {
+		resetCustomerTestData(t, database)
+		resetSupplyTestData(t, database)
+	}()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	repository := NewCustomerRepository(database)
+	owner := mustCreateCustomerHubStatusTestCustomer(t, repository, "projection-rate-limit", now)
+	hub := mustCreateCustomerHubStatusTestHub(t, repository, owner, "projection-rate-limit", "projection-rate-limit-key", now)
+	target, err := repository.loadCustomerHubStatusTarget(ctx, owner, hub.PublicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := int64(0)
+	usage := &CustomerHubTokenTrend{
+		State:       "ready",
+		Scope:       "hub_instance",
+		ObservedAt:  now,
+		WindowStart: now.Add(-time.Hour),
+		WindowEnd:   now,
+		Granularity: "hour",
+		SampleHours: 1,
+		Confidence:  "exact",
+		Points: []CustomerHubTokenTrendPoint{{
+			BucketAt: now.Add(-time.Hour),
+			Requests: 1,
+		}},
+	}
+	supply := &CustomerHubSupplyForecast{
+		State:        "ready",
+		ObservedAt:   now,
+		AvailableNow: 1,
+		Confidence:   "exact",
+		Reason:       "expiry_curve_ready",
+		Points: []CustomerHubSupplyPoint{{
+			At:                  now,
+			SchedulableAccounts: 1,
+		}},
+	}
+	if err := repository.saveCustomerHubStatus(ctx, target, customerHubStatusSample{
+		State: "healthy", ObservedAt: now, SchedulableAccounts: &zero,
+		AccountConcurrency: 7, ConfiguredCapacity: &zero,
+		ProjectionCheckedAt: &now, UsageTrend: usage, Supply: supply,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	var initialUsage, initialSupply string
+	var initialProjection time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT usage_json::text, supply_json::text, projection_checked_at
+		FROM customer_hub_status_latest
+		WHERE hub_connection_id=$1::uuid`, target.ConnectionID).Scan(
+		&initialUsage, &initialSupply, &initialProjection,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	nextSampleAt := now.Add(5 * time.Second)
+	if err := repository.saveCustomerHubStatus(ctx, target, customerHubStatusSample{
+		State: "healthy", ObservedAt: nextSampleAt, SchedulableAccounts: &zero,
+		AccountConcurrency: 7, ConfiguredCapacity: &zero,
+	}, nextSampleAt); err != nil {
+		t.Fatal(err)
+	}
+
+	var currentUsage, currentSupply string
+	var currentProjection time.Time
+	if err := database.pool.QueryRow(ctx, `
+		SELECT usage_json::text, supply_json::text, projection_checked_at
+		FROM customer_hub_status_latest
+		WHERE hub_connection_id=$1::uuid`, target.ConnectionID).Scan(
+		&currentUsage, &currentSupply, &currentProjection,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if currentUsage != initialUsage || currentSupply != initialSupply {
+		t.Fatalf("non-projection status update replaced persisted curves: usage changed=%v supply changed=%v",
+			currentUsage != initialUsage, currentSupply != initialSupply)
+	}
+	if !currentProjection.Equal(initialProjection) {
+		t.Fatalf("projection_checked_at=%s want %s", currentProjection, initialProjection)
 	}
 }
 

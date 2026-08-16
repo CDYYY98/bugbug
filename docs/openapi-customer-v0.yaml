@@ -1913,6 +1913,198 @@ components:
         monitor_group_configured:
           type: boolean
           description: False when a Sub2 Hub has no previously saved monitor group, so no read-only capacity sample can be scoped safely.
+        usage:
+          $ref: "#/components/schemas/CustomerHubTokenTrend"
+        supply:
+          $ref: "#/components/schemas/CustomerHubSupplyForecast"
+    CustomerHubTokenTrend:
+      type: object
+      required:
+        - state
+        - scope
+        - observed_at
+        - window_start
+        - window_end
+        - granularity
+        - points
+        - current_hour_tokens
+        - actual_tokens_per_minute
+        - conservative_tokens_per_minute
+        - sample_hours
+        - confidence
+      properties:
+        state:
+          type: string
+          enum: [ready, stale, unknown, unavailable, unsupported]
+        scope:
+          type: string
+          enum: [hub_instance]
+        observed_at:
+          type: string
+          format: date-time
+          description: End of the latest returned usage bucket, not the request time.
+        window_start:
+          type: string
+          format: date-time
+        window_end:
+          type: string
+          format: date-time
+          description: End of the latest returned usage bucket; a current-hour bucket ends at the observation time.
+        granularity:
+          type: string
+          enum: [hour]
+        points:
+          type: array
+          maxItems: 48
+          items:
+            $ref: "#/components/schemas/CustomerHubTokenTrendPoint"
+        current_hour_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Tokens in the latest returned hourly bucket. Check state and window_end before presenting it as current.
+        actual_tokens_per_minute:
+          type: number
+          format: double
+          minimum: 0
+        conservative_tokens_per_minute:
+          type: number
+          format: double
+          minimum: 0
+        sample_hours:
+          type: integer
+          minimum: 0
+        confidence:
+          type: string
+          enum: [cold_start, low, normal, exact, high]
+        reason:
+          type: string
+          description: Fixed safe reason code such as no_usage_samples, insufficient_history, or latest_bucket_stale.
+    CustomerHubTokenTrendPoint:
+      type: object
+      required:
+        - bucket_at
+        - requests
+        - input_tokens
+        - output_tokens
+        - cache_creation_tokens
+        - cache_read_tokens
+        - total_tokens
+        - actual_tokens_per_minute
+        - conservative_tokens_per_minute
+      properties:
+        bucket_at:
+          type: string
+          format: date-time
+        requests:
+          type: integer
+          format: int64
+          minimum: 0
+        input_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        output_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_creation_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_read_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        total_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        actual_tokens_per_minute:
+          type: number
+          format: double
+          minimum: 0
+        conservative_tokens_per_minute:
+          type: number
+          format: double
+          minimum: 0
+    CustomerHubSupplyForecast:
+      type: object
+      required: [state, observed_at, lead_minutes, available_now, points, confidence]
+      properties:
+        state:
+          type: string
+          enum: [ready, stale, unknown, unavailable, unsupported, disabled]
+        observed_at:
+          type: string
+          format: date-time
+        lead_minutes:
+          type: integer
+          minimum: 0
+          maximum: 2880
+        available_now:
+          type: integer
+          minimum: 0
+        projected_schedulable_at_lead:
+          type: integer
+          minimum: 0
+        depletion_at:
+          type: string
+          format: date-time
+        low_watermark:
+          type: integer
+          minimum: 0
+        target_watermark:
+          type: integer
+          minimum: 0
+        push_backlog:
+          type: integer
+          minimum: 0
+        effective_available:
+          type: integer
+          minimum: 0
+        would_trigger:
+          type: boolean
+        suggested_quantity:
+          type: integer
+          minimum: 0
+        watermark_at:
+          type: string
+          format: date-time
+        replenish_at:
+          type: string
+          format: date-time
+        trigger_at:
+          type: string
+          format: date-time
+          deprecated: true
+        policy_reason:
+          type: string
+          description: Fixed safe automatic-replenishment decision code.
+        points:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/CustomerHubSupplyPoint"
+        confidence:
+          type: string
+          enum: [cold_start, low, normal, exact, high]
+        reason:
+          type: string
+          description: Fixed safe supply projection reason code.
+    CustomerHubSupplyPoint:
+      type: object
+      required: [at, schedulable_accounts]
+      properties:
+        at:
+          type: string
+          format: date-time
+        schedulable_accounts:
+          type: integer
+          minimum: 0
+        effective_available:
+          type: integer
+          minimum: 0
     HubConnectionWrite:
       type: object
       additionalProperties: false

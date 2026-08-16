@@ -745,8 +745,18 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 	var capacityReads atomic.Int32
 	var disabledReads atomic.Int32
 	var usageReads atomic.Int32
+	var cleanupReads atomic.Int32
+	var hubPublicID string
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch {
+		case request.Method == http.MethodGet && request.URL.Path == fmt.Sprintf("%s/%d", sub2GroupsPath, 917):
+			writeSub2Monitor402TestGroup(t, w, hubPublicID, 917, "")
+		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath && request.URL.Query().Get("group") == "917" && request.URL.Query().Get("sort_by") == "id":
+			cleanupReads.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []any{}, "total": 0, "page": 1, "page_size": 20, "pages": 1,
+			}})
 		case request.Method == http.MethodGet && request.URL.Path == sub2HealthPath && request.URL.Query().Get("group") != "":
 			if request.Header.Get("Authorization") != "" {
 				t.Errorf("capacity request unexpectedly used Authorization=%q", request.Header.Get("Authorization"))
@@ -813,6 +823,7 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hubPublicID = hub.PublicID
 	if _, err := database.pool.Exec(ctx, `
 		UPDATE customer_hub_connections
 		SET monitor_group_id=$1, monitor_group_name=$2,
@@ -837,6 +848,9 @@ func TestCustomerHubStatusRoundSamplesSub2AdminAPIKeyHub(t *testing.T) {
 	}
 	if got := usageReads.Load(); got != 1 {
 		t.Fatalf("usage reads=%d want 1", got)
+	}
+	if got := cleanupReads.Load(); got != 1 {
+		t.Fatalf("402 cleanup reads=%d want 1", got)
 	}
 
 	items, err := repository.ListCustomerHubStatuses(ctx, owner, now)

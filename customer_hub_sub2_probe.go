@@ -185,6 +185,10 @@ func (sub2WorkspaceModule) Classify(hit ProbeHit) ProbeClass {
 	return probeClassOther
 }
 
-func (sub2WorkspaceModule) ComplementAfterKill(context.Context, *CustomerRepository, *CustomerHubHTTPAdapter, string, string) error {
-	return nil
+func (sub2WorkspaceModule) ComplementAfterKill(ctx context.Context, _ *CustomerRepository, adapter *CustomerHubHTTPAdapter, _ string, workspaceID string) error {
+	if adapter == nil {
+		return errors.New("sub2 hub adapter is nil")
+	}
+	_, err := adapter.RemoveSub2MonitorGroupWorkspace(ctx, workspaceID)
+	return err
 }

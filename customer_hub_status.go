@@ -669,6 +669,25 @@ func (repository *CustomerRepository) saveCustomerHubStatus(ctx context.Context,
 	return nil
 }
 
+func (repository *CustomerRepository) reconcileSub2MonitorGroup402ForTarget(ctx context.Context, target customerHubStatusTarget, client *http.Client) (sub2MonitorGroup402CleanupResult, error) {
+	config, err := repository.LoadCustomerHubAdapterConfig(
+		ctx,
+		CustomerPrincipal{OrganizationID: target.OrganizationID},
+		target.HubID,
+	)
+	if err != nil {
+		return sub2MonitorGroup402CleanupResult{}, err
+	}
+	if !strings.EqualFold(strings.TrimSpace(config.HubType), "sub2api") {
+		return sub2MonitorGroup402CleanupResult{}, nil
+	}
+	adapter, err := NewCustomerHubHTTPAdapter(config, client)
+	if err != nil {
+		return sub2MonitorGroup402CleanupResult{}, err
+	}
+	return adapter.ReconcileSub2MonitorGroup402(ctx)
+}
+
 func (repository *CustomerRepository) ProcessCustomerHubStatusRound(ctx context.Context, now time.Time, limit int, client *http.Client) (int, error) {
 	if !hubStatusBreaker.allow() {
 		return 0, nil
@@ -732,6 +751,19 @@ func (repository *CustomerRepository) ProcessCustomerHubStatusRound(ctx context.
 						if _, suppressErr := repository.customerHubDisabledWorkspaceSuppression(ctx, target, sample.hubType, signal, now); suppressErr != nil {
 							log.Printf("hub workspace suppression hub=%s workspace=%s: %s", target.HubID, signal.WorkspaceID, safeWorkspaceSuppressionError(suppressErr))
 						}
+					}
+				}
+				// Automatic 402 cleanup is deliberately worker-only. The manual
+				// status refresh remains read-only, while the projection cadence
+				// limits this mutation scan to roughly once per minute per Hub.
+				if sample.ProjectionCheckedAt != nil && strings.EqualFold(strings.TrimSpace(sample.hubType), "sub2api") {
+					cleanupContext, cleanupCancel := context.WithTimeout(ctx, customerHubStatusRequestTimeout)
+					cleanup, cleanupErr := repository.reconcileSub2MonitorGroup402ForTarget(cleanupContext, target, client)
+					cleanupCancel()
+					if cleanupErr != nil {
+						log.Printf("sub2 monitor-group 402 cleanup hub=%s: %s", target.HubID, safeWorkspaceSuppressionError(cleanupErr))
+					} else if cleanup.Accounts > 0 {
+						log.Printf("sub2 monitor-group 402 cleanup hub=%s workspaces=%d accounts=%d", target.HubID, cleanup.Workspaces, cleanup.Accounts)
 					}
 				}
 				resultMu.Lock()

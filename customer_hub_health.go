@@ -225,6 +225,20 @@ func (adapter *CustomerHubHTTPAdapter) ListSub2Accounts(ctx context.Context) ([]
 	return adapter.listSub2AccountsQuery(ctx, "")
 }
 
+func (adapter *CustomerHubHTTPAdapter) listSub2AccountsInGroup(ctx context.Context, groupID int) ([]CustomerHubAccountHealth, error) {
+	if err := adapter.requireSub2HealthAdapter(); err != nil {
+		return nil, err
+	}
+	if groupID <= 0 {
+		return nil, errors.New("sub2 group id must be positive")
+	}
+	scan, err := adapter.listSub2AccountsQueryScanFiltered(ctx, "", groupID)
+	if err != nil {
+		return nil, err
+	}
+	return scan.Accounts, nil
+}
+
 type sub2AccountScan struct {
 	Accounts      []CustomerHubAccountHealth
 	SearchTrusted bool
@@ -239,11 +253,15 @@ func (adapter *CustomerHubHTTPAdapter) listSub2AccountsQuery(ctx context.Context
 }
 
 func (adapter *CustomerHubHTTPAdapter) listSub2AccountsQueryScan(ctx context.Context, search string) (sub2AccountScan, error) {
+	return adapter.listSub2AccountsQueryScanFiltered(ctx, search, 0)
+}
+
+func (adapter *CustomerHubHTTPAdapter) listSub2AccountsQueryScanFiltered(ctx context.Context, search string, groupID int) (sub2AccountScan, error) {
 	pageSize := sub2AccountPageSize
 	for {
 		var lastErr error
 		for scanAttempt := 0; scanAttempt < 2; scanAttempt++ {
-			scan, err := adapter.listSub2AccountsWithPageSize(ctx, pageSize, search)
+			scan, err := adapter.listSub2AccountsWithPageSize(ctx, pageSize, search, groupID)
 			if err == nil {
 				return scan, nil
 			}
@@ -261,7 +279,7 @@ func (adapter *CustomerHubHTTPAdapter) listSub2AccountsQueryScan(ctx context.Con
 	}
 }
 
-func (adapter *CustomerHubHTTPAdapter) listSub2AccountsWithPageSize(ctx context.Context, pageSize int, search string) (sub2AccountScan, error) {
+func (adapter *CustomerHubHTTPAdapter) listSub2AccountsWithPageSize(ctx context.Context, pageSize int, search string, groupID int) (sub2AccountScan, error) {
 	accounts := make([]CustomerHubAccountHealth, 0)
 	seen := make(map[int64]struct{})
 	expectedTotal := -1
@@ -273,7 +291,7 @@ func (adapter *CustomerHubHTTPAdapter) listSub2AccountsWithPageSize(ctx context.
 	}
 	var expectedShape paginationShape
 	for page := 1; page <= sub2AccountPageSafetyMax; page++ {
-		result, err := adapter.readSub2AccountPage(ctx, page, pageSize, search)
+		result, err := adapter.readSub2AccountPage(ctx, page, pageSize, search, groupID)
 		if err != nil {
 			return sub2AccountScan{}, err
 		}
@@ -343,11 +361,19 @@ func (adapter *CustomerHubHTTPAdapter) listSub2AccountsWithPageSize(ctx context.
 	return sub2AccountScan{}, errors.New("sub2 account pagination exceeds safety limit")
 }
 
-func (adapter *CustomerHubHTTPAdapter) readSub2AccountPage(ctx context.Context, page, pageSize int, search string) (sub2AccountHealthPage, error) {
-	pathname := fmt.Sprintf("%s?page=%d&page_size=%d&sort_by=id&sort_order=asc", sub2HealthPath, page, pageSize)
+func (adapter *CustomerHubHTTPAdapter) readSub2AccountPage(ctx context.Context, page, pageSize int, search string, groupID int) (sub2AccountHealthPage, error) {
+	query := url.Values{}
+	query.Set("page", strconv.Itoa(page))
+	query.Set("page_size", strconv.Itoa(pageSize))
+	query.Set("sort_by", "id")
+	query.Set("sort_order", "asc")
 	if search = strings.TrimSpace(search); search != "" {
-		pathname += "&search=" + url.QueryEscape(search)
+		query.Set("search", search)
 	}
+	if groupID > 0 {
+		query.Set("group", strconv.Itoa(groupID))
+	}
+	pathname := sub2HealthPath + "?" + query.Encode()
 	var lastErr error
 	for attempt := 0; attempt < sub2AccountReadAttempts; attempt++ {
 		started := time.Now()
@@ -1206,9 +1232,19 @@ func parseSub2AccountHealthDetail(body []byte) (CustomerHubAccountHealth, error)
 	if err := json.Unmarshal(body, &root); err != nil {
 		return CustomerHubAccountHealth{}, err
 	}
+	rawAccount := json.RawMessage(body)
 	if rawData := root["data"]; len(rawData) > 0 && !bytes.Equal(bytes.TrimSpace(rawData), []byte("null")) {
+		rawAccount = rawData
+	}
+	var wrapper map[string]json.RawMessage
+	if err := json.Unmarshal(rawAccount, &wrapper); err == nil {
+		if nested := wrapper["account"]; len(nested) > 0 && !bytes.Equal(bytes.TrimSpace(nested), []byte("null")) {
+			rawAccount = nested
+		}
+	}
+	if len(rawAccount) > 0 && !bytes.Equal(bytes.TrimSpace(rawAccount), []byte("null")) {
 		var wire sub2AccountHealthWire
-		if err := json.Unmarshal(rawData, &wire); err != nil {
+		if err := json.Unmarshal(rawAccount, &wire); err != nil {
 			return CustomerHubAccountHealth{}, err
 		}
 		return wire.account()

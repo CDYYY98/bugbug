@@ -49,6 +49,7 @@ type Server struct {
 	arrivalMailMu           sync.Mutex
 	arrivalMailBackoffUntil time.Time
 	arrivalMailBackoffLevel int
+	supplyDemandCache       adminSupplyDemandCache
 }
 
 type requestConfigPatch struct {
@@ -211,6 +212,7 @@ func newServer(store *Store, localHubPreview *LocalHubPreviewSnapshot, supplyDat
 	admin.HandleFunc("POST /api/supply/accounts/propagate", server.adminPropagateSupplyAccountCredentials)
 	admin.HandleFunc("GET /api/supply/accounts/exists", server.adminSupplyAccountExists)
 	admin.HandleFunc("POST /api/supply/accounts/exists", server.adminSupplyAccountExists)
+	admin.HandleFunc("GET /api/supply/demand", server.adminSupplyDemand)
 	admin.HandleFunc("GET /api/supply/ingress-waves", server.adminListIngressWaves)
 	registerAgentRoutes(server, server.mux, admin)
 	server.mux.Handle("/admin/", http.StripPrefix("/admin", admin))

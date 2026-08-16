@@ -274,6 +274,38 @@ func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Cont
 		ORDER BY staging.item_index`, batchID, shardKey); err != nil {
 		return fmt.Errorf("load shard rows: %w", err)
 	}
+	workspaceRows, err := tx.Query(ctx, `
+		SELECT workspace_id
+		FROM tmp_supply_shard_rows
+		WHERE status <> 'rejected'
+		  AND NULLIF(BTRIM(workspace_id), '') IS NOT NULL`)
+	if err != nil {
+		return fmt.Errorf("load shard workspaces: %w", err)
+	}
+	workspaceIDs := make([]string, 0, 64)
+	for workspaceRows.Next() {
+		var workspaceID string
+		if err := workspaceRows.Scan(&workspaceID); err != nil {
+			workspaceRows.Close()
+			return fmt.Errorf("scan shard workspace: %w", err)
+		}
+		workspaceIDs = append(workspaceIDs, workspaceID)
+	}
+	workspaceRows.Close()
+	if err := workspaceRows.Err(); err != nil {
+		return fmt.Errorf("load shard workspaces: %w", err)
+	}
+	// Legacy pickup enumerates product workspaces before selecting units. Lock
+	// the product before any new identity/unit can become sellable so that the
+	// enumeration cannot miss a workspace inserted by this shard.
+	if err := lockSupplyProductsSharedTx(ctx, tx, []string{productCode}); err != nil {
+		return err
+	}
+	// Suppression uses this advisory lock before touching identity rows. Take the
+	// same locks first so a concurrent 401/429 cannot miss newly uploaded supply.
+	if err := lockWorkspaceSuppressionsTx(ctx, tx, workspaceIDs); err != nil {
+		return err
+	}
 
 	// Stable lock order for existing identities touched by this shard.
 	// Avoid DISTINCT/subquery shapes that PostgreSQL rejects with FOR UPDATE.

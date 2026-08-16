@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -107,6 +108,9 @@ type customerHubStatusSample struct {
 	Supply                 *CustomerHubSupplyForecast
 	Approximate            bool
 	ErrorCode              string
+	disabledSignals        []workspaceDisabledSignal
+	disabledScanErr        error
+	hubType                string
 }
 
 func customerHubLiveReadAllowed() bool {
@@ -155,6 +159,10 @@ func customerHubProjectionDue(lastChecked *time.Time, now time.Time) bool {
 		return true
 	}
 	return !now.UTC().Before(lastChecked.UTC().Add(customerHubProjectionInterval))
+}
+
+func customerHubExplicitDisabledScanDue(hubType string, projectionDue bool) bool {
+	return strings.EqualFold(strings.TrimSpace(hubType), "cpa") || projectionDue
 }
 
 type customerHubStatusTargetScanner interface {
@@ -361,9 +369,9 @@ func (repository *CustomerRepository) loadCustomerHubStatusTarget(ctx context.Co
 	return target, nil
 }
 
-func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Context, target customerHubStatusTarget, now time.Time, client *http.Client) customerHubStatusSample {
+func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Context, target customerHubStatusTarget, now time.Time, client *http.Client) (sample customerHubStatusSample) {
 	projectionDue := customerHubProjectionDue(target.ProjectionCheckedAt, now)
-	sample := customerHubStatusSample{
+	sample = customerHubStatusSample{
 		State:              "unavailable",
 		ObservedAt:         now.UTC(),
 		AccountConcurrency: 20,
@@ -391,6 +399,25 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 	if err != nil {
 		sample.ErrorCode = customerHubStatusErrorCode(err)
 		return sample
+	}
+	sample.hubType = config.HubType
+	// Disabled-account discovery is an independent management read. Capacity
+	// may fail because a monitor group is stale or temporarily unavailable, but
+	// that must not suppress the explicit 401/429 inventory scan. CPA uses at
+	// most 20 exact local filenames per round; the full Sub2 scan runs only with
+	// the one-minute projection sample.
+	if customerHubExplicitDisabledScanDue(config.HubType, projectionDue) {
+		defer func() {
+			disabledContext, disabledCancel := context.WithTimeout(ctx, customerHubStatusRequestTimeout)
+			defer disabledCancel()
+			if strings.EqualFold(strings.TrimSpace(config.HubType), "cpa") {
+				sample.disabledSignals, sample.disabledScanErr = repository.scanCustomerHubCPAExplicitDisabledSignals(
+					disabledContext, target, adapter,
+				)
+				return
+			}
+			sample.disabledSignals, sample.disabledScanErr = adapter.ScanExplicitDisabledWorkspaceSignals(disabledContext)
+		}()
 	}
 	forecastLead := time.Duration(max(target.ForecastLeadMinutes, 0)) * time.Minute
 	if forecastLead <= 0 {
@@ -652,6 +679,9 @@ func (repository *CustomerRepository) ProcessCustomerHubStatusRound(ctx context.
 	}
 	workers := min(customerHubStatusMaxConcurrent, len(targets))
 	if workers < 1 {
+		if _, cleanupErr := repository.ProcessWorkspaceHubCleanupRound(ctx, now, workspaceCleanupLimit, client); cleanupErr != nil {
+			log.Printf("hub workspace cleanup: %s", safeWorkspaceSuppressionError(cleanupErr))
+		}
 		return 0, nil
 	}
 	targetQueue := make(chan customerHubStatusTarget)
@@ -674,6 +704,17 @@ func (repository *CustomerRepository) ProcessCustomerHubStatusRound(ctx context.
 					resultMu.Unlock()
 					continue
 				}
+				if sample.disabledScanErr != nil {
+					// A management request returning 401/429 is not an account-level
+					// disabled signal. Keep the valid capacity sample and retry later.
+					log.Printf("hub disabled-account scan hub=%s: %s", target.HubID, safeWorkspaceSuppressionError(sample.disabledScanErr))
+				} else {
+					for _, signal := range sample.disabledSignals {
+						if _, suppressErr := repository.customerHubDisabledWorkspaceSuppression(ctx, target, sample.hubType, signal, now); suppressErr != nil {
+							log.Printf("hub workspace suppression hub=%s workspace=%s: %s", target.HubID, signal.WorkspaceID, safeWorkspaceSuppressionError(suppressErr))
+						}
+					}
+				}
 				resultMu.Lock()
 				processed++
 				resultMu.Unlock()
@@ -690,6 +731,11 @@ enqueue:
 	}
 	close(targetQueue)
 	workersDone.Wait()
+	// The durable cleanup queue shares the existing five-second status worker;
+	// this gives failed Hub deletes a real timer and lease-based retry path.
+	if _, cleanupErr := repository.ProcessWorkspaceHubCleanupRound(ctx, now, workspaceCleanupLimit, client); cleanupErr != nil {
+		log.Printf("hub workspace cleanup: %s", safeWorkspaceSuppressionError(cleanupErr))
+	}
 	resultMu.Lock()
 	resultProcessed, resultFailed := processed, failed
 	resultMu.Unlock()

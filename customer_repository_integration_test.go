@@ -250,7 +250,7 @@ func TestAdminAPICredentialsPersistAndRotate(t *testing.T) {
 	}
 }
 
-const customerTestDataTruncateSQL = `TRUNCATE agent_topup_idempotency, customer_invite_redemptions, agent_platform_invite_codes, customer_redeem_codes, customer_redeem_batches, admin_audit_events, admin_api_credentials, admin_operators, customer_sessions, customer_wallet_holds, customer_wallets, customer_users, chatgpt_workspace_kill, chatgpt_workspace_probe, hub_workspace_probe_hit, hub_workspace_kill, customer_retail_401_probes, supply_account_mutation_leases, hub_workspace_push_leases, customer_organizations, customer_products CASCADE`
+const customerTestDataTruncateSQL = `TRUNCATE agent_topup_idempotency, customer_invite_redemptions, agent_platform_invite_codes, customer_redeem_codes, customer_redeem_batches, admin_audit_events, admin_api_credentials, admin_operators, customer_sessions, customer_wallet_holds, customer_wallets, customer_users, chatgpt_workspace_kill, chatgpt_workspace_probe, hub_workspace_probe_hit, hub_workspace_kill, customer_retail_401_probes, workspace_hub_cleanup_jobs, workspace_supply_suppressions, supply_account_mutation_leases, hub_workspace_push_leases, customer_organizations, customer_products CASCADE`
 
 func TestCustomerTestDataResetPreservesPublicAgentRateTiers(t *testing.T) {
 	if strings.Contains(customerTestDataTruncateSQL, "agent_rate_tiers") {

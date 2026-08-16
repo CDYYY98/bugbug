@@ -321,6 +321,9 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"059_agent_deduct.sql",
 		"060_customer_hub_forecast.sql",
 		"061_agent_order_lookup.sql",
+		"062_workspace_supply_suppression.sql",
+		"063_workspace_supply_suppression_fencing.sql",
+		"064_workspace_supply_suppression_trigger_repair.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -328,6 +331,64 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 	for index := range want {
 		if requiredSupplyMigrations[index] != want[index] {
 			t.Fatalf("required migration[%d]=%q want %q", index, requiredSupplyMigrations[index], want[index])
+		}
+	}
+}
+
+func TestWorkspaceSuppressionMigrationContracts(t *testing.T) {
+	payload, err := os.ReadFile("migrations/062_workspace_supply_suppression.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"CREATE TABLE IF NOT EXISTS workspace_supply_suppressions",
+		"CREATE TABLE IF NOT EXISTS workspace_hub_cleanup_jobs",
+		"workspace_supply_suppressions_active_idx",
+		"workspace_hub_cleanup_jobs_due_idx",
+		"customer_delivery_warranties_hub_account_workspace_idx",
+		"supply_adapter_operations_hub_reference_success_idx",
+		"workspace_suppression_generation",
+		"workspace_suppression_previous_status",
+		"supply_identities_workspace_suppression_check",
+		"supply_units_workspace_suppression_check",
+		"enforce_workspace_identity_suppression",
+		"enforce_workspace_unit_suppression",
+		"supply_identities_workspace_suppression_guard",
+		"supply_units_workspace_suppression_guard",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 062 missing %q", required)
+		}
+	}
+	payload, err = os.ReadFile("migrations/063_workspace_supply_suppression_fencing.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source = string(payload)
+	for _, required := range []string{
+		"ADD COLUMN IF NOT EXISTS rerun_requested BOOLEAN NOT NULL DEFAULT FALSE",
+		"workspace_hub_cleanup_jobs_running_lease_idx",
+		"WHERE state = 'running'",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 063 missing %q", required)
+		}
+	}
+	payload, err = os.ReadFile("migrations/064_workspace_supply_suppression_trigger_repair.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source = string(payload)
+	for _, required := range []string{
+		"CREATE OR REPLACE FUNCTION enforce_workspace_identity_suppression",
+		"CREATE OR REPLACE FUNCTION enforce_workspace_unit_suppression",
+		"supply_identities_workspace_suppression_guard",
+		"supply_units_workspace_suppression_guard",
+		"suppression_state = 'cleared'",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 064 missing %q", required)
 		}
 	}
 }
@@ -648,4 +709,52 @@ func TestRequiredSupplySchemaGatePostgres(t *testing.T) {
 			t.Fatalf("missing column diagnostic=%q", schemaErr.Error())
 		}
 	})
+
+	structuralChecks := []struct {
+		name    string
+		alter   string
+		missing string
+	}{
+		{
+			name:    "recorded migrations with missing suppression column",
+			alter:   `ALTER TABLE workspace_supply_suppressions RENAME COLUMN generation TO generation_schema_gate_test`,
+			missing: "workspace_supply_suppressions core columns",
+		},
+		{
+			name:    "recorded migrations with disabled suppression trigger",
+			alter:   `ALTER TABLE supply_units DISABLE TRIGGER supply_units_workspace_suppression_guard`,
+			missing: "workspace suppression guard triggers",
+		},
+		{
+			name:    "recorded migrations with missing running lease index",
+			alter:   `DROP INDEX workspace_hub_cleanup_jobs_running_lease_idx`,
+			missing: "workspace cleanup running lease index",
+		},
+		{
+			name:    "recorded migrations with missing marker constraint",
+			alter:   `ALTER TABLE supply_units DROP CONSTRAINT supply_units_workspace_suppression_check`,
+			missing: "workspace suppression primary and marker constraints",
+		},
+	}
+	for _, check := range structuralChecks {
+		check := check
+		t.Run(check.name, func(t *testing.T) {
+			tx, err := database.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, check.alter); err != nil {
+				t.Fatal(err)
+			}
+			err = validateRequiredSchema(ctx, tx)
+			var schemaErr *RequiredSupplySchemaError
+			if !errors.As(err, &schemaErr) {
+				t.Fatalf("structural drift error=%v want RequiredSupplySchemaError", err)
+			}
+			if !strings.Contains(schemaErr.Error(), check.missing) {
+				t.Fatalf("structural drift diagnostic=%q want %q", schemaErr.Error(), check.missing)
+			}
+		})
+	}
 }

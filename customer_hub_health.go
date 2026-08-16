@@ -89,6 +89,9 @@ type CustomerHubAccountHealth struct {
 	ID                    int64      `json:"id"`
 	Name                  string     `json:"name"`
 	Status                string     `json:"status"`
+	Disabled              bool       `json:"disabled"`
+	DisabledReason        string     `json:"disabled_reason,omitempty"`
+	LastHTTPStatus        int        `json:"last_http_status,omitempty"`
 	Schedulable           bool       `json:"schedulable"`
 	ProxyIDPresent        bool       `json:"-"`
 	ProxyID               *int64     `json:"proxy_id,omitempty"`
@@ -1022,6 +1025,14 @@ type sub2AccountHealthWire struct {
 	ID                    json.RawMessage `json:"id"`
 	Name                  json.RawMessage `json:"name"`
 	Status                json.RawMessage `json:"status"`
+	Disabled              json.RawMessage `json:"disabled"`
+	DisabledReason        json.RawMessage `json:"disabled_reason"`
+	StatusMessage         json.RawMessage `json:"status_message"`
+	LastHTTPStatus        json.RawMessage `json:"last_http_status"`
+	HTTPStatus            json.RawMessage `json:"http_status"`
+	StatusCode            json.RawMessage `json:"status_code"`
+	ErrorCode             json.RawMessage `json:"error_code"`
+	LastError             json.RawMessage `json:"last_error"`
 	Schedulable           json.RawMessage `json:"schedulable"`
 	Email                 json.RawMessage `json:"email"`
 	ParentEmail           json.RawMessage `json:"parent_email"`
@@ -1080,8 +1091,25 @@ func (wire sub2AccountHealthWire) account() (CustomerHubAccountHealth, error) {
 	if value, valid := sub2RawInt64(wire.ProxyFallbackOriginID); valid && value > 0 {
 		proxyFallbackOriginID = &value
 	}
+	disabled, _ := sub2RawBool(wire.Disabled)
+	status := strings.ToLower(strings.TrimSpace(sub2RawString(wire.Status)))
+	if status == "disabled" {
+		disabled = true
+	}
+	disabledReason := firstNonEmptyAny(
+		sub2RawString(wire.DisabledReason), sub2RawString(wire.StatusMessage),
+		sub2RawString(wire.LastError), sub2RawString(wire.ErrorMessage), sub2RawString(wire.ErrorCode),
+	)
+	lastHTTPStatus := 0
+	for _, raw := range []json.RawMessage{wire.LastHTTPStatus, wire.HTTPStatus, wire.StatusCode, wire.ErrorCode} {
+		if value, valid := sub2RawInt64(raw); valid && value >= 100 && value <= 599 {
+			lastHTTPStatus = int(value)
+			break
+		}
+	}
 	return CustomerHubAccountHealth{
-		ID: id, Name: sub2RawString(wire.Name), Status: sub2RawString(wire.Status),
+		ID: id, Name: sub2RawString(wire.Name), Status: status,
+		Disabled: disabled, DisabledReason: disabledReason, LastHTTPStatus: lastHTTPStatus,
 		Schedulable: sub2RawBoolValue(wire.Schedulable), Email: normalizedEmail(email),
 		WorkspaceID: normalizeHubWorkspaceID(workspaceID), ExpiresAt: sub2RawExpiry(wire.ExpiresAt),
 		ProxyIDPresent: proxyIDPresent, ProxyID: proxyID, ProxyFallbackOriginID: proxyFallbackOriginID,

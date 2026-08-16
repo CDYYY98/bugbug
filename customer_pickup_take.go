@@ -50,6 +50,24 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 	if repository == nil || tx == nil || principal.OrganizationID == "" || publicID == "" {
 		return CustomerPickupTakeResult{}, false, ErrPickupNotFound
 	}
+	// Acquire workspace locks before the pickup row or sellable-unit row locks.
+	// Suppression uses the same order, so a disabled signal cannot deadlock with
+	// a legacy one-transaction pickup that reserves and delivers in one call.
+	var candidateProductCode string
+	err := tx.QueryRow(ctx, `
+		SELECT product.code
+		FROM customer_pickup_orders pickup
+		JOIN customer_products product ON product.id=pickup.product_id
+		WHERE pickup.public_id=$1 AND pickup.organization_id=$2`, publicID, principal.OrganizationID).Scan(&candidateProductCode)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CustomerPickupTakeResult{}, false, ErrPickupNotFound
+	}
+	if err != nil {
+		return CustomerPickupTakeResult{}, false, fmt.Errorf("load pickup supply product: %w", err)
+	}
+	if err := lockProductSupplyWorkspaces(ctx, tx, candidateProductCode, now.UTC()); err != nil {
+		return CustomerPickupTakeResult{}, false, err
+	}
 	var orderID, holdID, productCode, productName, productID, fulfillmentKind, state, source string
 	var quantity, deliveredQty, outstandingQty, priorityClass int
 	var unitPrice, quoted, charged, released int64
@@ -59,7 +77,7 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 	var completedAt *time.Time
 	var deliveryBatchID *string
 	var expiryBucketStart *time.Time
-	err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT pickup.id, pickup.hold_id, product.id, product.code, product.name, product.fulfillment_kind, pickup.quantity,
 			pickup.unit_price_fen, pickup.billing_base_seconds, pickup.quoted_total_fen, pickup.state, pickup.charged_fen, pickup.released_fen,
 			pickup.requested_by_user_id, pickup.created_at, pickup.reservation_expires_at, pickup.completed_at, pickup.delivery_batch_id,
@@ -407,7 +425,18 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 	}
 	artifactBytes := renderedArtifact.Payload
 	for _, item := range items {
-		unitUpdate, err := tx.Exec(ctx, `UPDATE supply_units SET status = 'delivered', updated_at = $2, version = version + 1 WHERE id = $1 AND status = 'reserved'`, item.UnitID, now.UTC())
+		unitUpdate, err := tx.Exec(ctx, `
+			UPDATE supply_units unit
+			SET status='delivered',updated_at=$2,version=unit.version+1
+			WHERE unit.id=$1 AND unit.status='reserved'
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM supply_identities identity
+				JOIN workspace_supply_suppressions suppression
+				  ON suppression.workspace_id=lower(btrim(identity.workspace_external_id))
+				 AND suppression.state='active'
+				WHERE identity.id=unit.identity_id
+			  )`, item.UnitID, now.UTC())
 		if err != nil {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("mark unit delivered: %w", err)
 		}

@@ -212,6 +212,27 @@ func TestCustomerHubProjectionDueLimitsLargeJSONPersistence(t *testing.T) {
 	}
 }
 
+func TestCustomerHubExplicitDisabledScanDue(t *testing.T) {
+	tests := []struct {
+		name          string
+		hubType       string
+		projectionDue bool
+		want          bool
+	}{
+		{name: "CPA between projection samples", hubType: "cpa", want: true},
+		{name: "CPA projection sample", hubType: "CPA", projectionDue: true, want: true},
+		{name: "Sub2 between projection samples", hubType: "sub2api", want: false},
+		{name: "Sub2 projection sample", hubType: "sub2api", projectionDue: true, want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := customerHubExplicitDisabledScanDue(test.hubType, test.projectionDue); got != test.want {
+				t.Fatalf("due=%v want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestScanCustomerHubStatusTargetKeepsCooldownState(t *testing.T) {
 	lastExecution := time.Date(2026, time.August, 16, 11, 55, 0, 0, time.UTC)
 	scanner := customerHubStatusTargetScannerFunc(func(dest ...any) error {

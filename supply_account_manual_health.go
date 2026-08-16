@@ -31,9 +31,10 @@ var (
 	ErrSupplyAccountNotFound      = errors.New("supply account was not found")
 	ErrSupplyAccountNotRepairable = errors.New("supply account is not awaiting credential repair")
 	errSupplyAccountScanStale     = errors.New("supply account credentials changed while the health scan was running")
-	manualJSONSecretPattern       = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|id_token)"\s*:\s*")[^"]*(")`)
+	manualJSONSecretPattern       = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|id_token|api[_-]?key|client[_-]?secret|password|passwd|secret|cookie|authorization)"\s*:\s*")[^"]*(")`)
 	manualBearerSecretPattern     = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+`)
-	manualAssignedSecretPattern   = regexp.MustCompile(`(?i)((?:access_token|refresh_token|id_token)\s*[=:]\s*)[^\s,;]+`)
+	manualAssignedSecretPattern   = regexp.MustCompile(`(?i)((?:access_token|refresh_token|id_token|api[_-]?key|client[_-]?secret|password|passwd|secret|cookie|authorization)\s*[=:]\s*)[^\s,;]+`)
+	manualCookieHeaderPattern     = regexp.MustCompile(`(?i)((?:cookie|set-cookie)\s*:\s*)[^\r\n]+`)
 )
 
 type SupplyAccountHealth struct {
@@ -737,6 +738,7 @@ func safeManualAccountError(message string) string {
 	message = manualJSONSecretPattern.ReplaceAllString(message, `${1}[REDACTED]${2}`)
 	message = manualBearerSecretPattern.ReplaceAllString(message, `${1}[REDACTED]`)
 	message = manualAssignedSecretPattern.ReplaceAllString(message, `${1}[REDACTED]`)
+	message = manualCookieHeaderPattern.ReplaceAllString(message, `${1}[REDACTED]`)
 	return safeWarrantyError(message)
 }
 
@@ -777,6 +779,12 @@ func (repository *CustomerRepository) recordSupplyAccountHealth(ctx context.Cont
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,
 		supplyAccountMutationLockKey(account.WorkspaceID, account.Email)); err != nil {
 		return err
+	}
+	if state == "healthy" {
+		workspaceID := normalizeHubWorkspaceID(account.WorkspaceID)
+		if err := lockWorkspaceSuppressionsTx(ctx, tx, []string{workspaceID}); err != nil {
+			return err
+		}
 	}
 	var currentFingerprint string
 	if err := tx.QueryRow(ctx, `
@@ -860,6 +868,11 @@ func (repository *CustomerRepository) recordSupplyAccountHealth(ctx context.Cont
 		}
 	} else if state == "healthy" {
 		if err := verifyCredentialRecoveriesForIdentityTx(
+			ctx, tx, account.IdentityID, currentFingerprint, now,
+		); err != nil {
+			return err
+		}
+		if _, err := repository.maybeRestoreWorkspaceSuppressionAfterHealthyTx(
 			ctx, tx, account.IdentityID, currentFingerprint, now,
 		); err != nil {
 			return err
@@ -968,6 +981,9 @@ func (repository *CustomerRepository) updateSupplyAccountCredentialsLocked(ctx c
 		return receipt, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := lockWorkspaceSuppressionsTx(ctx, tx, workspaceIDs); err != nil {
+		return receipt, err
+	}
 
 	var account centralSupplyAccount
 	var healthState string

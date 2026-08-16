@@ -576,9 +576,15 @@ func (repository *CustomerRepository) importSupplyUploadAccount(ctx context.Cont
 	if strings.TrimSpace(item.WorkspaceID) == "" || email == "" {
 		return supplyUploadImportResult{}, invalidSupplyUploadInput(errors.New("workspace_id and email are required"))
 	}
+	if err := lockSupplyProductsSharedTx(ctx, tx, []string{batch.ProductCode}); err != nil {
+		return supplyUploadImportResult{}, err
+	}
 	lockKey := supplyAccountMutationLockKey(item.WorkspaceID, email)
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, lockKey); err != nil {
 		return supplyUploadImportResult{}, fmt.Errorf("lock identity %s: %w", lockKey, err)
+	}
+	if err := lockWorkspaceSuppressionsTx(ctx, tx, []string{item.WorkspaceID}); err != nil {
+		return supplyUploadImportResult{}, err
 	}
 
 	var identityID string

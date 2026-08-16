@@ -893,46 +893,12 @@ func (repository *CustomerRepository) pushPickupOrderToHubWithOptions(ctx contex
 	// Reclaim stranded running before this order's claim, even when AR worker is idle.
 	// Sweep errors must not block a live push.
 	_, _ = repository.sweepStaleHubImportOperations(ctx, now.UTC())
-	peek, peekErr := repository.loadPickupSub2Delivery(ctx, principal, publicID, true, true)
-	if peekErr != nil {
-		return CustomerPickupPushResult{}, peekErr
-	}
-	latest, latestErr := repository.loadPickupPushLatestImportStates(ctx, config.InternalID, peek.Items)
-	if latestErr != nil {
-		return CustomerPickupPushResult{}, latestErr
-	}
-	skipCache := map[string]string{}
-	workspaces := pickupPushLeaseWorkspaceIDs(peek.Items, latest, now, hubPushClaimLimit(), func(workspaceID string) string {
-		key := normalizeHubWorkspaceID(workspaceID)
-		if reason, ok := skipCache[key]; ok {
-			return reason
-		}
-		reason := repository.hubWorkspacePushSkipReason(ctx, config.InternalID, config.HubType, workspaceID)
-		skipCache[key] = reason
-		return reason
-	})
-	var result CustomerPickupPushResult
-	runPush := func(pushCtx context.Context) error {
-		session, prepErr := repository.preparePickupPushSession(pushCtx, principal, publicID, config, adapter, now)
-		if prepErr != nil || session == nil {
-			return prepErr
-		}
-		var executeErr error
-		result, executeErr = repository.executePickupPushSession(pushCtx, principal, config, adapter, now, session)
-		return executeErr
-	}
-	// Workspace mutual exclusion is a lease row, not a pooled connection.
-	// Prepare, Hub HTTP and finalize run after the acquire transaction commits
-	// so in-flight import holds zero idle PostgreSQL connections.
-	if len(sortWorkspaceLeaseIDs(workspaces)) == 0 {
-		err = runPush(withWorkspaceLeaseStack(ctx))
-	} else {
-		ownerID, ownerErr := newSupplyID()
-		if ownerErr != nil {
-			return CustomerPickupPushResult{}, ownerErr
-		}
-		err = repository.withHubWorkspaceLeasesSkippingBusy(ctx, config.InternalID, workspaces, workspaceLeaseOwnerPush, ownerID, runPush)
-	}
+	// Pickup push does not take hub_workspace_push_leases. Team seats share a
+	// ChatGPT workspace_id, so a workspace mutex serializes whole orders.
+	// Per-seat mutex is supply_adapter_operations idempotency in claim.
+	// Hub HTTP still runs with zero idle PostgreSQL connections after claim commits.
+	// 402 kill keeps workspace leases on its own path.
+	result, err := repository.pushPickupOrderWithAdapter(withWorkspaceLeaseStack(ctx), principal, publicID, config, adapter, now)
 	if err != nil {
 		return CustomerPickupPushResult{}, err
 	}
@@ -1713,123 +1679,8 @@ func preparePickupDeliveryForHub(delivery *pickupSub2Delivery, hubType string, n
 
 func hubPushClaimLimit() int {
 	// Cap seats claimed per PushPickupOrderToHub call so AR can wave-push
-	// asynchronously instead of leasing hundreds under one import batch.
-	// 0 disables the cap (claim every reclaimable seat).
+	// asynchronously. 0 disables the cap (claim every reclaimable seat).
 	return clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_PUSH_CLAIM_LIMIT", 100), 0, 512)
-}
-
-type pickupPushLatestImport struct {
-	state     string
-	updatedAt time.Time
-}
-
-func pickupPushItemNeedsWaveLease(state string, updatedAt, now time.Time) bool {
-	switch strings.TrimSpace(state) {
-	case "":
-		return true
-	case "succeeded", "cancelled", "uncertain":
-		return false
-	case "running":
-		return !updatedAt.UTC().Add(pickupPushRunningTimeout()).After(now.UTC())
-	case "retryable", "queued":
-		return true
-	default:
-		return false
-	}
-}
-
-func pickupPushLeaseWorkspaceIDs(
-	items []SupplyDeliveryItem,
-	latest map[string]pickupPushLatestImport,
-	now time.Time,
-	claimLimit int,
-	skipReason func(workspaceID string) string,
-) []string {
-	if latest == nil {
-		latest = map[string]pickupPushLatestImport{}
-	}
-	claimed := 0
-	seen := map[string]struct{}{}
-	out := make([]string, 0)
-	for _, item := range items {
-		itemID := strings.TrimSpace(item.ID)
-		op, hasOp := latest[itemID]
-		state := ""
-		updatedAt := time.Time{}
-		if hasOp {
-			state = op.state
-			updatedAt = op.updatedAt
-		}
-		if !pickupPushItemNeedsWaveLease(state, updatedAt, now) {
-			continue
-		}
-		workspaceID := strings.TrimSpace(item.WorkspaceID)
-		if workspaceID != "" && skipReason != nil {
-			if reason := skipReason(workspaceID); reason != "" {
-				continue
-			}
-		}
-		if claimLimit > 0 && claimed >= claimLimit {
-			break
-		}
-		claimed++
-		normalized := normalizeHubWorkspaceID(workspaceID)
-		if normalized == "" {
-			continue
-		}
-		if _, exists := seen[normalized]; exists {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		out = append(out, workspaceID)
-	}
-	return out
-}
-
-func (repository *CustomerRepository) loadPickupPushLatestImportStates(
-	ctx context.Context,
-	hubID string,
-	items []SupplyDeliveryItem,
-) (map[string]pickupPushLatestImport, error) {
-	latest := map[string]pickupPushLatestImport{}
-	ids := make([]string, 0, len(items))
-	for _, item := range items {
-		id := strings.TrimSpace(item.ID)
-		if id != "" {
-			ids = append(ids, id)
-		}
-	}
-	if strings.TrimSpace(hubID) == "" || len(ids) == 0 {
-		return latest, nil
-	}
-	if repository == nil || repository.workerPool() == nil {
-		return nil, errors.New("customer repository is not initialized")
-	}
-	rows, err := repository.workerPool().Query(ctx, `
-		SELECT DISTINCT ON (delivery_item_id)
-		       delivery_item_id::text, state, updated_at
-		FROM supply_adapter_operations
-		WHERE hub_id = $1::uuid
-		  AND operation = 'import'
-		  AND delivery_item_id = ANY($2::uuid[])
-		ORDER BY delivery_item_id, created_at DESC, id DESC`,
-		hubID, ids)
-	if err != nil {
-		return nil, fmt.Errorf("load pickup push latest import states: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var itemID, state string
-		var updatedAt time.Time
-		if err := rows.Scan(&itemID, &state, &updatedAt); err != nil {
-			return nil, fmt.Errorf("scan pickup push latest import state: %w", err)
-		}
-		latest[strings.TrimSpace(itemID)] = pickupPushLatestImport{state: state, updatedAt: updatedAt}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("load pickup push latest import states: %w", err)
-	}
-	return latest, nil
 }
 
 func pickupPushRunningTimeout() time.Duration {

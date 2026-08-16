@@ -29,9 +29,13 @@ var (
 )
 
 const (
-	defaultHubPerHubActiveWeight = 32
-	defaultHubGlobalActiveWeight = 160
+	defaultHubPerHubActiveWeight = 256
+	defaultHubGlobalActiveWeight = 1024
 	defaultHubAdmissionTimeout   = 60 * time.Second
+	defaultCPAWriteConcurrency   = 64
+	defaultSub2WriteConcurrency  = 32
+	maxCPAWriteConcurrency       = 128
+	maxSub2WriteConcurrency      = 64
 )
 
 // hubDeliveryAdmissionGate limits in-flight Hub HTTP work.
@@ -176,8 +180,8 @@ func (runtime *customerParallelDeliveryRuntime) acquire(
 }
 
 func newHubDeliveryAdmissionGateFromEnv() *hubDeliveryAdmissionGate {
-	perHub := int64(clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_ACTIVE_WEIGHT", defaultHubPerHubActiveWeight), 1, 512))
-	global := int64(clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_GLOBAL_ACTIVE_WEIGHT", defaultHubGlobalActiveWeight), 1, 2048))
+	perHub := int64(clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_ACTIVE_WEIGHT", defaultHubPerHubActiveWeight), 1, 1024))
+	global := int64(clampInt(supplyEnvIntDefault("CODEXFLOW_HUB_GLOBAL_ACTIVE_WEIGHT", defaultHubGlobalActiveWeight), 1, 4096))
 	if global < perHub {
 		global = perHub
 	}
@@ -225,12 +229,14 @@ func hubPushWriteConcurrency(hubType string, accountConc, itemCount int) int {
 	}
 	switch strings.ToLower(strings.TrimSpace(hubType)) {
 	case "sub2api":
-		if n > 8 {
-			n = 8
+		n = clampInt(supplyEnvIntDefault("CODEXFLOW_SUB2_WRITE_CONCURRENCY", defaultSub2WriteConcurrency), 8, maxSub2WriteConcurrency)
+		if itemCount > 0 && itemCount < n {
+			n = itemCount
 		}
 	case "cpa":
-		if n > 16 {
-			n = 16
+		n = clampInt(supplyEnvIntDefault("CODEXFLOW_CPA_WRITE_CONCURRENCY", defaultCPAWriteConcurrency), 8, maxCPAWriteConcurrency)
+		if itemCount > 0 && itemCount < n {
+			n = itemCount
 		}
 	}
 	if n < 1 {

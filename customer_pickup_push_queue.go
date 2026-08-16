@@ -15,8 +15,8 @@ import (
 
 const (
 	pickupPushJobLease            = 10 * time.Minute
-	pickupPushJobClaimLimit       = 16
-	pickupPushJobClaimLimitMax    = 64
+	pickupPushJobClaimLimit       = 48
+	pickupPushJobClaimLimitMax    = 128
 )
 
 func pickupPushJobClaimLimitValue() int {

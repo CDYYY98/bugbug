@@ -50,6 +50,12 @@ func TestAgentStrictRateMigrationsEmbedded(t *testing.T) {
 			"customer_organizations_announcement_len",
 			"char_length(announcement) <= 2000",
 		},
+		"059_agent_deduct.sql": {
+			"CREATE TABLE IF NOT EXISTS agent_deduct_idempotency",
+			"agent_deduct_debit",
+			"agent_deduct_credit",
+			"customer_wallet_ledger_kind_check",
+		},
 	}
 	seen := make(map[string]bool, len(required))
 	for _, migration := range migrations {

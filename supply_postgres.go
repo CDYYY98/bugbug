@@ -60,6 +60,7 @@ var requiredSupplyMigrations = []string{
 	"056_customer_order_history_pagination.sql",
 	"057_sub2_auto_replenish_proxy.sql",
 	"058_sub2_proxy_failover.sql",
+	"059_agent_deduct.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -587,6 +588,24 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				  AND table_record.relname='customer_wallet_ledger'
 				  AND constraint_record.conname='customer_wallet_ledger_kind_check'
 				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%agent_rate_revaluation_burn%'
+			)`,
+		},
+		{
+			label: "agent_deduct_idempotency",
+			query: `SELECT to_regclass('agent_deduct_idempotency') IS NOT NULL`,
+		},
+		{
+			label: "customer_wallet_ledger deduct kinds",
+			query: `SELECT EXISTS(
+				SELECT 1
+				FROM pg_constraint constraint_record
+				JOIN pg_class table_record ON table_record.oid=constraint_record.conrelid
+				JOIN pg_namespace namespace_record ON namespace_record.oid=table_record.relnamespace
+				WHERE namespace_record.nspname=current_schema()
+				  AND table_record.relname='customer_wallet_ledger'
+				  AND constraint_record.conname='customer_wallet_ledger_kind_check'
+				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%agent_deduct_debit%'
+				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%agent_deduct_credit%'
 			)`,
 		},
 		{

@@ -24,6 +24,8 @@ func TestRegisterAgentRoutes(t *testing.T) {
 		{name: "open child", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/children", pattern: "POST /api/customer/agent/children"},
 		{name: "top up child", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/topup", pattern: "POST /api/customer/agent/topup"},
 		{name: "preview top up", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/topup/preview", pattern: "POST /api/customer/agent/topup/preview"},
+		{name: "deduct child", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/deduct", pattern: "POST /api/customer/agent/deduct"},
+		{name: "preview deduct", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/deduct/preview", pattern: "POST /api/customer/agent/deduct/preview"},
 		{name: "disabled legacy rate protocol", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/rate", pattern: "POST /api/customer/agent/rate"},
 		{name: "preview rate", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/rate/preview", pattern: "POST /api/customer/agent/rate/preview"},
 		{name: "commit rate", mux: publicMux, method: http.MethodPost, path: "/api/customer/agent/rate/commit", pattern: "POST /api/customer/agent/rate/commit"},

@@ -89,6 +89,12 @@ func agentDealUnitPriceFen(catalogFen int64, rate float64) int64 {
 	return halfUpMulDiv(catalogFen, micros, 1_000_000)
 }
 
+// agentDeductRefundFen: child loses D; parent receives halfUp(D * parentRate / childRate).
+// Same purchasing-power map as a topup of D, inverted.
+func agentDeductRefundFen(deductFen int64, parentRate, childRate float64) int64 {
+	return agentTopupDebitFen(deductFen, parentRate, childRate)
+}
+
 // agentTopupDebitFen: child credits M; parent pays halfUp(M * parentRate / childRate).
 func agentTopupDebitFen(creditFen int64, parentRate, childRate float64) int64 {
 	if creditFen <= 0 || parentRate <= 0 || childRate <= 0 {

@@ -161,6 +161,8 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 	}
 
 	server := &Server{customers: repo}
+	publicMux := http.NewServeMux()
+	registerAgentRoutes(server, publicMux, http.NewServeMux())
 	unauth := httptest.NewRecorder()
 	server.customerAgentOrders(unauth, httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders", nil))
 	if unauth.Code != http.StatusUnauthorized {
@@ -217,21 +219,21 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 	}
 
 	unauthDown := httptest.NewRecorder()
-	server.customerAgentOrderDownload(unauthDown, httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+firstID+"/download?format=sub2", nil))
+	publicMux.ServeHTTP(unauthDown, httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+firstID+"/download?format=sub2", nil))
 	if unauthDown.Code != http.StatusUnauthorized {
 		t.Fatalf("unauth download status=%d", unauthDown.Code)
 	}
 	forbiddenDown := httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+firstID+"/download?format=sub2", nil)
 	forbiddenDown.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: secondToken})
 	forbiddenDownRec := httptest.NewRecorder()
-	server.customerAgentOrderDownload(forbiddenDownRec, forbiddenDown)
+	publicMux.ServeHTTP(forbiddenDownRec, forbiddenDown)
 	if forbiddenDownRec.Code != http.StatusForbidden {
 		t.Fatalf("second download status=%d body=%s", forbiddenDownRec.Code, forbiddenDownRec.Body.String())
 	}
 	waitingDown := httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+firstID+"/download?format=sub2", nil)
 	waitingDown.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: adminToken})
 	waitingDownRec := httptest.NewRecorder()
-	server.customerAgentOrderDownload(waitingDownRec, waitingDown)
+	publicMux.ServeHTTP(waitingDownRec, waitingDown)
 	if waitingDownRec.Code != http.StatusConflict {
 		t.Fatalf("waiting download status=%d body=%s", waitingDownRec.Code, waitingDownRec.Body.String())
 	}
@@ -253,7 +255,7 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 	readyDown := httptest.NewRequest(http.MethodGet, "/api/customer/agent/orders/"+secondID+"/download?format=sub2", nil)
 	readyDown.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: adminToken})
 	readyDownRec := httptest.NewRecorder()
-	server.customerAgentOrderDownload(readyDownRec, readyDown)
+	publicMux.ServeHTTP(readyDownRec, readyDown)
 	if readyDownRec.Code != http.StatusOK || !strings.Contains(readyDownRec.Body.String(), "team-user@example.com") {
 		t.Fatalf("completed download status=%d body=%s", readyDownRec.Code, readyDownRec.Body.String())
 	}
@@ -265,7 +267,7 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 	completedRefund.Header.Set("Content-Type", "application/json")
 	completedRefund.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: adminToken})
 	completedRefundRec := httptest.NewRecorder()
-	server.customerAgentOrderRefund(completedRefundRec, completedRefund)
+	publicMux.ServeHTTP(completedRefundRec, completedRefund)
 	if completedRefundRec.Code != http.StatusConflict {
 		t.Fatalf("completed refund status=%d body=%s", completedRefundRec.Code, completedRefundRec.Body.String())
 	}
@@ -273,7 +275,7 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 	forbiddenRefund.Header.Set("Content-Type", "application/json")
 	forbiddenRefund.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: secondToken})
 	forbiddenRefundRec := httptest.NewRecorder()
-	server.customerAgentOrderRefund(forbiddenRefundRec, forbiddenRefund)
+	publicMux.ServeHTTP(forbiddenRefundRec, forbiddenRefund)
 	if forbiddenRefundRec.Code != http.StatusForbidden {
 		t.Fatalf("second refund status=%d body=%s", forbiddenRefundRec.Code, forbiddenRefundRec.Body.String())
 	}
@@ -295,7 +297,7 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 	waitingRefund.Header.Set("Content-Type", "application/json")
 	waitingRefund.AddCookie(&http.Cookie{Name: customerSessionCookie, Value: adminToken})
 	waitingRefundRec := httptest.NewRecorder()
-	server.customerAgentOrderRefund(waitingRefundRec, waitingRefund)
+	publicMux.ServeHTTP(waitingRefundRec, waitingRefund)
 	if waitingRefundRec.Code != http.StatusOK || !strings.Contains(waitingRefundRec.Body.String(), `"state":"cancelled"`) {
 		t.Fatalf("waiting refund status=%d body=%s", waitingRefundRec.Code, waitingRefundRec.Body.String())
 	}
@@ -312,8 +314,6 @@ func TestAgent_R_AGENT_ORDER_LookupIntegration(t *testing.T) {
 		t.Fatalf("exact order_id page=2 status=%d body=%s", page2.Code, page2.Body.String())
 	}
 
-	publicMux := http.NewServeMux()
-	registerAgentRoutes(server, publicMux, http.NewServeMux())
 	post := httptest.NewRecorder()
 	publicMux.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/api/customer/agent/orders", strings.NewReader("{}")))
 	if post.Code != http.StatusNotFound && post.Code != http.StatusMethodNotAllowed {

@@ -33,6 +33,10 @@ func pickupPushJobClaimLimitValue() int {
 
 var ErrCustomerHubAuth = errors.New("hub credentials are invalid")
 
+// Test hooks isolate the overlapping dispatcher from Hub I/O and Postgres.
+var pickupPushClaimJobsTestHook func(ctx context.Context, now time.Time, limit int) ([]pickupPushJob, error)
+var pickupPushRunJobTestHook func(ctx context.Context, job pickupPushJob, now time.Time, client *http.Client) error
+
 type pickupPushJob struct {
 	ID             string
 	OrganizationID string
@@ -231,22 +235,58 @@ func (repository *CustomerRepository) EnqueuePickupPushJob(
 }
 
 func (repository *CustomerRepository) ProcessPickupPushRound(ctx context.Context, now time.Time, client *http.Client) (int, error) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil {
+	return repository.processPickupPushRound(ctx, now, client, true)
+}
+
+// StartPickupPushRound claims only free in-flight slots and returns as soon as
+// those jobs are running. A 250-seat CPA wave can occupy one slot for up to
+// the running timeout without freezing the rest of the Sub2 queue.
+func (repository *CustomerRepository) StartPickupPushRound(ctx context.Context, now time.Time, client *http.Client) (int, error) {
+	return repository.processPickupPushRound(ctx, now, client, false)
+}
+
+func (repository *CustomerRepository) processPickupPushRound(ctx context.Context, now time.Time, client *http.Client, waitForJobs bool) (int, error) {
+	if repository == nil {
 		return 0, errors.New("customer repository is not initialized")
 	}
 	now = now.UTC()
 	if !customerHubLiveAllowed() {
 		return 0, nil
 	}
-	if client == nil {
+	hasDB := repository.database != nil && repository.database.pool != nil
+	if !hasDB && pickupPushClaimJobsTestHook == nil {
+		return 0, errors.New("customer repository is not initialized")
+	}
+	if client == nil && pickupPushRunJobTestHook == nil {
 		client = hubImportHTTPClient()
 	}
-	if err := repository.reclaimExpiredPickupPushJobs(ctx, now); err != nil {
+	if hasDB {
+		if err := repository.reclaimExpiredPickupPushJobs(ctx, now); err != nil {
+			return 0, err
+		}
+	}
+	limit := pickupPushJobClaimLimitValue()
+	reserved := 0
+	if !waitForJobs {
+		reserved = repository.reservePickupPushSlots(limit)
+		if reserved < 1 {
+			return 0, nil
+		}
+		limit = reserved
+	}
+	jobs, err := repository.claimDuePickupPushJobs(ctx, now, limit)
+	if err != nil {
+		if reserved > 0 {
+			repository.releasePickupPushSlots(reserved)
+		}
 		return 0, err
 	}
-	jobs, err := repository.claimPickupPushJobs(ctx, now, pickupPushJobClaimLimitValue())
-	if err != nil || len(jobs) == 0 {
-		return 0, err
+	if reserved > len(jobs) {
+		repository.releasePickupPushSlots(reserved - len(jobs))
+		reserved = len(jobs)
+	}
+	if len(jobs) == 0 {
+		return 0, nil
 	}
 	var wait sync.WaitGroup
 	var mu sync.Mutex
@@ -254,19 +294,85 @@ func (repository *CustomerRepository) ProcessPickupPushRound(ctx context.Context
 	for index := range jobs {
 		job := jobs[index]
 		wait.Add(1)
+		jobCtx := ctx
+		if !waitForJobs {
+			jobCtx = context.Background()
+		}
 		go func() {
 			defer wait.Done()
-			if err := repository.runPickupPushJob(ctx, job, now, client); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
+			if !waitForJobs {
+				defer repository.releasePickupPushSlots(1)
+			}
+			if err := repository.executePickupPushJob(jobCtx, job, now, client); err != nil {
+				if waitForJobs {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
 				}
-				mu.Unlock()
+				log.Printf("pickup push job: %v", err)
 			}
 		}()
 	}
-	wait.Wait()
+	if waitForJobs {
+		wait.Wait()
+	}
 	return len(jobs), firstErr
+}
+
+func (repository *CustomerRepository) reservePickupPushSlots(limit int) int {
+	cap := pickupPushJobClaimLimitValue()
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > cap {
+		limit = cap
+	}
+	repository.pickupPushMu.Lock()
+	defer repository.pickupPushMu.Unlock()
+	free := cap - repository.pickupPushInFlight
+	if free < 1 {
+		return 0
+	}
+	if limit > free {
+		limit = free
+	}
+	repository.pickupPushInFlight += limit
+	return limit
+}
+
+func (repository *CustomerRepository) releasePickupPushSlots(n int) {
+	if n < 1 {
+		return
+	}
+	repository.pickupPushMu.Lock()
+	repository.pickupPushInFlight -= n
+	if repository.pickupPushInFlight < 0 {
+		repository.pickupPushInFlight = 0
+	}
+	repository.pickupPushMu.Unlock()
+}
+
+func (repository *CustomerRepository) pickupPushInFlightCount() int {
+	repository.pickupPushMu.Lock()
+	defer repository.pickupPushMu.Unlock()
+	return repository.pickupPushInFlight
+}
+
+func (repository *CustomerRepository) claimDuePickupPushJobs(ctx context.Context, now time.Time, limit int) ([]pickupPushJob, error) {
+	if hook := pickupPushClaimJobsTestHook; hook != nil {
+		return hook(ctx, now, limit)
+	}
+	return repository.claimPickupPushJobs(ctx, now, limit)
+}
+
+func (repository *CustomerRepository) executePickupPushJob(ctx context.Context, job pickupPushJob, now time.Time, client *http.Client) error {
+	if hook := pickupPushRunJobTestHook; hook != nil {
+		return hook(ctx, job, now, client)
+	}
+	return repository.runPickupPushJob(ctx, job, now, client)
 }
 
 func (repository *CustomerRepository) reclaimExpiredPickupPushJobs(ctx context.Context, now time.Time) error {

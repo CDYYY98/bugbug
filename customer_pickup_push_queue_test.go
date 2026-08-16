@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -119,4 +122,117 @@ func TestPickupPushJobBackoffClamps(t *testing.T) {
 	if got := pickupPushJobBackoff(40); got != 2*time.Minute {
 		t.Fatalf("attempt 40 = %s want 2m", got)
 	}
+}
+
+func TestPickupPushWorkerStartsInsteadOfWaitingTheBatch(t *testing.T) {
+	worker, err := os.ReadFile("customer_pickup_push_worker.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(worker)
+	if !strings.Contains(text, "StartPickupPushRound") {
+		t.Fatal("pickup-push worker must overlap rounds with StartPickupPushRound")
+	}
+	if strings.Contains(text, "ProcessPickupPushRound") {
+		t.Fatal("pickup-push worker must not wait on ProcessPickupPushRound")
+	}
+	queue, err := os.ReadFile("customer_pickup_push_queue.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(queue), "wait.Wait()") {
+		t.Fatal("ProcessPickupPushRound must still wait for tests and ops-repush")
+	}
+}
+
+func TestStartPickupPushRoundOverlapsSlowJob(t *testing.T) {
+	t.Setenv("CODEXFLOW_HUB_LIVE_PUSH", "1")
+	t.Setenv("CODEXFLOW_PICKUP_PUSH_CLAIM_LIMIT", "2")
+	t.Cleanup(func() {
+		pickupPushClaimJobsTestHook = nil
+		pickupPushRunJobTestHook = nil
+	})
+
+	var claims atomic.Int32
+	hold := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-hold:
+		default:
+			close(hold)
+		}
+	})
+	var started sync.WaitGroup
+	pickupPushClaimJobsTestHook = func(_ context.Context, _ time.Time, limit int) ([]pickupPushJob, error) {
+		if limit < 1 {
+			t.Fatalf("claim limit=%d", limit)
+		}
+		n := int(claims.Add(1))
+		if n == 1 {
+			return []pickupPushJob{{ID: "slow", OrderPublicID: "cus_slow", HubPublicID: "hub_cpa"}}, nil
+		}
+		if n == 2 {
+			return []pickupPushJob{{ID: "fast", OrderPublicID: "cus_fast", HubPublicID: "hub_sub2"}}, nil
+		}
+		return nil, nil
+	}
+	pickupPushRunJobTestHook = func(_ context.Context, _ pickupPushJob, _ time.Time, _ *http.Client) error {
+		started.Done()
+		<-hold
+		return nil
+	}
+
+	repo := &CustomerRepository{}
+	started.Add(1)
+	first, err := repo.StartPickupPushRound(context.Background(), time.Now().UTC(), nil)
+	if err != nil || first != 1 {
+		t.Fatalf("first start=%d err=%v, want 1", first, err)
+	}
+	waitStarted(t, &started)
+	if got := repo.pickupPushInFlightCount(); got != 1 {
+		t.Fatalf("in-flight after slow claim=%d, want 1", got)
+	}
+
+	started.Add(1)
+	second, err := repo.StartPickupPushRound(context.Background(), time.Now().UTC(), nil)
+	if err != nil || second != 1 {
+		t.Fatalf("second start=%d err=%v, want 1 while the slow CPA job is still running", second, err)
+	}
+	waitStarted(t, &started)
+	if got := repo.pickupPushInFlightCount(); got != 2 {
+		t.Fatalf("in-flight after overlap=%d, want 2", got)
+	}
+
+	third, err := repo.StartPickupPushRound(context.Background(), time.Now().UTC(), nil)
+	if err != nil || third != 0 {
+		t.Fatalf("third start=%d err=%v, want 0 when in-flight is at the claim cap", third, err)
+	}
+	close(hold)
+	waitInFlightIdle(t, repo)
+}
+
+func waitStarted(t *testing.T, started *sync.WaitGroup) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		started.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("job did not start")
+	}
+}
+
+func waitInFlightIdle(t *testing.T, repo *CustomerRepository) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if repo.pickupPushInFlightCount() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("in-flight stuck at %d", repo.pickupPushInFlightCount())
 }

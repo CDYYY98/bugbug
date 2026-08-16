@@ -49,6 +49,8 @@ type CustomerRepository struct {
 	delivery             *customerParallelDeliveryRuntime
 	immediateBeforeTake  func()
 	legacyParallelBypass bool
+	pickupPushMu         sync.Mutex
+	pickupPushInFlight   int
 }
 
 type CustomerPrincipal struct {

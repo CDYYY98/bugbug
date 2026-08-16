@@ -148,6 +148,7 @@ func sanitizeCustomerHubReason(value string) string {
 		"hub_capacity_approximate",
 		"push_backlog_unavailable", "push_backlog_limit", "pending_push_backlog",
 		"hub_concurrency_unavailable", "utilization_unavailable", "utilization_below_threshold",
+		"utilization_threshold", "cooldown_active",
 		"schedule_not_due", "no_trigger_enabled")
 }
 

@@ -384,3 +384,20 @@ func TestCustomerHubProjectionSanitizersDownsampleAndKeepEndpoints(t *testing.T)
 		t.Fatalf("supply downsample endpoints=%d first=%s last=%s", len(sanitizedSupply.Points), sanitizedSupply.Points[0].At, sanitizedSupply.Points[len(sanitizedSupply.Points)-1].At)
 	}
 }
+
+func TestCustomerHubSupplyPolicyReasonsSurvivePersistenceSanitization(t *testing.T) {
+	for _, reason := range []string{"cooldown_active", "utilization_threshold"} {
+		t.Run(reason, func(t *testing.T) {
+			now := time.Date(2026, time.August, 16, 12, 0, 0, 0, time.UTC)
+			sanitized := sanitizeCustomerHubSupply(&CustomerHubSupplyForecast{
+				State: "ready", ObservedAt: now, PolicyReason: reason,
+			})
+			if sanitized == nil {
+				t.Fatal("sanitized supply is nil")
+			}
+			if sanitized.PolicyReason != reason {
+				t.Fatalf("policy reason after sanitization=%q want %q", sanitized.PolicyReason, reason)
+			}
+		})
+	}
+}

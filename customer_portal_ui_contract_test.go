@@ -211,6 +211,32 @@ for (const [base, remain, span, want] of cases) {
 	}
 }
 
+func TestCustomerPortalLocksPickupCreateButtonsWhileInFlight(t *testing.T) {
+	page := customerPortalPage(t)
+	for _, fragment := range []string{
+		`function setPickupCreateBusy`,
+		`if(orderActionActive('new-order'))return null`,
+		`setPickupCreateBusy(true)`,
+		`setPickupCreateBusy(false)`,
+		`await createPickupOrder({product,quantity},{successToast:`,
+		`$('#pickup-slot-buy')&&($('#pickup-slot-buy').onclick=async()=>{if(orderActionActive('new-order'))return;`,
+		`$('#pickup-fresh-reserve')&&($('#pickup-fresh-reserve').onclick=async()=>{if(orderActionActive('new-order'))return;`,
+		`$('#create-order').onclick=async()=>{if(orderActionActive('new-order'))return;`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("customer pickup create lock missing %q", fragment)
+		}
+	}
+	for _, stale := range []string{
+		`key='pickup-'+Date.now()+'-'+Math.random()`,
+		`$('#create-order').onclick=async e=>{`,
+	} {
+		if strings.Contains(page, stale) {
+			t.Fatalf("customer pickup create still allows unlocked duplicate submits %q", stale)
+		}
+	}
+}
+
 func TestCustomerPortalQuoteUsesSelectedShelfBucket(t *testing.T) {
 	page := customerPortalPage(t)
 	for _, fragment := range []string{

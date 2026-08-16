@@ -121,10 +121,13 @@ func TestUpdateSupplyAccountCredentialsHidesForeignOperatorIdentity(t *testing.T
 		}
 	}
 	var probes int32
-	probeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	probeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/backend-api/wham/usage" {
+			t.Fatalf("scan probe = %s %s", r.Method, r.URL.Path)
+		}
 		atomic.AddInt32(&probes, 1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"type\":\"response.created\"}\n\n"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"rate_limit":{"allowed":true}}`))
 	}))
 	defer probeServer.Close()
 	scanResults, scanErr := repository.ScanSupplyAccountsLoaded(ctx, alice, scanAccounts, now.Add(3*time.Second), probeServer.Client(), probeServer.URL)

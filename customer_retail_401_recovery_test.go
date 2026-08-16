@@ -43,6 +43,12 @@ func TestDecideRetail401ProbeMatrix(t *testing.T) {
 			t.Fatalf("A10 = %#v", got)
 		}
 	})
+	t.Run("usage_402_does_not_refresh", func(t *testing.T) {
+		got := decideRetail401Probe("suspected_401", 1, 0, retail401ClassWorkspaceDead, now)
+		if got.ShouldRefresh || got.NextState != "idle" || got.Consecutive != 0 {
+			t.Fatalf("workspace dead = %#v", got)
+		}
+	})
 	t.Run("A11_first_401", func(t *testing.T) {
 		got := decideRetail401Probe("idle", 0, 0, retail401ClassUnauthorized, now)
 		if got.NextState != "suspected_401" || got.Consecutive != 1 || got.ShouldRefresh {
@@ -116,7 +122,7 @@ func TestDecideRetail401ProbeMatrix(t *testing.T) {
 	})
 	t.Run("C40_states_are_legal", func(t *testing.T) {
 		legal := map[string]bool{"idle": true, "suspected_401": true, "repairing": true, "healthy": true, "manual_review": true}
-		for _, class := range []retail401ProbeClass{retail401ClassHealthy, retail401ClassUnauthorized, retail401ClassRateLimited, retail401ClassTransient} {
+		for _, class := range []retail401ProbeClass{retail401ClassHealthy, retail401ClassUnauthorized, retail401ClassRateLimited, retail401ClassTransient, retail401ClassWorkspaceDead} {
 			for _, state := range []string{"idle", "suspected_401", "repairing", "healthy", "manual_review"} {
 				got := decideRetail401Probe(state, 1, 1, class, now)
 				if !legal[got.NextState] || got.Consecutive < 0 || got.Consecutive > 2 {
@@ -143,12 +149,8 @@ func TestClassifyRetail401Probe(t *testing.T) {
 	if classifyRetail401Probe(centralAccountProbeResult{StatusCode: 0, Message: "failed"}) != retail401ClassTransient {
 		t.Fatal("A17 classify timeout")
 	}
-	healthy, status, _ := classifyCentralProbeSSE([]byte("data: {\"type\":\"error\",\"error\":\"unauthorized\"}\n\n"))
-	if healthy || status != http.StatusUnauthorized {
-		t.Fatalf("A13 sse classify healthy=%v status=%d", healthy, status)
-	}
-	if classifyRetail401Probe(centralAccountProbeResult{StatusCode: status, Message: "sse"}) != retail401ClassUnauthorized {
-		t.Fatal("A13 SSE unauthorized must count as 401")
+	if classifyRetail401Probe(centralAccountProbeResult{StatusCode: http.StatusPaymentRequired}) != retail401ClassWorkspaceDead {
+		t.Fatal("usage 402 must be workspace dead, not transient")
 	}
 }
 

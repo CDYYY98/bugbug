@@ -422,9 +422,11 @@ func (repository *CustomerRepository) persistChatGPTWorkspaceProbeRound(ctx cont
 		if result.Dead {
 			state = "killed"
 			miss = 0
+			markCPAWorkspaceKilled(result.Target.WorkspaceID)
 		} else if result.Alive {
 			state = "alive"
 			miss = 0
+			clearCPAWorkspaceKilled(result.Target.WorkspaceID)
 		}
 		workspaceIDs = append(workspaceIDs, result.Target.WorkspaceID)
 		states = append(states, state)

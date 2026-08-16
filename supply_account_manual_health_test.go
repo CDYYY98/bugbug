@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -289,76 +290,86 @@ func TestProbeCentralSupplyUsageClassifiesStatus(t *testing.T) {
 	}
 }
 
-func TestProbeCentralSupplyAccountUsesCodexResponsesSSE(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/backend-api/codex/responses" {
-			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer access-token" {
-			t.Fatalf("authorization = %q", got)
-		}
-		if got := r.Header.Get("chatgpt-account-id"); got != "workspace-test" {
-			t.Fatalf("workspace header = %q", got)
-		}
-		if got := r.Header.Get("OpenAI-Beta"); got != "responses=experimental" {
-			t.Fatalf("OpenAI-Beta = %q", got)
-		}
-		if got := r.Header.Get("Originator"); got != "codex_cli_rs" {
-			t.Fatalf("Originator = %q", got)
-		}
-		if got := r.Header.Get("User-Agent"); got != "codex_cli_rs" {
-			t.Fatalf("User-Agent = %q", got)
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if body["model"] != "gpt-5.4" || body["stream"] != true || body["store"] != false {
-			t.Fatalf("unexpected probe body: %#v", body)
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"type\":\"response.created\"}\n\n"))
-	}))
-	defer server.Close()
-
-	result := probeCentralSupplyAccount(t.Context(), server.Client(), server.URL, "workspace-test", "access-token")
-	if !result.Healthy || result.StatusCode != http.StatusOK || result.Message != "" {
-		t.Fatalf("probe result = %#v", result)
+func TestClassifyCentralUsageProbe(t *testing.T) {
+	if classifyCentralUsageProbe(centralAccountProbeResult{Healthy: true, StatusCode: http.StatusOK}) != "healthy" {
+		t.Fatal("usage 200 must be healthy")
+	}
+	if classifyCentralUsageProbe(centralAccountProbeResult{StatusCode: http.StatusUnauthorized}) != "unauthorized" {
+		t.Fatal("usage 401 must be unauthorized")
+	}
+	if classifyCentralUsageProbe(centralAccountProbeResult{StatusCode: http.StatusTooManyRequests}) != "rate_limited" {
+		t.Fatal("usage 429 must be rate_limited")
+	}
+	if classifyCentralUsageProbe(centralAccountProbeResult{StatusCode: http.StatusPaymentRequired, Message: "payment required"}) != "transient" {
+		t.Fatal("usage 402 must not be healthy or unauthorized")
 	}
 }
 
-func TestProbeCentralSupplyAccountHTTP200Error401IsUnauthorized(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"error\",\"error\":{\"code\":401,\"message\":\"unauthorized\"}}\n\n"))
-	}))
-	defer server.Close()
-
-	result := probeCentralSupplyAccount(t.Context(), server.Client(), server.URL, "workspace-test", "access-token")
-	if result.Healthy || result.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("probe result = %#v", result)
+func TestWorkspaceUsageDeadCache(t *testing.T) {
+	var cache workspaceUsageDeadCache
+	if _, ok := cache.get("ws-a"); ok {
+		t.Fatal("empty cache hit")
 	}
-	if result.Message != "central account SSE reported unauthorized" {
-		t.Fatalf("message = %q", result.Message)
+	cache.note("ws-a", centralAccountProbeResult{Healthy: true, StatusCode: http.StatusOK})
+	if _, ok := cache.get("ws-a"); ok {
+		t.Fatal("200 must not cache as dead")
 	}
-}
-
-func TestCentralProbeDoesNotTreatArbitraryJSONAsHealthy(t *testing.T) {
-	healthy, status, message := classifyCentralProbeSSE([]byte("data: {\"hello\":\"world\"}\n\n"))
-	if healthy || status != 0 || !strings.Contains(message, "no recognized") {
-		t.Fatalf("classification = healthy:%v status:%d message:%q", healthy, status, message)
+	dead := centralAccountProbeResult{StatusCode: http.StatusPaymentRequired, Message: "payment required"}
+	cache.note("WS-A", dead)
+	got, ok := cache.get("ws-a")
+	if !ok || got.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("402 cache = %#v ok=%v", got, ok)
 	}
 }
 
-func TestProbeCentralSupplyAccountHTTP200Error429IsRateLimited(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":429,\"message\":\"rate limit\"}}}\n\n"))
-	}))
-	defer server.Close()
-	result := probeCentralSupplyAccount(t.Context(), server.Client(), server.URL, "workspace-test", "access-token")
-	if result.Healthy || result.StatusCode != http.StatusTooManyRequests || result.Message != "central account SSE reported rate limited" {
-		t.Fatalf("probe result = %#v", result)
+func TestScanAndRetail401UseUsageProbe(t *testing.T) {
+	health, err := os.ReadFile("supply_account_manual_health.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(health), "probeCentralSupplyAccount(") || strings.Contains(string(health), "/backend-api/codex/responses") {
+		t.Fatal("scan must not POST /codex/responses")
+	}
+	if !strings.Contains(string(health), "probeCentralSupplyUsage(") {
+		t.Fatal("scan must use GET /wham/usage")
+	}
+	retail, err := os.ReadFile("customer_retail_401_recovery.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(retail), "probeCentralSupplyAccount(") || strings.Contains(string(retail), "/backend-api/codex/responses") {
+		t.Fatal("retail 401 probe must not POST /codex/responses")
+	}
+	if !strings.Contains(string(retail), "probeCentralSupplyUsage(") {
+		t.Fatal("retail 401 probe must use GET /wham/usage")
+	}
+}
+
+func TestScanAccountsUsage200IsHealthyDespiteResponses400(t *testing.T) {
+	if classifyCentralUsageProbe(centralAccountProbeResult{Healthy: true, StatusCode: http.StatusOK}) != "healthy" {
+		t.Fatal("usage 200 must be healthy even when Codex responses would be 400")
+	}
+}
+
+func TestScanAccountsUsage402IsNotHealthy(t *testing.T) {
+	if classifyCentralUsageProbe(centralAccountProbeResult{StatusCode: http.StatusPaymentRequired}) == "healthy" {
+		t.Fatal("usage 402 must not be healthy")
+	}
+	if classifyCentralUsageProbe(centralAccountProbeResult{StatusCode: http.StatusPaymentRequired}) == "unauthorized" {
+		t.Fatal("usage 402 must not be treated as 401")
+	}
+}
+
+func TestScanAccountsCachesUsageProbePerWorkspace(t *testing.T) {
+	var cache workspaceUsageDeadCache
+	dead := centralAccountProbeResult{StatusCode: http.StatusPaymentRequired, Message: "payment required"}
+	cache.note("ws-one", dead)
+	got, ok := cache.get("WS-ONE")
+	if !ok || got.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("same-workspace 402 must be reused: %#v ok=%v", got, ok)
+	}
+	if _, hit := cache.get("ws-two"); hit {
+		t.Fatal("dead cache must stay per workspace")
 	}
 }
 

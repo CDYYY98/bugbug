@@ -485,6 +485,7 @@ func (repository *CustomerRepository) ScanSupplyAccountsLoaded(ctx context.Conte
 	var wait sync.WaitGroup
 	var errorMu sync.Mutex
 	var scanErrors []error
+	var usageDeadCache workspaceUsageDeadCache
 	recordError := func(err error) {
 		if err == nil {
 			return
@@ -546,19 +547,15 @@ func (repository *CustomerRepository) ScanSupplyAccountsLoaded(ctx context.Conte
 				state = "manual_review"
 				message = "stored access_token email does not match supply identity"
 			} else {
-				probe := probeCentralSupplyAccount(scanCtx, client, baseURL, account.WorkspaceID, accessToken)
+				probe, cached := usageDeadCache.get(account.WorkspaceID)
+				if !cached {
+					probe = probeCentralSupplyUsage(scanCtx, client, baseURL, account.WorkspaceID, accessToken)
+					usageDeadCache.note(account.WorkspaceID, probe)
+				}
+				applyCentralUsageProbeWorkspaceLatch(probe, account.WorkspaceID)
 				status = probe.StatusCode
 				message = probe.Message
-				switch {
-				case probe.Healthy:
-					state = "healthy"
-				case probe.StatusCode == http.StatusUnauthorized:
-					state = "unauthorized"
-				case probe.StatusCode == http.StatusTooManyRequests:
-					state = "rate_limited"
-				default:
-					state = "transient"
-				}
+				state = classifyCentralUsageProbe(probe)
 			}
 			if err := repository.recordSupplyAccountHealth(scanCtx, account, actor.Username, state, status, message, clock()); err != nil {
 				results[index] = manualSupplyAccountScanFailure(account, err.Error())
@@ -616,77 +613,63 @@ func manualSupplyAccountScanFailure(account centralSupplyAccount, message string
 	}
 }
 
-func probeCentralSupplyAccount(ctx context.Context, client *http.Client, baseURL, workspaceID, accessToken string) centralAccountProbeResult {
-	result := centralAccountProbeResult{}
-	parsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		result.Message = "central account probe base URL is invalid"
-		return result
+func classifyCentralUsageProbe(probe centralAccountProbeResult) string {
+	if probe.Healthy {
+		return "healthy"
 	}
-	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/backend-api/codex/responses"
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	payload, _ := json.Marshal(map[string]any{
-		"model": "gpt-5.4",
-		"input": []any{map[string]any{
-			"role":    "user",
-			"content": []any{map[string]any{"type": "input_text", "text": "hi"}},
-		}},
-		"instructions": "Reply briefly.",
-		"stream":       true,
-		"store":        false,
-	})
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(payload))
-	if err != nil {
-		result.Message = safeWarrantyError(err.Error())
-		return result
+	switch probe.StatusCode {
+	case http.StatusUnauthorized:
+		return "unauthorized"
+	case http.StatusTooManyRequests:
+		return "rate_limited"
+	default:
+		return "transient"
 	}
-	applyBrowserHeaders(request, BrowserHeaderInput{
-		Base: parsed.Scheme + "://" + parsed.Host, Token: accessToken, Accept: "text/event-stream", ContentType: "application/json",
-		FetchDest: "empty", FetchMode: "cors", FetchSite: "same-origin",
-		Extra: map[string]string{
-			"chatgpt-account-id": workspaceID,
-			"OpenAI-Beta":        "responses=experimental",
-			"Originator":         "codex_cli_rs",
-		},
-	})
-	request.Header.Set("User-Agent", "codex_cli_rs")
-	safeClient := *client
-	safeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
-	response, err := safeClient.Do(request)
-	if err != nil {
-		result.Message = "central account probe request failed"
-		return result
+}
+
+type workspaceUsageDeadCache struct {
+	mu   sync.Mutex
+	dead map[string]centralAccountProbeResult
+}
+
+func (cache *workspaceUsageDeadCache) get(workspaceID string) (centralAccountProbeResult, bool) {
+	if cache == nil {
+		return centralAccountProbeResult{}, false
 	}
-	defer response.Body.Close()
-	result.StatusCode = response.StatusCode
-	body, readErr := io.ReadAll(io.LimitReader(response.Body, 256<<10))
-	if readErr != nil {
-		result.Message = "central account probe response could not be read"
-		return result
+	key := strings.ToLower(strings.TrimSpace(workspaceID))
+	if key == "" {
+		return centralAccountProbeResult{}, false
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		if response.StatusCode == http.StatusTooManyRequests {
-			result.RetryAfter = parseCodexRetryAfter(response.Header.Get("Retry-After"), time.Now())
-		}
-		result.Message = fmt.Sprintf("central account probe http_%d", response.StatusCode)
-		return result
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	probe, ok := cache.dead[key]
+	return probe, ok
+}
+
+func (cache *workspaceUsageDeadCache) note(workspaceID string, probe centralAccountProbeResult) {
+	if cache == nil || probe.StatusCode != http.StatusPaymentRequired {
+		return
 	}
-	healthy, eventStatus, message := classifyCentralProbeSSE(body)
-	if eventStatus != 0 {
-		result.StatusCode = eventStatus
-		result.Message = message
-		return result
+	key := strings.ToLower(strings.TrimSpace(workspaceID))
+	if key == "" {
+		return
 	}
-	if !healthy {
-		result.Message = message
-		if result.Message == "" {
-			result.Message = "central account probe returned no recognized success SSE event"
-		}
-		return result
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.dead == nil {
+		cache.dead = map[string]centralAccountProbeResult{}
 	}
-	result.Healthy = true
-	return result
+	cache.dead[key] = probe
+}
+
+func applyCentralUsageProbeWorkspaceLatch(probe centralAccountProbeResult, workspaceID string) {
+	if probe.StatusCode == http.StatusPaymentRequired {
+		markCPAWorkspaceKilled(workspaceID)
+		return
+	}
+	if probe.Healthy {
+		clearCPAWorkspaceKilled(workspaceID)
+	}
 }
 
 // probeCentralSupplyUsage is the workspace-kill probe: GET /backend-api/wham/usage.
@@ -748,48 +731,6 @@ func probeCentralSupplyUsage(ctx context.Context, client *http.Client, baseURL, 
 	}
 	result.Message = fmt.Sprintf("central usage probe http_%d", response.StatusCode)
 	return result
-}
-
-func classifyCentralProbeSSE(body []byte) (healthy bool, statusCode int, message string) {
-	sawSuccess := false
-	for _, line := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
-			continue
-		}
-		var event map[string]any
-		if json.Unmarshal([]byte(data), &event) != nil {
-			continue
-		}
-		eventType := strings.ToLower(strings.TrimSpace(stringFromAny(event["type"])))
-		switch eventType {
-		case "error", "response.failed", "response.incomplete":
-			encoded, _ := json.Marshal(event)
-			lower := strings.ToLower(string(encoded))
-			if strings.Contains(lower, "401") || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "authentication") {
-				return false, http.StatusUnauthorized, "central account SSE reported unauthorized"
-			}
-			if strings.Contains(lower, "402") || strings.Contains(lower, "payment_required") || strings.Contains(lower, "payment required") || strings.Contains(lower, "deactivated_workspace") {
-				return false, http.StatusPaymentRequired, "central account SSE reported payment required"
-			}
-			if strings.Contains(lower, "429") || strings.Contains(lower, "rate_limit") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") {
-				return false, http.StatusTooManyRequests, "central account SSE reported rate limited"
-			}
-			return false, 0, "central account SSE reported a failed response"
-		case "response.created", "response.in_progress", "response.output_item.added",
-			"response.content_part.added", "response.output_text.delta", "response.output_text.done",
-			"response.completed":
-			sawSuccess = true
-		}
-	}
-	if sawSuccess {
-		return true, 0, ""
-	}
-	return false, 0, "central account probe returned no recognized success SSE event"
 }
 
 func safeManualAccountError(message string) string {
@@ -1074,7 +1015,7 @@ func (repository *CustomerRepository) updateSupplyAccountCredentialsLocked(ctx c
 		if !credentialRepushEnvDisabled() {
 			if _, err := repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, []credentialRepushIdentity{{
 				IdentityID: account.IdentityID, Fingerprint: fingerprint,
-			}}, "", now.UTC(), false); err != nil {
+			}}, "", now.UTC(), true); err != nil {
 				return receipt, err
 			}
 		}
@@ -1175,7 +1116,7 @@ func (repository *CustomerRepository) updateSupplyAccountCredentialsLocked(ctx c
 	if !credentialRepushEnvDisabled() {
 		enqueued, err = repository.enqueueCredentialRepushForUpdatedIdentities(ctx, tx, []credentialRepushIdentity{{
 			IdentityID: account.IdentityID, Fingerprint: fingerprint,
-		}}, "", now.UTC(), false)
+		}}, "", now.UTC(), true)
 		if err != nil {
 			return receipt, err
 		}

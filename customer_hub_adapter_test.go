@@ -213,6 +213,44 @@ func TestSub2HTTPAdapterRejectsHTTP200WithFailedImport(t *testing.T) {
 	}
 }
 
+func TestSub2HTTPAdapterImportConflictCountsAsSuccess(t *testing.T) {
+	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
+	now := time.Date(2026, time.August, 17, 8, 0, 0, 0, time.UTC)
+	item := sub2AdapterFixtureItem(t, "order-sub2-conflict", "item-conflict", "identity-conflict", "conflict@example.com", "workspace-conflict", 1, now)
+	var extraCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveSub2MonitorGroupAPI(w, r) {
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == sub2ImportPath {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":409,"message":"account already exists","account_id":777}`))
+			return
+		}
+		extraCalls.Add(1)
+		t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	adapter, err := NewCustomerHubHTTPAdapter(CustomerHubAdapterConfig{
+		HubType: "sub2api", HubID: "hub_adapter_conflict", BaseURL: server.URL, APIKey: "sub2-secret",
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := adapter.Import(t.Context(), SupplyImportOperation{
+		OrderID: "order-sub2-conflict", DeliveryItemID: item.ID, IdempotencyKey: "idem-sub2-conflict", Item: item,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.ExternalReference == "" || receipt.AccountID != 777 {
+		t.Fatalf("409 receipt = %#v", receipt)
+	}
+	if extraCalls.Load() != 0 {
+		t.Fatal("409 must not rename, enable, or list accounts")
+	}
+}
+
 func TestSub2HTTPAdapterRenamesUpdatedAccount(t *testing.T) {
 	t.Setenv("CODEXFLOW_ALLOW_PRIVATE_HUB_TEST", "1")
 	now := time.Date(2026, time.August, 2, 1, 0, 0, 0, time.UTC)

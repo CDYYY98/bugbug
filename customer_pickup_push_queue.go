@@ -52,7 +52,10 @@ type pickupPushJob struct {
 }
 
 func pickupPushJobNoProgress(result CustomerPickupPushResult) bool {
-	return result.Succeeded == 0
+	// Immediate requeue is only for claim-limit leftovers. Retryable seats
+	// (429/409/502) must back off, otherwise the job stays queued and the
+	// portal freezes on 正在推送 while Sub2 is rate-limited.
+	return result.Succeeded == 0 || result.Retryable > 0
 }
 
 func pickupPushJobBackoff(attempt int) time.Duration {
@@ -439,6 +442,7 @@ func (repository *CustomerRepository) claimPickupPushJobs(ctx context.Context, n
 		) account ON TRUE
 		WHERE job.state IN ('queued', 'retryable')
 		  AND job.next_attempt_at <= GREATEST($1::timestamptz, clock_timestamp())
+		  AND hub.live_push_enabled = TRUE
 		  AND (job.last_auth_status IS NULL OR job.last_auth_status <> 401)
 		  AND NOT EXISTS (
 			SELECT 1
@@ -526,10 +530,12 @@ func (repository *CustomerRepository) runPickupPushJob(ctx context.Context, job 
 	}
 	// Uncertain leftovers and empty waves used to requeue immediately without
 	// the attempt cap, so a 2-seat order could spin past 16 claims.
-	noProgress := pickupPushJobNoProgress(result)
-	next := now.UTC()
-	if noProgress {
-		next = now.UTC().Add(pickupPushJobBackoff(job.AttemptCount))
+	if pickupPushJobNoProgress(result) {
+		message := strings.TrimSpace(result.Message)
+		if message == "" {
+			message = "部分账号待重试"
+		}
+		return repository.finishPickupPushJob(ctx, job, "retryable", 0, message, now, false)
 	}
 	_, err = repository.database.pool.Exec(ctx, `
 		UPDATE customer_pickup_push_jobs
@@ -541,7 +547,7 @@ func (repository *CustomerRepository) runPickupPushJob(ctx context.Context, job 
 		    completed_at=NULL,
 		    updated_at=$3
 		WHERE id=$1::uuid AND lease_token=$4::uuid`,
-		job.ID, next, now.UTC(), job.LeaseToken)
+		job.ID, now.UTC(), now.UTC(), job.LeaseToken)
 	return err
 }
 

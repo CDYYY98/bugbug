@@ -105,8 +105,8 @@ func TestSub2Adapt_B_S2_01_04_05_06_09(t *testing.T) {
 	if strings.Contains(importFn, "/accounts/data") || strings.Contains(importFn, "contents") {
 		t.Fatal("B-STEP-04/B-S2-09: step 1 must not batch contents[]")
 	}
-	if strings.Contains(importFn, "ResolveSub2Account") {
-		t.Fatal("B-S2-05: import must not Resolve when account_id is present")
+	if !strings.Contains(importFn, "StatusConflict") {
+		t.Fatal("B-S2-409: import must treat HTTP 409 as already present")
 	}
 	delivery := readRepoFile(t, "customer_pickup_delivery.go")
 	reconStart := strings.Index(delivery, "func (repository *CustomerRepository) reconcileUncertainPickupPushOperations")

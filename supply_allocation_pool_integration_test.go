@@ -375,6 +375,9 @@ func (fixture *allocationPoolFixture) createOrg(suffix string, topup int64) Cust
 
 func (fixture *allocationPoolFixture) createUnpinned(principal CustomerPrincipal, quantity int, key string, now time.Time) CustomerPickupOrder {
 	fixture.t.Helper()
+	if len(key) < 8 {
+		key = key + "-order"
+	}
 	order, err := fixture.repository.CreatePickupOrder(fixture.ctx, principal, fixture.product, quantity, key, now)
 	if err != nil {
 		fixture.t.Fatal(err)

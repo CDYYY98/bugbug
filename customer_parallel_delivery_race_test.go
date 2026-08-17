@@ -1364,11 +1364,15 @@ func TestCustomerParallelDeliveryRaceMatrix(t *testing.T) {
 			).Scan(&state, &persistedDigest); err != nil {
 				t.Fatal(err)
 			}
-			if state != string(supplyOperationSucceeded) || persistedDigest != currentDigest || importCalls.Load() != 1 {
-				t.Fatalf("legacy %s state/digest/imports=%s/%s/%d, want succeeded/current/1", name, state, persistedDigest, importCalls.Load())
+			if present {
+				if state != string(supplyOperationSucceeded) || persistedDigest != legacyDigest || importCalls.Load() != 0 {
+					t.Fatalf("legacy present state/digest/imports=%s/%s/%d, want succeeded/original/0", state, persistedDigest, importCalls.Load())
+				}
+			} else if state != string(supplyOperationSucceeded) || persistedDigest != currentDigest || importCalls.Load() != 1 {
+				t.Fatalf("legacy absent state/digest/imports=%s/%s/%d, want succeeded/current/1", state, persistedDigest, importCalls.Load())
 			}
-			if listCalls.Load() != 0 {
-				t.Fatalf("legacy %s verifier lists=%d, want 0 (no inventory scan)", name, listCalls.Load())
+			if listCalls.Load() != 2 {
+				t.Fatalf("legacy %s verifier lists=%d, want 2", name, listCalls.Load())
 			}
 		})
 	}

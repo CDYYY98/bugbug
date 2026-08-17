@@ -108,6 +108,21 @@ func TestSub2Adapt_B_S2_01_04_05_06_09(t *testing.T) {
 	if strings.Contains(importFn, "ResolveSub2Account") {
 		t.Fatal("B-S2-05: import must not Resolve when account_id is present")
 	}
+	delivery := readRepoFile(t, "customer_pickup_delivery.go")
+	reconStart := strings.Index(delivery, "func (repository *CustomerRepository) reconcileUncertainPickupPushOperations")
+	if reconStart < 0 {
+		t.Fatal("uncertain pickup reconcile missing")
+	}
+	recon := delivery[reconStart:]
+	if next := strings.Index(recon, "\nfunc (repository *CustomerRepository) pickupPushResult"); next > 0 {
+		recon = recon[:next]
+	}
+	if strings.Contains(recon, "ResolveSub2Account(") || strings.Contains(recon, "ListSub2Accounts(") {
+		t.Fatal("B-S2-05: Sub2 uncertain reconcile must not full-list inventory")
+	}
+	if !strings.Contains(recon, "GetSub2Account") {
+		t.Fatal("B-S2-05: Sub2 uncertain reconcile may GET by stored account id only")
+	}
 	if !strings.Contains(importFn, "forceEnableSub2Account") {
 		t.Fatal("B-S2-06/R-PUSH-05: import must recover-state + POST schedulable")
 	}

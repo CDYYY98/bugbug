@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1297,13 +1296,13 @@ func (repository *CustomerRepository) preparePickupPushSession(ctx context.Conte
 	}
 	writeConc := hubPushWriteConcurrency(config.HubType, accountConc, len(delivery.Items))
 	concurrency := hubPushInFlightSlots(writeConc)
+	// Reconcile before admission so a Sub2/CPA lookup cannot hold Hub slots.
+	if err := repository.reconcileUncertainPickupPushOperations(ctx, delivery, config, adapter, now); err != nil {
+		return nil, err
+	}
 	releaseAdmission, err := acquireHubDelivery(ctx, config.InternalID, concurrency)
 	if err != nil {
 		return nil, fmt.Errorf("hub delivery admission: %w", err)
-	}
-	if err := repository.reconcileUncertainPickupPushOperations(ctx, delivery, config, adapter, now); err != nil {
-		releaseAdmission()
-		return nil, err
 	}
 	claims, skipped, err := repository.claimPickupPushOperations(ctx, delivery, config, now, skipClaim)
 	if err != nil {
@@ -1957,19 +1956,24 @@ func (repository *CustomerRepository) reconcileUncertainPickupPushOperations(ctx
 			if !ok {
 				continue
 			}
-			storedID := ""
-			if storedSub2AccountID > 0 {
-				storedID = strconv.FormatInt(storedSub2AccountID, 10)
-			}
-			account, verifyErr := httpAdapter.ResolveSub2Account(ctx, storedID, item.Email, item.WorkspaceID)
-			switch {
-			case verifyErr == nil:
-				present = true
-				storedSub2AccountID = account.ID
-			case errors.Is(verifyErr, ErrCustomerHubAccountNotFound):
+			// Missing stored id means this seat never landed remotely. Treat it
+			// as absent and retry import. Do not scan Hub inventory.
+			if storedSub2AccountID <= 0 {
 				present = false
-			default:
+			} else if lookedUp >= cpaUncertainReconcileNameLimit || reconcileCtx.Err() != nil {
 				continue
+			} else {
+				lookedUp++
+				account, verifyErr := httpAdapter.GetSub2Account(reconcileCtx, storedSub2AccountID)
+				switch {
+				case verifyErr == nil:
+					present = true
+					storedSub2AccountID = account.ID
+				case isSub2AccountNotFound(verifyErr):
+					present = false
+				default:
+					continue
+				}
 			}
 		} else {
 			continue

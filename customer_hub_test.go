@@ -58,6 +58,9 @@ func TestBuildSub2ImportPayload(t *testing.T) {
 	if extra["openai_passthrough"] != false {
 		t.Fatalf("default passthrough extra = %#v", extra)
 	}
+	if extra["openai_long_context_billing_enabled"] != false {
+		t.Fatalf("default long-context billing extra = %#v", extra)
+	}
 	credentialExtras := payload["credential_extras"].(map[string]any)
 	if mapping := credentialExtras["model_mapping"].(map[string]string); len(mapping) != 0 {
 		t.Fatalf("default model mapping = %#v", mapping)
@@ -90,7 +93,7 @@ func TestBuildSub2ImportPayloadDefaultsPriorityAndSchedulable(t *testing.T) {
 func TestBuildSub2ImportPayloadWithHubSettings(t *testing.T) {
 	payload := BuildSub2ImportPayloadWithHubSettings(
 		`{"email":"a@b.c"}`, "a@b.c", []int{9}, 33, 7, true,
-		81, []string{"gpt-5.6-sol", " GPT-5.6-sol ", "gpt-5.4"}, true,
+		81, []string{"gpt-5.6-sol", " GPT-5.6-sol ", "gpt-5.4"}, true, true,
 	)
 	if payload["load_factor"] != 81 {
 		t.Fatalf("load factor = %#v", payload["load_factor"])
@@ -98,6 +101,9 @@ func TestBuildSub2ImportPayloadWithHubSettings(t *testing.T) {
 	extra := payload["extra"].(map[string]any)
 	if extra["openai_passthrough"] != true {
 		t.Fatalf("passthrough extra = %#v", extra)
+	}
+	if extra["openai_long_context_billing_enabled"] != true {
+		t.Fatalf("long-context billing extra = %#v", extra)
 	}
 	credentialExtras := payload["credential_extras"].(map[string]any)
 	mapping := credentialExtras["model_mapping"].(map[string]string)
@@ -143,12 +149,14 @@ func TestCustomerHubUpsertInputDecodesImportSettings(t *testing.T) {
         "account_load_factor":17,
         "import_models":["gpt-5.6-sol"],
         "openai_passthrough":true,
+        "openai_long_context_billing_enabled":true,
         "monitor_interval_seconds":15
     }`), &input); err != nil {
 		t.Fatal(err)
 	}
 	if input.AccountLoadFactor == nil || *input.AccountLoadFactor != 17 ||
 		input.OpenAIPassthrough == nil || !*input.OpenAIPassthrough ||
+		input.OpenAILongContextBillingEnabled == nil || !*input.OpenAILongContextBillingEnabled ||
 		input.MonitorIntervalSeconds == nil || *input.MonitorIntervalSeconds != 15 ||
 		len(input.ImportModels) != 1 || input.ImportModels[0] != "gpt-5.6-sol" {
 		t.Fatalf("decoded Hub import settings = %#v", input)

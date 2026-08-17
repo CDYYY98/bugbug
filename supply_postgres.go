@@ -67,6 +67,7 @@ var requiredSupplyMigrations = []string{
 	"063_workspace_supply_suppression_fencing.sql",
 	"064_workspace_supply_suppression_trigger_repair.sql",
 	"065_supply_allocation_pool.sql",
+	"066_hub_openai_long_context_billing.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -499,13 +500,14 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		},
 		{
 			label: "customer_hub_connections import controls",
-			query: `SELECT count(*)=4
+			query: `SELECT count(*)=5
 				FROM information_schema.columns
 				WHERE table_schema=current_schema()
 				  AND table_name='customer_hub_connections'
 				  AND column_name IN (
 				    'account_load_factor', 'import_models_json',
-				    'openai_passthrough', 'monitor_interval_seconds'
+				    'openai_passthrough', 'openai_long_context_billing_enabled',
+				    'monitor_interval_seconds'
 				  )`,
 		},
 		{

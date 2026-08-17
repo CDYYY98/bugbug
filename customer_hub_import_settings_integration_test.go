@@ -44,18 +44,20 @@ func TestCustomerHubImportSettingsPersistAndPreserveOnLegacyUpdate(t *testing.T)
 	}
 	loadFactor, monitorInterval := 81, 15
 	passthrough := true
+	longContextBilling := true
 	created, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
-		HubType:                "sub2api",
-		Label:                  "settings",
-		BaseURL:                "https://hub-import-settings.example.invalid",
-		APIKey:                 "test-admin-api-key",
-		GroupIDs:               []int{11},
-		AccountConcurrency:     30,
-		AccountPriority:        3,
-		AccountLoadFactor:      &loadFactor,
-		ImportModels:           []string{"gpt-5.6-sol", "gpt-5.4"},
-		OpenAIPassthrough:      &passthrough,
-		MonitorIntervalSeconds: &monitorInterval,
+		HubType:                         "sub2api",
+		Label:                           "settings",
+		BaseURL:                         "https://hub-import-settings.example.invalid",
+		APIKey:                          "test-admin-api-key",
+		GroupIDs:                        []int{11},
+		AccountConcurrency:              30,
+		AccountPriority:                 3,
+		AccountLoadFactor:               &loadFactor,
+		ImportModels:                    []string{"gpt-5.6-sol", "gpt-5.4"},
+		OpenAIPassthrough:               &passthrough,
+		OpenAILongContextBillingEnabled: &longContextBilling,
+		MonitorIntervalSeconds:          &monitorInterval,
 	}, now)
 	if err != nil {
 		t.Fatal(err)
@@ -72,6 +74,7 @@ func TestCustomerHubImportSettingsPersistAndPreserveOnLegacyUpdate(t *testing.T)
 	}
 	if updated.PublicID != created.PublicID || updated.AccountLoadFactor != loadFactor ||
 		updated.MonitorIntervalSeconds != monitorInterval || !updated.OpenAIPassthrough ||
+		!updated.OpenAILongContextBillingEnabled ||
 		len(updated.ImportModels) != 2 || updated.ImportModels[0] != "gpt-5.6-sol" || updated.ImportModels[1] != "gpt-5.4" {
 		t.Fatalf("legacy Hub update reset import settings: %#v", updated)
 	}
@@ -81,27 +84,30 @@ func TestCustomerHubImportSettingsPersistAndPreserveOnLegacyUpdate(t *testing.T)
 		t.Fatal(err)
 	}
 	if config.APIKey == "" || config.AccountLoadFactor != loadFactor || config.MonitorIntervalSeconds != monitorInterval ||
-		!config.OpenAIPassthrough || len(config.ImportModels) != 2 || config.ImportModels[0] != "gpt-5.6-sol" || config.ImportModels[1] != "gpt-5.4" {
-		t.Fatalf("adapter config did not retain import settings (key_configured=%t load=%d interval=%d passthrough=%t models=%v)",
-			config.APIKey != "", config.AccountLoadFactor, config.MonitorIntervalSeconds, config.OpenAIPassthrough, config.ImportModels)
+		!config.OpenAIPassthrough || !config.OpenAILongContextBillingEnabled ||
+		len(config.ImportModels) != 2 || config.ImportModels[0] != "gpt-5.6-sol" || config.ImportModels[1] != "gpt-5.4" {
+		t.Fatalf("adapter config did not retain import settings (key_configured=%t load=%d interval=%d passthrough=%t long_context=%t models=%v)",
+			config.APIKey != "", config.AccountLoadFactor, config.MonitorIntervalSeconds, config.OpenAIPassthrough, config.OpenAILongContextBillingEnabled, config.ImportModels)
 	}
 
 	clearedLoadFactor, clearedInterval := 7, 8
 	passthrough = false
+	longContextBilling = false
 	cleared, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
-		HubType:                "sub2api",
-		Label:                  "settings",
-		BaseURL:                "https://hub-import-settings.example.invalid",
-		AccountLoadFactor:      &clearedLoadFactor,
-		ImportModels:           []string{},
-		OpenAIPassthrough:      &passthrough,
-		MonitorIntervalSeconds: &clearedInterval,
+		HubType:                         "sub2api",
+		Label:                           "settings",
+		BaseURL:                         "https://hub-import-settings.example.invalid",
+		AccountLoadFactor:               &clearedLoadFactor,
+		ImportModels:                    []string{},
+		OpenAIPassthrough:               &passthrough,
+		OpenAILongContextBillingEnabled: &longContextBilling,
+		MonitorIntervalSeconds:          &clearedInterval,
 	}, now.Add(2*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cleared.AccountLoadFactor != clearedLoadFactor || cleared.MonitorIntervalSeconds != clearedInterval ||
-		cleared.OpenAIPassthrough || len(cleared.ImportModels) != 0 {
+		cleared.OpenAIPassthrough || cleared.OpenAILongContextBillingEnabled || len(cleared.ImportModels) != 0 {
 		t.Fatalf("explicit Hub import settings update failed: %#v", cleared)
 	}
 }

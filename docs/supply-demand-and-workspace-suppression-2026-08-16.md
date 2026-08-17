@@ -26,7 +26,7 @@ GET /admin/api/supply/demand
 - `auto_replenish_outstanding`：自动补池订单的尚未交付数量。
 - `manual_outstanding`：手动预定订单的尚未交付数量。
 - `allocated_in_flight`：已有有效 allocation、仍在履约中的数量。
-- `sellable_ready`：当前符合真实可售条件的库存。
+- `sellable_ready`：当前符合真实可售条件的库存。组织份额池攒波未开火时这些号仍计入可售，选档也能买；第一期不改公式。
 - `recommended_supply`：按商品计算的最终缺口。
 - `expiring_within_10m`：锁款将在 10 分钟内失效的未覆盖需求。
 - `earliest_reservation_expires_at`：仍有未覆盖缺口的订单中，订单锁款与 wallet hold 两者更早截止时间的最小值；已经被有效 allocation 完全覆盖的订单不参与该字段。

@@ -66,6 +66,7 @@ var requiredSupplyMigrations = []string{
 	"062_workspace_supply_suppression.sql",
 	"063_workspace_supply_suppression_fencing.sql",
 	"064_workspace_supply_suppression_trigger_repair.sql",
+	"065_supply_allocation_pool.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -551,6 +552,14 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 		{
 			label: "hub_workspace_push_leases",
 			query: `SELECT to_regclass('hub_workspace_push_leases') IS NOT NULL`,
+		},
+		{
+			label: "supply_product_allocation_leases",
+			query: `SELECT to_regclass('supply_product_allocation_leases') IS NOT NULL`,
+		},
+		{
+			label: "supply_product_allocation_waves",
+			query: `SELECT to_regclass('supply_product_allocation_waves') IS NOT NULL`,
 		},
 		{
 			label: "supply_account_mutation_leases",

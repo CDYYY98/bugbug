@@ -15,7 +15,7 @@
 - 公开状态 `GET /api/public/status`
 - 公开注册 / 登录 / 会话
 - 组织级余额、商品、库存报价
-- 预定提货订单：创建即锁款 1 小时，按商品 FIFO 等待补货；库存到位由后台 worker 自动发货，超时自动取消并释放锁款
+- 预定提货订单：创建即锁款 1 小时，未钉档订单等待补货；库存到位由后台 worker 自动发货（默认 FIFO；`CODEXFLOW_ALLOCATION_POOL=1` 时按组织剩余需求比例分货），超时自动取消并释放锁款
 - 完成订单可下载标准 Sub2 JSON 或 CPA auth-file ZIP，也可推送到已配置的 Sub2API / CPA Hub
 - 已交付账号发生 401 后可轮询修复状态；修复成功后凭一次性票据只领取该账号的新版本 Sub2 JSON
 - 账本列表
@@ -204,8 +204,8 @@ kill 后的补货缺口是组织级排程，尚无可靠的原订单归属，因
 **自动履约 worker**
 
 - 服务启动后立即执行，之后每 2 秒扫描一次。
-- 每个商品只处理最老的开放订单；同商品严格 FIFO，某商品缺货不会阻塞其他商品。
-- 补货后复用 `TakePickupOrder` 的订单行锁、库存 `FOR UPDATE SKIP LOCKED`、唯一约束和阶梯计费事务。
+- 未钉档订单进入商品短窗；开火只锁此刻可售号，按组织剩余需求切开。某商品缺货不会阻塞其他商品。开关关闭时仍按商品 FIFO 处理开放订单。
+- 份额池只 reserve batch；收尾走 `RecoverParallelDeliveries`。未钉档 HTTP `take` 只收尾已挂 batch，否则 202。选档 `take` 不变。
 - `reservation_expires_at` 或钱包 hold 到期后，订单自动变为 `cancelled`，写 `reservation_timeout` release ledger 并释放全部冻结金额。
 - 多实例并发时，同一订单、同一库存单元和同一 take 均由现有锁与唯一约束保证幂等。
 

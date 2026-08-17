@@ -85,6 +85,8 @@ func TestMatrixRAUTHPasswordAndOTPHash(t *testing.T) {
 }
 
 func TestMatrixRPRISourcePriorityConstants(t *testing.T) {
+	// priority_class is still written. The allocation pool ignores it and
+	// splits unpinned demand by organization weight (R-PRI-01..03 abolished).
 	if pickupPriorityAuto >= pickupPriorityManual {
 		t.Fatal("auto must sort before manual")
 	}

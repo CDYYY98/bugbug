@@ -158,8 +158,8 @@ func TestAutomaticPickupWorkerUsesPerProductFIFO(t *testing.T) {
 
 	seedRealSub2Inventory(t, database, store, "automatic-fifo-a", "workspace-auto-a-1", "auto-a-1@example.test", 3600, now.Add(6*time.Second))
 	seedRealSub2Inventory(t, database, store, "automatic-fifo-a", "workspace-auto-a-2", "auto-a-2@example.test", 3600, now.Add(6*time.Second))
-	// R-DELIV-16: independent worker instances may race, but FIFO and take
-	// uniqueness must still be enforced by PostgreSQL.
+	// R-DELIV-16 (pool off): independent worker instances may race, but FIFO
+	// and take uniqueness must still be enforced by PostgreSQL.
 	secondRepository := NewCustomerRepository(database).WithStore(store)
 	start := make(chan struct{})
 	workerErrors := make([]error, 2)

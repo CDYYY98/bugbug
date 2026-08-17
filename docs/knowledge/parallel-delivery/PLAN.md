@@ -20,7 +20,7 @@
 
 - 现有 take 在持有订单、钱包、库存行锁时访问 Redis、解密和校验账号；
 - 每个子号执行多次单行 SQL，100 个并发订单会放大 PG 往返和锁持有时间；
-- 自动履约按产品 FIFO 头串行执行；
+- 自动履约：未钉档订单在 `CODEXFLOW_ALLOCATION_POOL=1` 时按组织剩余需求比例切开已锁到的 `S'`；开关关闭时仍按产品 FIFO。
 - Hub 推送缺少全局加权准入，多个订单可同时各自启动账号级 goroutine；
 - 没有与 `R-INGEST-*` 同等级的出库竞态矩阵及真实服务器吞吐门禁。
 
@@ -159,7 +159,7 @@ prepare 结果只存在调用栈内；明文账号不写 staging 表、错误或
 - 自动 worker 使用相同 semaphore，但等待队列由 PG 保存，不创建 goroutine 堆积。
 - PG pool max 16：delivery reserve/finalise 最多占 8，至少保留 8 给 quote/dashboard/ingest/售后。
 - prepare workers 初始 8；每 worker 一批最多 100 secret refs。
-- 自动履约 worker 初始 8；同产品通过 FIFO claim 窗口保持优先级，但允许多个头部订单并行，库存由 SKIP LOCKED 隔离。
+- 自动履约 worker 先 Recover 已挂 batch，再开火；组织份额池每 tick 最多 1 个商品。开关关闭时同产品 FIFO claim 窗口仍可用，库存由 SKIP LOCKED 隔离。
 - Hub 全局 active weight 初始 20，单 Hub 还受 `account_concurrency` 限制；全局与单 Hub取较小值。
 - 所有并发值均可由环境变量配置，禁止无界 goroutine/channel。
 
@@ -168,7 +168,7 @@ prepare 结果只存在调用栈内；明文账号不写 staging 表、错误或
 - 手动 take：同步推动 reserve→prepare→finalise；若暂时无 worker 容量，返回当前订单状态与 Retry-After。
 - 下载：只读取 completed/partial 已提交 waves；多波次合并成一个 JSON。
 - 货架即时购买：订单+hold 先短事务提交，再使用同一 delivery pipeline；若全量 reserve 失败，补偿事务取消订单并释放 hold。禁止在 create 事务中做 Redis。
-- 自动履约：PG 选择每产品多个 FIFO 候选，固定 worker pool 并行处理；老订单仍优先。
+- 自动履约：份额池按组织权重切开 `S'`；组织内最老未钉档单先填。开关关闭时仍选每产品 FIFO 候选。
 - 自动推 Hub：只在订单 completed 后排队；Hub 慢/失败不能回滚已完成成交和下载。
 - Hub 手动重试复用 operation 幂等键；uncertain 需人工确认，不盲重试。
 
@@ -189,7 +189,7 @@ prepare 结果只存在调用栈内；明文账号不写 staging 表、错误或
 - R-DELIV-13：多波次 7+13，下载得到一个 20-account JSON，顺序稳定、无重复。
 - R-DELIV-14：下载与新 wave finalise 并发；响应只能是完整旧版本或完整新版本，不出现撕裂 JSON。
 - R-DELIV-15：同订单重复下载 100 次，SHA 完全一致，不改变库存/钱包。
-- R-DELIV-16：自动 worker 多实例并发；FIFO 优先级不倒置，同订单不双 take。
+- R-DELIV-16：自动 worker 多实例并发；份额池下同一商品只有一租约开火且份额守恒（R-ALLOC-07/13），开关关闭时 FIFO 不倒置、同订单不双 take。
 - R-DELIV-17：同 Hub 同订单 20 路 push；每 item 一个 operation，外部成功不重复。
 - R-DELIV-18：Hub timeout/uncertain；不自动重复导入，下载仍可用。
 - R-DELIV-19：100×20 burst 与 quote/dashboard/download 并发；客户探针 p95 劣化不超过 20%，低毫秒基线另给 5 ms 计时抖动预算。
@@ -268,7 +268,7 @@ prepare 结果只存在调用栈内；明文账号不写 staging 表、错误或
 - [x] 事务外 Redis prepare 与严格 Sub2 render
 - [x] 短 finalise 事务与钱包/订单原子结算
 - [x] reserved/retryable worker 与过期补偿
-- [x] 自动 FIFO 多 worker
+- [x] 自动 FIFO 多 worker（关池）与组织份额池单商品开火（开池）
 - [x] Hub 全局准入与 operation 恢复
 - [x] 严格 Sub2 / 多波次 merge 校验
 - [x] R-DELIV-01..20 竞态矩阵

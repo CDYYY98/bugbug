@@ -15,14 +15,17 @@ create(+full hold)
 ## 手动双模式
 
 - **选档**：请求带 `expiry_bucket_start`；档内可售必须 ≥ qty；同事务锁货并立即 `completed` 可下载；不自动 Hub push。
-- **新鲜预定**：不带档；`waiting_inventory`/`partial`；FIFO；有多少发多少。
+- **新鲜预定**：不带档；`waiting_inventory`/`partial`；有多少发多少。不进选档立即提货。
 
-## 履约优先级（同商品）
+## 履约（同商品）
 
-1. `source=auto_replenish`（`priority_class=1`）
-2. 手动选档 / 手动预定（`priority_class=2`）
+- **选档**（`ImmediateSlotBuy` + 档位）：不进调度池，现网 `TakePickupOrder` 全有或全无。
+- **未钉档**（新鲜预定 + 自动补池）：`CODEXFLOW_ALLOCATION_POOL=1` 时进入统一调度池。组织权重 = 该组织未钉档 `outstanding` 之和；短窗攒波后只对锁到的 `S'` 做 Hamilton 切开。`priority_class` 仍写入，池内不用。R-PRI-01..03 作废。
+- 开关关闭时仍按商品 FIFO（自动车 `priority_class=1` 先于手动）。
 
-取货排序：`expires_at DESC, id`；选档额外桶过滤；补池额外新鲜窗口 A。
+取货排序：候选号 `expires_at DESC, id`；选档额外桶过滤。新鲜窗口只允许在该组织已分到的号里再排（R-ALLOC-15）。
+
+攒波期间 `sellable_ready` 仍含这些号，选档可以加塞买走；开火按剩余 `S'` 切。第一期不改管理台缺口公式。
 
 ## 货架
 
@@ -42,7 +45,7 @@ create(+full hold)
 
 ## 竞态矩阵
 
-计划 §8 的 R-SLOT / R-RES / R-PRI / R-SH / R-WAL / R-AUTH / R-PIN：
+计划 §8 的 R-SLOT / R-RES / R-PRI（开池后作废） / R-ALLOC / D-ALLOC / R-SH / R-WAL / R-AUTH / R-PIN：
 
 - 静态断言：`customer_shelf_matrix_test.go`、`customer_shelf_commerce_test.go`、`customer_smtp_otp_test.go`
 - 选档同事务：`CreatePickupOrderEx` → `takePickupOrderTx`（不再 probe+commit+take）

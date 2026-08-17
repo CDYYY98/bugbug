@@ -15,6 +15,15 @@ func (repository *CustomerRepository) TakePickupOrder(ctx context.Context, princ
 	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" || publicID == "" {
 		return CustomerPickupTakeResult{}, ErrPickupNotFound
 	}
+	if allocationPoolEnabled() {
+		pinned, pinErr := repository.pickupOrderIsPinned(ctx, principal, publicID)
+		if pinErr != nil {
+			return CustomerPickupTakeResult{}, pinErr
+		}
+		if !pinned {
+			return repository.takeUnpinnedAllocatedPickup(ctx, principal, publicID, now)
+		}
+	}
 	if repository.parallelDeliveryEnabled() {
 		return repository.takePickupOrderParallel(ctx, principal, publicID, now)
 	}

@@ -83,7 +83,7 @@
 | R-PRICE-03 | capture | 用快照 |
 | R-PRICE-04 | 下单后改 rate | 在途不受影响 |
 | R-PRICE-05 | 1.0 vs 1.4 | 成交价比≈1:1.4 |
-| R-PRICE-06 | 货架矩阵 | 不破坏 bucket/FIFO |
+| R-PRICE-06 | 货架矩阵 | 不破坏 bucket；未钉档由组织份额池切开，不再保证跨组织 FIFO |
 
 ## R-CDK
 
@@ -136,6 +136,43 @@
 | R-AUTH-02 | 二级无平台自助加款 |
 | R-AUTH-03 | 列表：站长全站 / 代理整条下线；改价、重置密码与余额扣除仍仅直属 |
 | R-AUTH-04 | 种子码轮换；已顶级保留 |
+
+## D-ALLOC / R-ALLOC（组织份额调度池）
+
+`CODEXFLOW_ALLOCATION_POOL=1` 时生效。R-PRI-01..03（自动车先于手动）作废。R-DELIV-16 在开池后改为单租约开火 + 份额守恒。
+
+| ID | 场景 | 期望 |
+|----|------|------|
+| D-ALLOC-01 | 开火 ∥ 选档 take | 开火持共享商品锁；选档等排他锁；无环；登录仍 200 |
+| D-ALLOC-02 | 开火 ∥ 入库 finalize | 双方共享商品锁，workspace 排序一致 |
+| D-ALLOC-03 | 开火 ∥ 隔离 | 开火只锁候选 workspace；无 40P01 |
+| D-ALLOC-04 | 开火 ∥ 用户取消 | 两边都以 pickup 为闸；号挂上新 batch 或回 ready |
+| D-ALLOC-05 | 开火 ∥ finalise | workspace → pickup → batch/hold 或 units；同序 |
+| D-ALLOC-06 | 开火 ∥ 过期取消 | 过期取消在已锁 pickup 之后、重切之前 |
+| D-ALLOC-07 | 两实例开火 | 租约 SKIP LOCKED；batch 座位数之和 = `S'` |
+| D-ALLOC-08 | 禁止整商品排他 | 开火不调用 `lockProductSupplyWorkspaces` / `lockSupplyProductsTx` |
+| D-ALLOC-09 | 多 pickup 锁序 | 目标订单 `id ASC` |
+| D-ALLOC-10 | 钱包 | 开火不 `FOR UPDATE` `customer_wallets` |
+| R-ALLOC-01 | 先数后锁 | 禁止；只对锁到的 `S'` 切开 |
+| R-ALLOC-02 | 两波权重 | 第二波用当时剩余需求 |
+| R-ALLOC-03 | 同组织自动+预定 | 一份权重；先填更早到期的单 |
+| R-ALLOC-04 | 未钉档 take 抢货 | 202 或只收尾自己的 batch |
+| R-ALLOC-05 | 选档加塞 | 窗内买走后按剩余 `S'` 切；选档全有或全无 |
+| R-ALLOC-06 | 过期不占权 | 重读后过期单取消，不进分母 |
+| R-ALLOC-07 | 活跃 batch | reserved/preparing/retryable 不重复分配 |
+| R-ALLOC-08 | 隔离中途回收 | 放回 ready 只开新窗 |
+| R-ALLOC-09 | 取消 ∥ finalise | 沿用 R-DELIV-10 |
+| R-ALLOC-10 | 过期 ∥ reserve | 沿用 R-DELIV-09 |
+| R-ALLOC-11 | 空波 | `S'=0` 清 `due_at`，不空转 |
+| R-ALLOC-12 | 下一窗 | 仍有货和需求则 `due_at=now+T`；每 tick 最多 1 个商品 |
+| R-ALLOC-13 | 混跑 | 新旧履约同时跑视为缺陷 |
+| R-ALLOC-14 | 间隔账本 | 手动预定/选档开火后 settings 时钟不变 |
+| R-ALLOC-15 | 新鲜窗 | 自动车不能跨组织抽走别人份额里的更新鲜号 |
+| R-ALLOC-16 | 余数到期优先 | 同分余数给更早 `reservation_expires_at` |
+| R-ALLOC-17 | 工人池 | 开火走 Worker；OLTP 饱和时登录/货架仍 200 |
+| R-ALLOC-18 | Hub 门闩 | prepare 仍受每仓 32 / 全局 160 |
+| R-ALLOC-19 | 整数 | `S'=3000` 不溢出，份额 ≤ outstanding |
+| R-ALLOC-20 | 多商品 | A 开火不阻塞 B 的租约、入库、选档 |
 
 ## 合并门禁
 

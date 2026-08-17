@@ -25,12 +25,15 @@ type automaticPickupResult struct {
 	err        error
 }
 
-// ProcessAutomaticPickupRound processes a bounded FIFO window using a fixed
-// worker pool. Candidate ordering is stable; SKIP LOCKED reservation protects
-// inventory while unrelated and adjacent FIFO candidates make progress.
+// ProcessAutomaticPickupRound fulfills unpinned pickup demand. When
+// CODEXFLOW_ALLOCATION_POOL=1 it fires at most one product share-wave.
+// Otherwise it processes a bounded FIFO window using a fixed worker pool.
 func (repository *CustomerRepository) ProcessAutomaticPickupRound(ctx context.Context, now time.Time, limit int) (int, error) {
 	if repository == nil || repository.database == nil || repository.database.pool == nil {
 		return 0, errors.New("customer repository is not initialized")
+	}
+	if allocationPoolEnabled() {
+		return repository.ProcessAllocationPoolRound(ctx, now)
 	}
 	if limit < 1 || limit > pickupFulfillmentBatchLimit {
 		limit = pickupFulfillmentBatchLimit
@@ -255,6 +258,11 @@ func (s *Server) runPickupFulfillmentWorker() {
 			progressed, err := s.workers().ProcessAutomaticPickupRound(ctx, time.Now(), pickupFulfillmentBatchLimit-processed)
 			if err != nil {
 				log.Printf("automatic pickup fulfillment: %v", err)
+				return
+			}
+			if allocationPoolEnabled() {
+				// Recover first, then fire at most one product wave per tick.
+				// Assigned batches finish on later RecoverParallelDeliveries.
 				return
 			}
 			if progressed == 0 {

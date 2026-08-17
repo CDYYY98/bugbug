@@ -31,7 +31,7 @@ var customerParallelDeliveryEvidence = map[string]deliveryRaceEvidence{
 	"R-DELIV-13": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "7+13 waves merge to one strict payload"},
 	"R-DELIV-14": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "download sees complete old or new payload"},
 	"R-DELIV-15": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "100 concurrent downloads retain one SHA"},
-	"R-DELIV-16": {Kind: "executable", Source: "customer_pickup_worker_integration_test.go", Note: "independent automatic workers preserve FIFO and one take"},
+	"R-DELIV-16": {Kind: "executable", Source: "customer_pickup_worker_integration_test.go;supply_allocation_pool_integration_test.go", Note: "pool-off FIFO uniqueness; pool-on single lease and share conservation"},
 	"R-DELIV-17": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "concurrent Hub push uses one operation per item"},
 	"R-DELIV-18": {Kind: "executable", Source: "customer_parallel_delivery_race_test.go", Note: "uncertain is not blind-retried; expired running reclaims; download remains available"},
 	"R-DELIV-19": {Kind: "executable+benchmark", Source: "customer_parallel_delivery_benchmark_test.go", Note: "gated 100x20 grid probes dashboard, quote, and download during delivery"},

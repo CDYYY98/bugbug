@@ -491,6 +491,13 @@ func (repository *CustomerRepository) suppressWorkspaceSupply(
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
+	if allocationPoolEnabled() {
+		for _, orderID := range orderIDs {
+			if code := repository.allocationProductCodeForOrder(ctx, orderID); code != "" {
+				_ = repository.openAllocationWindowForCode(ctx, code, now)
+			}
+		}
+	}
 	return true, nil
 }
 
@@ -1163,6 +1170,7 @@ func (repository *CustomerRepository) restoreEligibleWorkspaceSuppressions(ctx c
 		}
 		if changed {
 			restored++
+			_ = repository.openAllocationWindowForIdentity(ctx, item.identityID, now)
 		}
 	}
 	return restored, nil

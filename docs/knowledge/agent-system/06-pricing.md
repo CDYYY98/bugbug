@@ -27,7 +27,7 @@ capture = Σ proratedChargeFen(unit, remaining_seconds, billing_base_seconds)
 
 ## 与货架档
 
-代理价只替换单价输入；bucket/FIFO/新鲜预定矩阵不变（R-PRICE-06）。
+代理价只替换单价输入；选档 bucket 与新鲜预定矩阵不变。未钉档履约在份额池开启后按组织剩余需求切开，不再保证跨组织 FIFO（R-PRICE-06）。
 
 ## 舍入
 

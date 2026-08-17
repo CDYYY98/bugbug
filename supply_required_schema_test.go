@@ -324,6 +324,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"062_workspace_supply_suppression.sql",
 		"063_workspace_supply_suppression_fencing.sql",
 		"064_workspace_supply_suppression_trigger_repair.sql",
+		"065_supply_allocation_pool.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -390,6 +391,29 @@ func TestWorkspaceSuppressionMigrationContracts(t *testing.T) {
 		if !strings.Contains(source, required) {
 			t.Fatalf("migration 064 missing %q", required)
 		}
+	}
+}
+
+func TestSupplyAllocationPoolMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/065_supply_allocation_pool.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"CREATE TABLE IF NOT EXISTS supply_product_allocation_leases",
+		"CREATE TABLE IF NOT EXISTS supply_product_allocation_waves",
+		"customer_pickup_orders_unpinned_org_fulfill_idx",
+		"PRIMARY KEY",
+		"due_at",
+		"lease_until",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 065 missing %q", required)
+		}
+	}
+	if strings.Contains(source, "pg_advisory_lock(") || strings.Contains(source, "pg_try_advisory_lock(") {
+		t.Fatal("allocation pool migration must not take session advisory locks")
 	}
 }
 

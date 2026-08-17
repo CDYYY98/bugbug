@@ -345,22 +345,6 @@ func (repository *CustomerRepository) reserveParallelDelivery(ctx context.Contex
 
 	batch.RequireFull = bucket != nil
 	selectionLimit := outstanding
-	if batch.RequireFull && source == pickupSourceManual {
-		var autoNeed int
-		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(SUM(pickup.outstanding_quantity), 0)
-			FROM customer_pickup_orders pickup
-			WHERE pickup.product_id = (
-				SELECT product_id FROM customer_pickup_orders WHERE id=$1
-			)
-			  AND pickup.source=$2
-			  AND pickup.state IN ('waiting_inventory','partial')
-			  AND pickup.outstanding_quantity > 0`,
-			batch.OrderID, pickupSourceAutoReplenish).Scan(&autoNeed); err != nil {
-			return parallelDeliveryBatch{}, false, fmt.Errorf("load protected automatic demand: %w", err)
-		}
-		selectionLimit += autoNeed
-	}
 	args := []any{productCode, minSellableDeadline(databaseNow)}
 	predicate := withDeadlinePlaceholder(sellableUnitPredicate, 2)
 	bucketFilter := ""
@@ -983,6 +967,9 @@ func (repository *CustomerRepository) finaliseParallelDelivery(ctx context.Conte
 	if err := tx.Commit(ctx); err != nil {
 		return CustomerPickupTakeResult{}, fmt.Errorf("commit parallel finalise: %w", err)
 	}
+	if newOutstanding > 0 {
+		_ = repository.openAllocationWindowForCode(ctx, repository.allocationProductCodeForOrder(ctx, batch.OrderID), now)
+	}
 	if nextOrderState == "completed" {
 		return repository.loadCompletedParallelTake(ctx, batch.Principal, batch.PublicOrderID)
 	}
@@ -1096,7 +1083,11 @@ func (repository *CustomerRepository) releaseDeadParallelDelivery(ctx context.Co
 		WHERE id=$1 AND state IN ('waiting_inventory','partial','ready')`, orderID, now); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	_ = repository.openAllocationWindowForCode(ctx, repository.allocationProductCodeForOrder(ctx, orderID), now)
+	return nil
 }
 
 func (repository *CustomerRepository) loadCompletedParallelTake(ctx context.Context, principal CustomerPrincipal, publicID string) (CustomerPickupTakeResult, error) {

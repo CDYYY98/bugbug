@@ -133,6 +133,9 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		if immediate && existing.State == "cancelled" {
 			return CustomerPickupOrder{}, ErrPickupShelfStock
 		}
+		if existingBucket == nil && existing.State != "completed" && existing.State != "cancelled" {
+			_ = repository.openAllocationWindowForCode(ctx, existing.ProductCode, now)
+		}
 		return existing, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -304,6 +307,9 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 
 	if err = tx.Commit(ctx); err != nil {
 		return CustomerPickupOrder{}, fmt.Errorf("commit pickup order: %w", err)
+	}
+	if bucket == nil {
+		_ = repository.openAllocationWindow(ctx, productID, now)
 	}
 	return order, nil
 }

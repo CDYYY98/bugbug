@@ -367,7 +367,8 @@ func (s *Server) customerTakePickupOrder(w http.ResponseWriter, r *http.Request)
 		writeError(w, err, http.StatusBadRequest)
 		return
 	}
-	if result.Status == "waiting_inventory" || (result.Status == "ready" && result.Artifact == nil && result.RetryAfterSeconds > 0) {
+	if result.Artifact == nil && result.RetryAfterSeconds > 0 &&
+		(result.Status == "waiting_inventory" || result.Status == "partial" || result.Status == "ready") {
 		writeJSON(w, result, http.StatusAccepted)
 		return
 	}

@@ -147,6 +147,9 @@ func (repository *CustomerRepository) processNextSupplyUploadShard(ctx context.C
 		_ = repository.requeueSupplyUploadShard(ctx, shardID, claimedVersion, finaliseErr, now)
 		return true, nil
 	}
+	if productCode := repository.supplyUploadBatchProductCode(ctx, batchID); productCode != "" {
+		_ = repository.openAllocationWindowForCode(ctx, productCode, now)
+	}
 	return true, nil
 }
 
@@ -198,6 +201,17 @@ func (repository *CustomerRepository) requeueSupplyUploadShard(ctx context.Conte
 		}
 	}
 	return nil
+}
+
+func (repository *CustomerRepository) supplyUploadBatchProductCode(ctx context.Context, batchID string) string {
+	if repository == nil || repository.database == nil || repository.database.pool == nil || batchID == "" {
+		return ""
+	}
+	var productCode string
+	if err := repository.database.pool.QueryRow(ctx, `SELECT product_code FROM supply_upload_batches WHERE id=$1::uuid`, batchID).Scan(&productCode); err != nil {
+		return ""
+	}
+	return productCode
 }
 
 func (repository *CustomerRepository) finaliseSupplyUploadShard(ctx context.Context, runtime *supplyIngestRuntime, batchID, shardID string, shardKey, claimedVersion int, now time.Time) error {

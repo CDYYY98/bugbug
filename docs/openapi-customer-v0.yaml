@@ -310,7 +310,7 @@ paths:
   /api/customer/pickup/orders:
     post:
       tags: [pickup]
-      description: Creates a one-hour reservation hold. A background worker fulfills the oldest waiting order per product when stock arrives; no manual take call is required.
+      description: Creates a one-hour reservation hold. A background worker fulfills unpinned orders when stock arrives (FIFO by default; organization-share allocation when CODEXFLOW_ALLOCATION_POOL=1). Slot-buy orders are fulfilled immediately and do not enter the pool. No manual take call is required.
       security:
         - CustomerSession: []
         - CustomerToken: []
@@ -365,7 +365,7 @@ paths:
   /api/customer/pickup/orders/{id}/take:
     post:
       tags: [pickup]
-      description: Backward-compatible idempotent manual trigger. Normal web/API clients may poll the order because automatic fulfillment is enabled.
+      description: Backward-compatible idempotent manual trigger. Slot-buy take is unchanged. With CODEXFLOW_ALLOCATION_POOL=1, unpinned take only finishes an already-assigned batch and otherwise returns 202. Normal web/API clients may poll the order because automatic fulfillment is enabled.
       security:
         - CustomerSession: []
         - CustomerToken: []
@@ -386,7 +386,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/TakeResult"
         "202":
-          description: waiting_inventory (transaction rolled back; retry later)
+          description: waiting_inventory or partial (unpinned order has no assigned batch yet; retry later)
           content:
             application/json:
               schema:

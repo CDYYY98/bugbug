@@ -240,12 +240,21 @@ func (s *Server) customerAgentCDKBatches(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	batches, err := s.customers.ListAgentCDKBatches(r.Context(), principal, time.Now(), 50)
+	query, err := parseAgentCDKBatchListQuery(r)
 	if err != nil {
+		writeError(w, errors.New("分页或查询参数无效"), http.StatusBadRequest)
+		return
+	}
+	listed, err := s.customers.ListAgentCDKBatches(r.Context(), principal, query, time.Now())
+	if err != nil {
+		if errors.Is(err, ErrAgentListQueryInvalid) {
+			writeError(w, errors.New("分页或查询参数无效"), http.StatusBadRequest)
+			return
+		}
 		writeError(w, errors.New("无法加载造码记录"), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, map[string]any{"batches": batches}, http.StatusOK)
+	writeJSON(w, listed, http.StatusOK)
 }
 
 func (s *Server) customerAgentDeduct(w http.ResponseWriter, r *http.Request) {

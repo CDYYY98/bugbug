@@ -763,38 +763,63 @@ func (repository *CustomerRepository) MintAgentRedeemCodes(ctx context.Context, 
 	return AdminRedeemCodeGeneration{Batch: batch, Codes: codes}, nil
 }
 
-func (repository *CustomerRepository) ListAgentCDKBatches(ctx context.Context, principal CustomerPrincipal, now time.Time, limit int) ([]AdminRedeemCodeBatch, error) {
-	if !agentSystemEnabled() {
-		return nil, ErrAgentDisabled
+func (repository *CustomerRepository) ListAgentCDKBatches(ctx context.Context, principal CustomerPrincipal, query AgentCDKBatchListQuery, now time.Time) (CustomerAgentCDKBatchesResponse, error) {
+	var out CustomerAgentCDKBatchesResponse
+	query, err := normalizeAgentCDKBatchListQuery(query)
+	if err != nil {
+		return out, err
 	}
-	if limit < 1 || limit > 200 {
-		limit = 50
+	out.Page = query.Page
+	out.PageSize = query.PageSize
+	out.LastPage = 1
+	out.Batches = make([]AdminRedeemCodeBatch, 0)
+	if !agentSystemEnabled() {
+		return out, ErrAgentDisabled
+	}
+	if repository == nil || repository.database == nil || repository.database.pool == nil {
+		return out, errors.New("customer repository is not initialized")
+	}
+	now = now.UTC()
+	if err := repository.database.pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM customer_redeem_batches
+		WHERE issuer_organization_id = $1`, principal.OrganizationID).Scan(&out.Total); err != nil {
+		return out, err
+	}
+	out.LastPage = agentListLastPage(out.Total, query.PageSize)
+	if out.Total == 0 {
+		return out, nil
 	}
 	rows, err := repository.database.pool.Query(ctx, `
-		SELECT batch.public_id, batch.label, batch.amount_fen, batch.quantity, batch.created_by, batch.expires_at, batch.created_at,
-			COUNT(*) FILTER (WHERE code.state = 'unused' AND (batch.expires_at IS NULL OR batch.expires_at > $2)),
+		WITH page AS (
+			SELECT id, public_id, label, amount_fen, quantity, created_by, expires_at, created_at
+			FROM customer_redeem_batches
+			WHERE issuer_organization_id = $1
+			ORDER BY created_at DESC, id DESC
+			LIMIT $3 OFFSET $4
+		)
+		SELECT page.public_id, page.label, page.amount_fen, page.quantity, page.created_by, page.expires_at, page.created_at,
+			COUNT(*) FILTER (WHERE code.state = 'unused' AND (page.expires_at IS NULL OR page.expires_at > $2)),
 			COUNT(*) FILTER (WHERE code.state = 'unused'),
 			COUNT(*) FILTER (WHERE code.state = 'redeemed'),
 			COUNT(*) FILTER (WHERE code.state = 'revoked'),
-			COUNT(*) FILTER (WHERE code.state = 'unused' AND batch.expires_at IS NOT NULL AND batch.expires_at <= $2)
-		FROM customer_redeem_batches batch
-		JOIN customer_redeem_codes code ON code.batch_id = batch.id
-		WHERE batch.issuer_organization_id = $1
-		GROUP BY batch.id
-		ORDER BY batch.created_at DESC
-		LIMIT $3`, principal.OrganizationID, now.UTC(), limit)
+			COUNT(*) FILTER (WHERE code.state = 'unused' AND page.expires_at IS NOT NULL AND page.expires_at <= $2)
+		FROM page
+		LEFT JOIN customer_redeem_codes code ON code.batch_id = page.id
+		GROUP BY page.id, page.public_id, page.label, page.amount_fen, page.quantity, page.created_by, page.expires_at, page.created_at
+		ORDER BY page.created_at DESC, page.id DESC`,
+		principal.OrganizationID, now, query.PageSize, (query.Page-1)*query.PageSize)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	defer rows.Close()
-	out := make([]AdminRedeemCodeBatch, 0)
 	for rows.Next() {
 		var batch AdminRedeemCodeBatch
 		if err := rows.Scan(&batch.PublicID, &batch.Label, &batch.AmountFen, &batch.Quantity, &batch.CreatedBy, &batch.ExpiresAt, &batch.CreatedAt,
 			&batch.AvailableCount, &batch.UnusedCount, &batch.RedeemedCount, &batch.RevokedCount, &batch.ExpiredCount); err != nil {
-			return nil, err
+			return out, err
 		}
-		out = append(out, batch)
+		out.Batches = append(out.Batches, batch)
 	}
 	return out, rows.Err()
 }

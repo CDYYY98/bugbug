@@ -38,6 +38,38 @@ func normalizeAgentChildListQuery(query AgentChildListQuery) (AgentChildListQuer
 	return query, nil
 }
 
+func normalizeAgentCDKBatchListQuery(query AgentCDKBatchListQuery) (AgentCDKBatchListQuery, error) {
+	if query.Page == 0 {
+		query.Page = 1
+	}
+	if query.PageSize == 0 {
+		query.PageSize = defaultAgentPageSize
+	}
+	if query.Page < 1 || query.PageSize < 1 || query.PageSize > maxAgentPageSize {
+		return query, ErrAgentListQueryInvalid
+	}
+	return query, nil
+}
+
+func parseAgentCDKBatchListQuery(r *http.Request) (AgentCDKBatchListQuery, error) {
+	query := AgentCDKBatchListQuery{Page: 1, PageSize: defaultAgentPageSize}
+	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
+		page, err := strconv.Atoi(raw)
+		if err != nil || page < 1 {
+			return query, ErrAgentListQueryInvalid
+		}
+		query.Page = page
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("page_size")); raw != "" {
+		size, err := strconv.Atoi(raw)
+		if err != nil || size < 1 {
+			return query, ErrAgentListQueryInvalid
+		}
+		query.PageSize = size
+	}
+	return normalizeAgentCDKBatchListQuery(query)
+}
+
 func parseAgentChildListQuery(r *http.Request) (AgentChildListQuery, error) {
 	query := AgentChildListQuery{Page: 1, PageSize: 10, Type: "uid"}
 	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {

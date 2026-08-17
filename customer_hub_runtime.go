@@ -22,13 +22,15 @@ func (repository *CustomerRepository) LoadCustomerHubAdapterConfig(ctx context.C
 		SELECT id, public_id, hub_type, base_url, api_key_cipher, group_ids_json,
 		       COALESCE(monitor_group_id, 0), COALESCE(monitor_group_name, ''),
 		       account_concurrency, account_priority, account_load_factor, import_models_json,
-		       openai_passthrough, monitor_interval_seconds, update_existing, live_push_enabled
+		       openai_passthrough, openai_long_context_billing_enabled, monitor_interval_seconds,
+		       update_existing, live_push_enabled
 		FROM customer_hub_connections
 		WHERE public_id = $1 AND organization_id = $2`, publicID, principal.OrganizationID).Scan(
 		&config.InternalID, &config.HubID, &config.HubType, &config.BaseURL, &keyCipher, &groupRaw,
 		&config.MonitorGroupID, &config.MonitorGroupName,
 		&config.AccountConcurrency, &config.AccountPriority, &config.AccountLoadFactor, &modelsRaw,
-		&config.OpenAIPassthrough, &config.MonitorIntervalSeconds, &config.UpdateExisting, &config.LivePushEnabled,
+		&config.OpenAIPassthrough, &config.OpenAILongContextBillingEnabled, &config.MonitorIntervalSeconds,
+		&config.UpdateExisting, &config.LivePushEnabled,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CustomerHubAdapterConfig{}, ErrHubNotFound

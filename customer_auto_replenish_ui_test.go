@@ -50,6 +50,7 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`Hub 健康采样间隔（秒）`,
 		`补池策略评估间隔（秒）`,
 		`name="openai_passthrough"`,
+		`name="openai_long_context_billing_enabled"`,
 		`id="model-tags"`,
 		`id="model-input"`,
 		`<div class="hub-import-controls">`,
@@ -77,6 +78,7 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`account_load_factor:loadFactor`,
 		`monitor_interval_seconds:monitorInterval`,
 		`openai_passthrough:!!form.openai_passthrough.checked`,
+		`openai_long_context_billing_enabled:!!form.openai_long_context_billing_enabled.checked`,
 		`import_models:modelTags`,
 		`function triggerSelectionFromSettings`,
 		`if(!scheduleEnabled&&!projectedEnabled&&!utilizationEnabled)`,
@@ -125,7 +127,7 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		t.Fatal("customer UI still makes replenish triggers mutually exclusive")
 	}
 	advancedHubSettings := strings.Index(page, `<details class="advanced-settings hub-advanced">`)
-	for _, fragment := range []string{`name="openai_passthrough"`, `id="model-tags"`} {
+	for _, fragment := range []string{`name="openai_passthrough"`, `name="openai_long_context_billing_enabled"`, `id="model-tags"`} {
 		position := strings.Index(page, fragment)
 		if position < 0 || advancedHubSettings < 0 || position > advancedHubSettings {
 			t.Fatalf("customer UI must keep %q visible before advanced Hub settings", fragment)

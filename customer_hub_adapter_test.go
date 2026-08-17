@@ -64,7 +64,7 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 			t.Fatalf("model mapping = %#v", credentialExtras)
 		}
 		extra, ok := payload["extra"].(map[string]any)
-		if !ok || extra["openai_passthrough"] != true {
+		if !ok || extra["openai_passthrough"] != true || extra["openai_long_context_billing_enabled"] != true {
 			t.Fatalf("extra = %#v", payload["extra"])
 		}
 		wantName := "Team Sub2 一小时--1小时--workspace"
@@ -98,7 +98,8 @@ func TestSub2HTTPAdapterImportMatchesObservedContract(t *testing.T) {
 		HubType: "sub2api", HubID: "hub_adapter_contract", BaseURL: server.URL, APIKey: "sub2-secret",
 		GroupIDs: []int{7, 8}, MonitorGroupID: 12, AccountConcurrency: 77, AccountPriority: 4,
 		AccountLoadFactor: 81, ImportModels: []string{"gpt-5.6-sol", "gpt-5.4"}, OpenAIPassthrough: true,
-		UpdateExisting: false,
+		OpenAILongContextBillingEnabled: true,
+		UpdateExisting:                  false,
 	}, server.Client())
 	if err != nil {
 		t.Fatal(err)

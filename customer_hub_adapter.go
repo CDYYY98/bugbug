@@ -72,22 +72,23 @@ func (err *CustomerHubResponseTooLargeError) Error() string {
 }
 
 type CustomerHubAdapterConfig struct {
-	InternalID             string
-	HubID                  string
-	HubType                string
-	BaseURL                string
-	APIKey                 string
-	GroupIDs               []int
-	MonitorGroupID         int
-	MonitorGroupName       string
-	AccountConcurrency     int
-	AccountPriority        int
-	AccountLoadFactor      int
-	ImportModels           []string
-	OpenAIPassthrough      bool
-	MonitorIntervalSeconds int
-	UpdateExisting         bool
-	Sub2ProxyID            *int64
+	InternalID                      string
+	HubID                           string
+	HubType                         string
+	BaseURL                         string
+	APIKey                          string
+	GroupIDs                        []int
+	MonitorGroupID                  int
+	MonitorGroupName                string
+	AccountConcurrency              int
+	AccountPriority                 int
+	AccountLoadFactor               int
+	ImportModels                    []string
+	OpenAIPassthrough               bool
+	OpenAILongContextBillingEnabled bool
+	MonitorIntervalSeconds          int
+	UpdateExisting                  bool
+	Sub2ProxyID                     *int64
 	// Internal generation evidence for an automatic-replenishment direct
 	// fallback. It is not serialized into the Hub import payload.
 	Sub2ProxyFallbackFromID *int64
@@ -921,6 +922,7 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 		content, name, groupIDs,
 		adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting,
 		adapter.config.AccountLoadFactor, adapter.config.ImportModels, adapter.config.OpenAIPassthrough,
+		adapter.config.OpenAILongContextBillingEnabled,
 		adapter.config.Sub2ProxyID,
 	)
 	request, err := adapter.newJSONRequest(ctx, http.MethodPost, sub2ImportPath, payload)

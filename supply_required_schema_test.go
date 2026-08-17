@@ -325,6 +325,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"063_workspace_supply_suppression_fencing.sql",
 		"064_workspace_supply_suppression_trigger_repair.sql",
 		"065_supply_allocation_pool.sql",
+		"066_hub_openai_long_context_billing.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -414,6 +415,27 @@ func TestSupplyAllocationPoolMigrationContract(t *testing.T) {
 	}
 	if strings.Contains(source, "pg_advisory_lock(") || strings.Contains(source, "pg_try_advisory_lock(") {
 		t.Fatal("allocation pool migration must not take session advisory locks")
+	}
+}
+
+func TestHubOpenAILongContextBillingMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/066_hub_openai_long_context_billing.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"ADD COLUMN IF NOT EXISTS openai_long_context_billing_enabled",
+		"BOOLEAN NOT NULL DEFAULT FALSE",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 066 missing %q", required)
+		}
+	}
+	for _, forbidden := range []string{"pg_advisory_lock(", "pg_try_advisory_lock("} {
+		if strings.Contains(source, forbidden) {
+			t.Fatalf("migration 066 must not take session advisory locks")
+		}
 	}
 }
 

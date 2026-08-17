@@ -2050,6 +2050,9 @@ components:
             type: string
         openai_passthrough:
           type: boolean
+        openai_long_context_billing_enabled:
+          type: boolean
+          description: When true, Sub2 import sets extra.openai_long_context_billing_enabled so Sub2 bills OpenAI API long-context rates above the model threshold. Default false.
         monitor_interval_seconds:
           type: integer
         update_existing:
@@ -2505,6 +2508,9 @@ components:
             type: string
         openai_passthrough:
           type: boolean
+        openai_long_context_billing_enabled:
+          type: boolean
+          description: When true, Sub2 import sets extra.openai_long_context_billing_enabled so Sub2 bills OpenAI API long-context rates above the model threshold. Default false.
         monitor_interval_seconds:
           type: integer
           minimum: 5

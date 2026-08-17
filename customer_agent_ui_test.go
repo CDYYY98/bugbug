@@ -178,7 +178,7 @@ func TestCustomerAgentOrderLookupUIContracts(t *testing.T) {
 		`id="agent-order-search"`,
 		`id="agent-order-card-wrap"`,
 		`agentCanLookupAllOrders=!!data.can_lookup_all_orders`,
-		`lookupBox.hidden=!agentCanLookupAllOrders`,
+		`lookupTab.hidden=!agentCanLookupAllOrders`,
 		`async function loadAgentOrders()`,
 		`function renderAgentOrderCard(order)`,
 		`api('/api/customer/agent/orders?'+q)`,
@@ -199,7 +199,7 @@ func TestCustomerAgentOrderLookupUIContracts(t *testing.T) {
 		t.Fatal("lookup help must not grant direct top agents by default")
 	}
 	start := strings.Index(page, `id="agent-order-lookup-box"`)
-	end := strings.Index(page, `class="agent-subgrid"`)
+	end := strings.Index(page, `<section class="panel" id="help"`)
 	if start < 0 || end < 0 || end <= start {
 		t.Fatal("agent order lookup panel bounds missing")
 	}
@@ -222,5 +222,44 @@ func TestCustomerAgentOrderLookupUIContracts(t *testing.T) {
 		if strings.Contains(lookupJS, forbidden) {
 			t.Fatalf("lookup JS must not contain %q", forbidden)
 		}
+	}
+}
+
+func TestCustomerAgentCDKListUIContracts(t *testing.T) {
+	payload, err := os.ReadFile("templates/customer.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(payload)
+	for _, fragment := range []string{
+		`data-agent-subtab="agents"`,
+		`data-agent-subtab="cdk"`,
+		`data-agent-subtab="lookup"`,
+		`id="agent-subtab-lookup"`,
+		`<h3>卡密批次</h3>`,
+		`id="agent-cdk-pager-pages"`,
+		`id="agent-cdk-page-size"`,
+		`id="agent-cdk-refresh"`,
+		`async function loadAgentCDK()`,
+		`function renderAgentCDKPager()`,
+		`function setAgentSubtab(tab)`,
+		`/api/customer/agent/cdk/batches?'+q`,
+		`page_size:String(agentCDKPageSize)`,
+		`<th>批次</th><th>面额</th><th>数量</th><th>可用</th><th>已兑</th><th>已作废</th><th>时间</th><th>操作</th>`,
+	} {
+		if !strings.Contains(page, fragment) {
+			t.Fatalf("agent CDK list UI missing %q", fragment)
+		}
+	}
+	start := strings.Index(page, "async function loadAgent()")
+	if start < 0 {
+		t.Fatal("loadAgent missing")
+	}
+	relEnd := strings.Index(page[start:], "function agentCDKBatchCreated")
+	if relEnd < 0 {
+		t.Fatal("loadAgent trailing CDK helper missing")
+	}
+	if strings.Contains(page[start:start+relEnd], "/api/customer/agent/cdk/batches") {
+		t.Fatal("agent list must not load CDK batches")
 	}
 }

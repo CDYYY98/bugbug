@@ -11,6 +11,23 @@ import (
 	"time"
 )
 
+func TestParseAgentCDKBatchListQuery(t *testing.T) {
+	ok, err := parseAgentCDKBatchListQuery(httptest.NewRequest(http.MethodGet, "/api/customer/agent/cdk/batches?page=2&page_size=20", nil))
+	if err != nil || ok.Page != 2 || ok.PageSize != 20 {
+		t.Fatalf("got %+v err=%v", ok, err)
+	}
+	defaults, err := parseAgentCDKBatchListQuery(httptest.NewRequest(http.MethodGet, "/api/customer/agent/cdk/batches", nil))
+	if err != nil || defaults.Page != 1 || defaults.PageSize != 10 {
+		t.Fatalf("defaults %+v err=%v", defaults, err)
+	}
+	if _, err := parseAgentCDKBatchListQuery(httptest.NewRequest(http.MethodGet, "/api/customer/agent/cdk/batches?page_size=1000", nil)); err != ErrAgentListQueryInvalid {
+		t.Fatalf("page_size=1000 want invalid, got %v", err)
+	}
+	if _, err := parseAgentCDKBatchListQuery(httptest.NewRequest(http.MethodGet, "/api/customer/agent/cdk/batches?page=0", nil)); err != ErrAgentListQueryInvalid {
+		t.Fatalf("page=0 want invalid, got %v", err)
+	}
+}
+
 func TestAgentConsoleDownlinePaginationAndTotalTopup(t *testing.T) {
 	databaseURL := os.Getenv("CODEXFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {

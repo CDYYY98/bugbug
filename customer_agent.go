@@ -85,6 +85,11 @@ type AgentChildListQuery struct {
 	Q        string
 }
 
+type AgentCDKBatchListQuery struct {
+	Page     int
+	PageSize int
+}
+
 type AgentTopupHistoryEntry struct {
 	CreatedAt time.Time `json:"created_at"`
 	PayerUid  *int64    `json:"payer_uid"`
@@ -116,6 +121,14 @@ type CustomerAgentChildrenResponse struct {
 	Total    int64               `json:"total"`
 	LastPage int                 `json:"last_page"`
 	AgentOrganizationPortalMeta
+}
+
+type CustomerAgentCDKBatchesResponse struct {
+	Batches  []AdminRedeemCodeBatch `json:"batches"`
+	Page     int                    `json:"page"`
+	PageSize int                    `json:"page_size"`
+	Total    int64                  `json:"total"`
+	LastPage int                    `json:"last_page"`
 }
 
 type AgentTopupResult struct {

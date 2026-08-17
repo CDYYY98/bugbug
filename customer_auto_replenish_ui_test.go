@@ -173,6 +173,8 @@ func TestCustomerAutoReplenishRuntimeStatusUsesCustomerFacingData(t *testing.T) 
 		`function autoReplenishRuntimeMeta`,
 		`function autoReplenishReasonText`,
 		`function renderStoredAutoReplenishRun`,
+		`Math.max(0,Number(run?.delivered_quantity)||0,Number(order?.delivered_quantity)||0)`,
+		`已交付部分已推送到 Hub，正在等待剩余库存`,
 		`function shortOrderID`,
 		`function runtimeFutureTime`,
 		`function openRuntimeOrder`,
@@ -186,6 +188,7 @@ func TestCustomerAutoReplenishRuntimeStatusUsesCustomerFacingData(t *testing.T) 
 		`state.toUpperCase()`,
 		`$('#runtime-reason').textContent=s.last_trigger_reason`,
 		`$('#runtime-order').textContent=s.last_order_public_id||s.last_order_id||'—'`,
+		`run?.delivered_quantity??order?.delivered_quantity`,
 	} {
 		if strings.Contains(page, stale) {
 			t.Fatalf("customer runtime status still exposes raw runtime value %q", stale)

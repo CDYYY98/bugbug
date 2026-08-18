@@ -328,6 +328,30 @@ func TestNormalizeAutoReplenishBothModeKeepsBothTriggers(t *testing.T) {
 	}
 }
 
+func TestAutoReplenishLiveDeliveredQuantityPrefersOrderWhileRunIsZero(t *testing.T) {
+	if got := autoReplenishLiveDeliveredQuantity(0, 137); got != 137 {
+		t.Fatalf("in-flight delivered=%d, want 137", got)
+	}
+	if got := autoReplenishLiveDeliveredQuantity(200, 200); got != 200 {
+		t.Fatalf("closed delivered=%d, want 200", got)
+	}
+	if got := autoReplenishLiveDeliveredQuantity(26, 0); got != 26 {
+		t.Fatalf("stored delivered must not drop to 0, got %d", got)
+	}
+	source, err := os.ReadFile("customer_auto_replenish_executor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	if !strings.Contains(text, "GREATEST(run.delivered_quantity, COALESCE(pickup.delivered_quantity, 0))") {
+		t.Fatal("run list API must expose live pickup delivered_quantity while procurement is open")
+	}
+	if !strings.Contains(text, "delivered_quantity=GREATEST(delivered_quantity, $5)") &&
+		!strings.Contains(text, "delivered_quantity=GREATEST(delivered_quantity, $4)") {
+		t.Fatal("in-flight AR ticks must copy order delivered_quantity onto the run")
+	}
+}
+
 func TestAutoReplenishShouldEnterPushOnPartialWaves(t *testing.T) {
 	if !autoReplenishShouldEnterPush(CustomerPickupOrder{State: "partial", DeliveredQuantity: 12}, true) {
 		t.Fatal("partial delivered seats must enter pushing")

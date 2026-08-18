@@ -527,14 +527,22 @@ func TestCancelledPartialOrderWithNoPendingPushTerminatesAndKeepsScheduleDeficit
 		t.Fatal(err)
 	}
 	var waitingState string
+	var waitingDelivered int
 	if err := database.pool.QueryRow(ctx, `
-		SELECT state
+		SELECT state, delivered_quantity
 		FROM customer_auto_replenish_runs
-		WHERE organization_id=$1`, principal.OrganizationID).Scan(&waitingState); err != nil {
+		WHERE organization_id=$1`, principal.OrganizationID).Scan(&waitingState, &waitingDelivered); err != nil {
 		t.Fatal(err)
 	}
-	if waitingState != "waiting_inventory" || hub.imports.Load() != 1 {
-		t.Fatalf("post-push run state=%q imports=%d, want waiting_inventory/1", waitingState, hub.imports.Load())
+	if waitingState != "waiting_inventory" || hub.imports.Load() != 1 || waitingDelivered != 1 {
+		t.Fatalf("post-push run state=%q delivered=%d imports=%d, want waiting_inventory/1/1", waitingState, waitingDelivered, hub.imports.Load())
+	}
+	listed, listErr := repository.ListAutoReplenishRuns(ctx, principal, 1)
+	if listErr != nil {
+		t.Fatal(listErr)
+	}
+	if len(listed) != 1 || listed[0].DeliveredQuantity != 1 {
+		t.Fatalf("listed in-flight delivered=%v, want [1]", listed)
 	}
 	pending, err := repository.countUnpushedDeliveredForHub(ctx, principal, orderPublicID, hub.PublicID)
 	if err != nil {

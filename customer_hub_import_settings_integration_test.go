@@ -45,6 +45,7 @@ func TestCustomerHubImportSettingsPersistAndPreserveOnLegacyUpdate(t *testing.T)
 	loadFactor, monitorInterval := 81, 15
 	passthrough := true
 	longContextBilling := true
+	updateExisting := true
 	created, err := repository.UpsertHubConnection(ctx, principal, CustomerHubUpsertInput{
 		HubType:                         "sub2api",
 		Label:                           "settings",
@@ -58,9 +59,38 @@ func TestCustomerHubImportSettingsPersistAndPreserveOnLegacyUpdate(t *testing.T)
 		OpenAIPassthrough:               &passthrough,
 		OpenAILongContextBillingEnabled: &longContextBilling,
 		MonitorIntervalSeconds:          &monitorInterval,
+		UpdateExisting:                  &updateExisting,
 	}, now)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if created.UpdateExisting {
+		t.Fatalf("Hub create accepted deprecated update_existing=true: %#v", created)
+	}
+	var storedUpdateExisting bool
+	if err := database.pool.QueryRow(ctx, `
+		SELECT update_existing
+		FROM customer_hub_connections
+		WHERE organization_id=$1 AND public_id=$2`,
+		principal.OrganizationID, created.PublicID,
+	).Scan(&storedUpdateExisting); err != nil {
+		t.Fatal(err)
+	}
+	if storedUpdateExisting {
+		t.Fatal("Hub create persisted deprecated update_existing=true")
+	}
+	if _, err := database.pool.Exec(ctx, `
+		UPDATE customer_hub_connections
+		SET update_existing=TRUE
+		WHERE organization_id=$1 AND public_id=$2`, principal.OrganizationID, created.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := repository.ListHubConnections(ctx, principal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].UpdateExisting {
+		t.Fatalf("legacy true value leaked through Hub listing: %#v", listed)
 	}
 
 	// An older caller that omits the new fields must not reset a customer's
@@ -71,6 +101,9 @@ func TestCustomerHubImportSettingsPersistAndPreserveOnLegacyUpdate(t *testing.T)
 	}, now.Add(time.Second))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if updated.UpdateExisting {
+		t.Fatalf("Hub update returned update_existing=true: %#v", updated)
 	}
 	if updated.PublicID != created.PublicID || updated.AccountLoadFactor != loadFactor ||
 		updated.MonitorIntervalSeconds != monitorInterval || !updated.OpenAIPassthrough ||

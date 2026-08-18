@@ -57,6 +57,7 @@ func (repository *CustomerRepository) LoadCustomerHubAdapterConfig(ctx context.C
 	if err != nil {
 		return CustomerHubAdapterConfig{}, err
 	}
+	config.UpdateExisting = customerHubUpdateExisting
 	config.APIKey = apiKey
 	repository.bindHubMonitorGroupPersist(&config)
 	return config, nil

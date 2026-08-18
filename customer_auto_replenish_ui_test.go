@@ -154,6 +154,8 @@ func TestCustomerAutoReplenishUIExposesLiveControlsAndRuntime(t *testing.T) {
 		`>水位补齐<`,
 		`Admin 邮箱`,
 		`Admin 密码`,
+		`name="update_existing"`,
+		`form.update_existing`,
 	} {
 		if strings.Contains(page, forbidden) {
 			t.Fatalf("customer UI still exposes deprecated control %q", forbidden)

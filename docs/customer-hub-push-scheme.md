@@ -38,10 +38,15 @@ Body:
   "name": "<email-or-email-shortid>",
   "group_ids": [8],
   "concurrency": 20,
-  "update_existing": true,
+  "update_existing": false,
   "confirm_mixed_channel_risk": true
 }
 ```
+
+`update_existing` is retained for compatibility with older Hub clients, but
+the server always sends `false` and ignores any customer-supplied `true` value.
+Imports are matched by workspace identity; they never use email-based update
+matching.
 
 备选鉴权（同文件 noRT 路径）：Admin 邮箱+密码登录换 token，再调管理 API。  
 **本仓默认优先 `x-api-key`；邮箱密码仅作可选密存。**
@@ -178,7 +183,7 @@ Body: multipart file = one auth-file JSON
 - [x] 表 `customer_hub_connections` + AES-GCM 密存  
 - [x] API 列表/保存/本地 validate；响应无 key  
 - [x] `POST /api/customer/pickup/orders/{id}/push` 入队 `customer_pickup_push_jobs` 后返回 202；工人重叠领取并行 job，每个 job 每波最多 100 座 import
-- [x] Sub2API import adapter：`POST /api/v1/admin/accounts/import/codex-session` + `x-api-key` + `content/group_ids/concurrency/update_existing/confirm_mixed_channel_risk`  
+- [x] Sub2API import adapter：`POST /api/v1/admin/accounts/import/codex-session` + `x-api-key` + `content/group_ids/concurrency/update_existing=false/confirm_mixed_channel_risk`
 - [x] CPA import adapter：`POST /v0/management/auth-files` multipart `file` + `Authorization: Bearer` / `X-Management-Key`  
 - [x] Sub2API groups 读取接口与 UI 按钮接线  
 - [ ] outbox 事件 `hub_push_item` 与客户订单 `delivery_mode=hub_push` 持久状态 UI  

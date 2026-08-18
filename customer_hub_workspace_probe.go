@@ -1006,6 +1006,7 @@ func (repository *CustomerRepository) loadHubAdapterConfigByInternalID(ctx conte
 	if err != nil {
 		return CustomerHubAdapterConfig{}, err
 	}
+	config.UpdateExisting = customerHubUpdateExisting
 	if err := json.Unmarshal(groupRaw, &config.GroupIDs); err != nil {
 		config.GroupIDs = []int{}
 	}

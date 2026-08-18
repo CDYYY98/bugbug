@@ -234,8 +234,8 @@ func TestCustomerPortalLocksPickupCreateButtonsWhileInFlight(t *testing.T) {
 	}
 	history := strings.Index(page, `id="pickup-history-list"`)
 	attention := strings.Index(page, `id="manual-order-list"`)
-	if history < 0 || attention < 0 || history > attention {
-		t.Fatal("completed pickup history must render above the attention queue")
+	if history < 0 || attention < 0 || attention > history {
+		t.Fatal("attention queue must render above completed pickup history")
 	}
 	for _, stale := range []string{
 		`key='pickup-'+Date.now()+'-'+Math.random()`,

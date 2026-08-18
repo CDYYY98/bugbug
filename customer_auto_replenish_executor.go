@@ -1331,8 +1331,10 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 				}
 				command, err := repository.database.pool.Exec(ctx, `
 					UPDATE customer_auto_replenish_runs
-					SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2
-					WHERE id=$1 AND run_version=$3`, run.InternalID, now, run.RunVersion)
+					SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$2,
+					    delivered_quantity=GREATEST(delivered_quantity, $4)
+					WHERE id=$1 AND run_version=$3`,
+					run.InternalID, now, run.RunVersion, order.DeliveredQuantity)
 				return requireAutoReplenishRunLease(command, err)
 			}
 			// A cancelled partial order can arrive here after its delivered wave was
@@ -1360,9 +1362,10 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		}
 		command, err := repository.database.pool.Exec(ctx, `
 			UPDATE customer_auto_replenish_runs
-			SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3
+			SET state='waiting_inventory', next_attempt_at=$2, updated_at=$3,
+			    delivered_quantity=GREATEST(delivered_quantity, $5)
 			WHERE id=$1 AND run_version=$4`,
-			run.InternalID, now.Add(waitFor), now, run.RunVersion)
+			run.InternalID, now.Add(waitFor), now, run.RunVersion, order.DeliveredQuantity)
 		return requireAutoReplenishRunLease(command, err)
 
 	case "pushing", "retryable", "blocked_hub":
@@ -1413,9 +1416,10 @@ func (repository *CustomerRepository) advanceAutoReplenishRun(ctx context.Contex
 		}
 		command, err := repository.database.pool.Exec(ctx, `
 			UPDATE customer_auto_replenish_runs
-			SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$3
+			SET state='pushing', next_attempt_at=$2, last_error='', updated_at=$3,
+			    delivered_quantity=GREATEST(delivered_quantity, $5)
 			WHERE id=$1 AND run_version=$4`,
-			run.InternalID, now.Add(15*time.Second), now, run.RunVersion)
+			run.InternalID, now.Add(15*time.Second), now, run.RunVersion, order.DeliveredQuantity)
 		return requireAutoReplenishRunLease(command, err)
 	}
 	return nil
@@ -1457,9 +1461,11 @@ func (repository *CustomerRepository) continueAutoReplenishAfterPartialPush(ctx 
 	command, err := tx.Exec(ctx, `
 		UPDATE customer_auto_replenish_runs
 		SET state='waiting_inventory', next_attempt_at=$2, last_error='',
-		    attempt_count=0, updated_at=$3
+		    attempt_count=0, updated_at=$3,
+		    delivered_quantity=GREATEST(delivered_quantity, $5)
 		WHERE id=$1 AND run_version=$4`,
-		run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion)
+		run.InternalID, now.Add(pickupFulfillmentScanInterval), now, run.RunVersion,
+		order.DeliveredQuantity)
 	if err := requireAutoReplenishRunLease(command, err); err != nil {
 		return err
 	}
@@ -1486,6 +1492,16 @@ func (repository *CustomerRepository) continueAutoReplenishAfterPartialPush(ctx 
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// autoReplenishLiveDeliveredQuantity is the customer-facing in-flight count.
+// Procurement accounting still freezes delivered_quantity at close; until then
+// the pickup order is the live source and a stored 0 must not hide it.
+func autoReplenishLiveDeliveredQuantity(runDelivered, orderDelivered int) int {
+	if orderDelivered > runDelivered {
+		return orderDelivered
+	}
+	return runDelivered
 }
 
 // autoReplenishShouldEnterPush reports whether delivered seats should be pushed
@@ -2650,10 +2666,15 @@ func (repository *CustomerRepository) ListAutoReplenishRuns(ctx context.Context,
 		       run.max_budget_fen, run.auto_push_enabled, run.sub2_proxy_id, COALESCE(run.pickup_order_public_id, ''), run.state,
 		       run.attempt_count, run.next_attempt_at, run.last_error,
 		       run.created_at, run.updated_at, run.completed_at,
-		       run.procurement_completed_at, run.delivered_quantity, run.schedule_cycle_started_at,
+		       run.procurement_completed_at,
+		       GREATEST(run.delivered_quantity, COALESCE(pickup.delivered_quantity, 0)),
+		       run.schedule_cycle_started_at,
 		       run.schedule_debit_quantity, run.schedule_restored_quantity
 		FROM customer_auto_replenish_runs run
 		JOIN customer_hub_connections hub ON hub.id = run.hub_connection_id
+		LEFT JOIN customer_pickup_orders pickup
+		  ON pickup.public_id = run.pickup_order_public_id
+		 AND pickup.organization_id = run.organization_id
 		WHERE run.organization_id=$1
 		ORDER BY run.created_at DESC
 		LIMIT $2`, principal.OrganizationID, limit)

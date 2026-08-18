@@ -1548,7 +1548,7 @@ func pickupPushRequestDigest(config CustomerHubAdapterConfig, item SupplyDeliver
 		AccountPriority    int    `json:"account_priority"`
 		UpdateExisting     bool   `json:"update_existing,omitempty"`
 		Sub2ProxyID        *int64 `json:"sub2_proxy_id,omitempty"`
-	}{hubType, baseURL, apiKeyFingerprint, sub2ImportContractVersion, content, sub2ImportName(item.Sub2Account, item), groups, accountConcurrency, accountPriority, config.UpdateExisting, config.Sub2ProxyID})
+	}{hubType, baseURL, apiKeyFingerprint, sub2ImportContractVersion, content, sub2ImportName(item.Sub2Account, item), groups, accountConcurrency, accountPriority, false, config.Sub2ProxyID})
 	return sha256Hex(payload)
 }
 
@@ -1581,7 +1581,7 @@ func pickupPushLegacyRequestDigest(config CustomerHubAdapterConfig, item SupplyD
 	}{
 		hubType, sub2ImportContractVersion, content,
 		sub2ImportName(item.Sub2Account, item), groups,
-		config.AccountConcurrency, normalizeHubAccountPriority(config.AccountPriority), config.UpdateExisting,
+		config.AccountConcurrency, normalizeHubAccountPriority(config.AccountPriority), false,
 	})
 	return sha256Hex(payload)
 }

@@ -409,12 +409,11 @@ func (repository *CustomerRepository) DecideFinanceApproval(ctx context.Context,
 	if _, err := tx.Exec(ctx, `UPDATE customer_wallets SET posted_balance_fen = posted_balance_fen + $2, updated_at = $3, version = version + 1 WHERE id = $1`, walletID, amount, now.UTC()); err != nil {
 		return AdminFinanceApproval{}, CustomerWalletSummary{}, fmt.Errorf("credit wallet: %w", err)
 	}
-	ledgerID, err := newSupplyID()
-	if err != nil {
-		return AdminFinanceApproval{}, CustomerWalletSummary{}, err
-	}
 	ledgerNote := "admin_topup_approved:" + publicID
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id, wallet_id, kind, amount_fen, note, created_at) VALUES ($1,$2,'adjustment',$3,$4,$5)`, ledgerID, walletID, amount, ledgerNote, now.UTC()); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: walletID, Kind: "adjustment", Reason: walletLedgerReasonAdminTopup,
+		AmountFen: amount, Note: ledgerNote, CreatedAt: now.UTC(),
+	}); err != nil {
 		return AdminFinanceApproval{}, CustomerWalletSummary{}, fmt.Errorf("write topup ledger: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `

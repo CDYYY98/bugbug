@@ -68,6 +68,9 @@ func TestBuildSub2ImportPayload(t *testing.T) {
 	if _, exists := payload["schedulable"]; exists {
 		t.Fatalf("B-S2-06: import JSON must not send schedulable: %#v", payload)
 	}
+	if payload["update_existing"] != false {
+		t.Fatalf("Sub2 import must force update_existing=false, got %#v", payload["update_existing"])
+	}
 }
 
 func TestBuildSub2ImportPayloadDefaultsPriorityAndSchedulable(t *testing.T) {
@@ -109,6 +112,9 @@ func TestBuildSub2ImportPayloadWithHubSettings(t *testing.T) {
 	mapping := credentialExtras["model_mapping"].(map[string]string)
 	if len(mapping) != 2 || mapping["gpt-5.6-sol"] != "gpt-5.6-sol" || mapping["gpt-5.4"] != "gpt-5.4" {
 		t.Fatalf("model mapping = %#v", mapping)
+	}
+	if payload["update_existing"] != false {
+		t.Fatalf("Sub2 import must force update_existing=false even when caller passes true, got %#v", payload["update_existing"])
 	}
 }
 

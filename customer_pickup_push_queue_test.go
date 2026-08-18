@@ -87,6 +87,9 @@ func TestPickupPushJobStopsWhenUncertainMakesNoProgress(t *testing.T) {
 	if pickupPushJobNoProgress(CustomerPickupPushResult{State: "succeeded", Succeeded: 100, Total: 1000}) {
 		t.Fatal("a productive wave must keep going without hitting the attempt cap")
 	}
+	if !pickupPushJobNoProgress(CustomerPickupPushResult{Succeeded: 20, Retryable: 5, Total: 25}) {
+		t.Fatal("retryable leftovers must back off even after a partial success")
+	}
 	if !pickupPushJobNoProgress(CustomerPickupPushResult{State: "retryable"}) {
 		t.Fatal("empty retryable waves must count as no progress")
 	}
@@ -101,6 +104,7 @@ func TestEnqueuePickupPushResetsAttemptAndOpsAuthLatch(t *testing.T) {
 	for _, required := range []string{
 		`ELSE 0`,
 		`WHEN EXCLUDED.source IN ('manual', 'ops') THEN NULL`,
+		`AND hub.live_push_enabled = TRUE`,
 	} {
 		if !strings.Contains(text, required) {
 			t.Fatalf("enqueue upsert missing %q", required)

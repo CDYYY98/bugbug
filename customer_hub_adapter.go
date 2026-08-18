@@ -920,7 +920,7 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	}
 	payload := BuildSub2ImportPayloadWithHubSettings(
 		content, name, groupIDs,
-		adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting,
+		adapter.config.AccountConcurrency, adapter.config.AccountPriority, false,
 		adapter.config.AccountLoadFactor, adapter.config.ImportModels, adapter.config.OpenAIPassthrough,
 		adapter.config.OpenAILongContextBillingEnabled,
 		adapter.config.Sub2ProxyID,
@@ -933,6 +933,12 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	response, body, err := adapter.do(request)
 	if err != nil {
 		return SupplyImportReceipt{}, ErrSupplyOperationUncertain
+	}
+	if response.StatusCode == http.StatusConflict {
+		// Duplicate / already-imported seats must not stay retryable. A 409
+		// means the Hub already has this account; treating it as failure is
+		// what froze customer UI on 正在推送 N/N-1.
+		return sub2ImportAlreadyPresent(name, body), nil
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return SupplyImportReceipt{}, fmt.Errorf("sub2 import http_%d", response.StatusCode)
@@ -953,10 +959,10 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 		}
 		return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 import omitted account_id", ErrSupplyOperationUncertain)
 	}
-	if outcome.Updated > 0 {
-		if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
-			log.Printf("customer hub sub2 rename skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
-		}
+	// Sub2 create often names the row from email and ignores import `name`.
+	// Always PUT the delivery name (product--remaining--wsShort) after import.
+	if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
+		log.Printf("customer hub sub2 rename skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
 	}
 	if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
 		log.Printf("customer hub sub2 monitor membership skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
@@ -970,6 +976,33 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	receipt := SupplyImportReceipt{ExternalReference: name}
 	receipt.AccountID = outcome.AccountID
 	return receipt, nil
+}
+
+func sub2ImportAlreadyPresent(name string, body []byte) SupplyImportReceipt {
+	receipt := SupplyImportReceipt{ExternalReference: name}
+	if id := sub2AccountIDFromImportBody(body); id > 0 {
+		receipt.AccountID = id
+	}
+	return receipt
+}
+
+func sub2AccountIDFromImportBody(body []byte) int64 {
+	if outcome, err := parseSub2ImportOutcome(body); err == nil && outcome.AccountID > 0 {
+		return outcome.AccountID
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return 0
+	}
+	if id, ok := nonNegativeIntFromAny(decoded["account_id"]); ok && id > 0 {
+		return int64(id)
+	}
+	if nested, ok := decoded["data"].(map[string]any); ok {
+		if id, ok := nonNegativeIntFromAny(nested["account_id"]); ok && id > 0 {
+			return int64(id)
+		}
+	}
+	return 0
 }
 
 func retryableSub2MonitorGroupError(cause error) error {

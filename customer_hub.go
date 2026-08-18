@@ -186,7 +186,7 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		}
 		priority = input.AccountPriority
 	}
-	updateExisting := true
+	updateExisting := false
 	if input.UpdateExisting != nil {
 		updateExisting = *input.UpdateExisting
 	}
@@ -847,6 +847,7 @@ func BuildSub2ImportPayloadWithHubSettings(contentJSON string, name string, grou
 	if groupIDs == nil {
 		groupIDs = []int{}
 	}
+	_ = updateExisting
 	modelMapping := make(map[string]string)
 	if normalized, err := normalizeCustomerHubImportModels(importModels); err == nil {
 		for _, model := range normalized {
@@ -867,7 +868,10 @@ func BuildSub2ImportPayloadWithHubSettings(contentJSON string, name string, grou
 			"openai_passthrough":                  openAIPassthrough,
 			"openai_long_context_billing_enabled": openAILongContextBilling,
 		},
-		"update_existing":            updateExisting,
+		// Forced false: Sub2 matches existing Hub rows by email when this is
+		// true, so a later seat with the same email and a different workspace
+		// would overwrite the old account (name, credentials, leftover quota).
+		"update_existing":            false,
 		"confirm_mixed_channel_risk": true,
 	}
 	if len(proxyIDs) > 0 && proxyIDs[0] != nil && *proxyIDs[0] > 0 {

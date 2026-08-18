@@ -67,7 +67,7 @@ func TestAgentStrictRateMigrationsEmbedded(t *testing.T) {
 			"SET reason = 'parent_topup' WHERE kind = 'agent_topup_credit'",
 			"agent_topup uid=",
 			"payer_uid=",
-			"open_child (cus_",
+			"open_child (cus_[A-Za-z0-9_-]+)",
 		},
 	}
 	seen := make(map[string]bool, len(required))

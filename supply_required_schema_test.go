@@ -455,7 +455,7 @@ func TestWalletLedgerReasonMigrationContract(t *testing.T) {
 		"SET reason = 'parent_topup' WHERE kind = 'agent_topup_credit'",
 		"payer_uid=",
 		"agent_topup uid=",
-		"open_child (cus_",
+		"open_child (cus_[A-Za-z0-9_-]+)",
 	} {
 		if !strings.Contains(source, required) {
 			t.Fatalf("migration 067 missing %q", required)

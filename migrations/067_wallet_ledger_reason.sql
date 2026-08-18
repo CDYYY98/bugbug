@@ -58,7 +58,7 @@ SET counterparty_uid = COALESCE(
     (
         SELECT organization.uid
         FROM customer_organizations organization
-        WHERE organization.public_id = substring(ledger.note FROM 'child=(cus_[A-Za-z0-9]+)')
+        WHERE organization.public_id = substring(ledger.note FROM 'child=(cus_[A-Za-z0-9_-]+)')
     )
 )
 WHERE ledger.kind = 'agent_topup_debit'
@@ -80,7 +80,7 @@ SET counterparty_uid = organization.uid
 FROM customer_organizations organization
 WHERE ledger.kind = 'agent_open_fee'
   AND ledger.note LIKE 'open_child %'
-  AND organization.public_id = substring(ledger.note FROM 'open_child (cus_[A-Za-z0-9]+)');
+  AND organization.public_id = substring(ledger.note FROM 'open_child (cus_[A-Za-z0-9_-]+)');
 
 -- 3) CDK redeem issuer UID
 UPDATE customer_wallet_ledger ledger

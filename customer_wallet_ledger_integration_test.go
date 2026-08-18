@@ -155,8 +155,8 @@ func applyWalletLedgerReasonBackfill(ctx context.Context, database *SupplyPostgr
 		`UPDATE customer_wallet_ledger SET reason = 'cdk_mint_refund' WHERE kind = 'agent_cdk_mint_refund'`,
 		`UPDATE customer_wallet_ledger SET reason = 'rate_burn' WHERE kind = 'agent_rate_revaluation_burn'`,
 		`UPDATE customer_wallet_ledger SET counterparty_uid = NULLIF(substring(note FROM 'payer_uid=([0-9]+)')::bigint, 0) WHERE kind = 'agent_topup_credit' AND note LIKE 'agent_topup %' AND substring(note FROM 'payer_uid=([0-9]+)') IS NOT NULL`,
-		`UPDATE customer_wallet_ledger ledger SET counterparty_uid = COALESCE(NULLIF(substring(ledger.note FROM 'agent_topup uid=([0-9]+)')::bigint, 0), (SELECT organization.uid FROM customer_organizations organization WHERE organization.public_id = substring(ledger.note FROM 'child=(cus_[A-Za-z0-9]+)'))) WHERE ledger.kind = 'agent_topup_debit' AND ledger.note LIKE 'agent_topup %'`,
-		`UPDATE customer_wallet_ledger ledger SET counterparty_uid = organization.uid FROM customer_organizations organization WHERE ledger.kind = 'agent_open_fee' AND ledger.note LIKE 'open_child %' AND organization.public_id = substring(ledger.note FROM 'open_child (cus_[A-Za-z0-9]+)')`,
+		`UPDATE customer_wallet_ledger ledger SET counterparty_uid = COALESCE(NULLIF(substring(ledger.note FROM 'agent_topup uid=([0-9]+)')::bigint, 0), (SELECT organization.uid FROM customer_organizations organization WHERE organization.public_id = substring(ledger.note FROM 'child=(cus_[A-Za-z0-9_-]+)'))) WHERE ledger.kind = 'agent_topup_debit' AND ledger.note LIKE 'agent_topup %'`,
+		`UPDATE customer_wallet_ledger ledger SET counterparty_uid = organization.uid FROM customer_organizations organization WHERE ledger.kind = 'agent_open_fee' AND ledger.note LIKE 'open_child %' AND organization.public_id = substring(ledger.note FROM 'open_child (cus_[A-Za-z0-9_-]+)')`,
 	}
 	for _, statement := range statements {
 		if _, err := database.pool.Exec(ctx, statement); err != nil {

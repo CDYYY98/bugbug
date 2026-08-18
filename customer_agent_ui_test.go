@@ -181,14 +181,17 @@ func TestCustomerAgentOrderLookupUIContracts(t *testing.T) {
 		`lookupTab.hidden=!agentCanLookupAllOrders`,
 		`async function loadAgentOrders()`,
 		`function renderAgentOrderCard(order)`,
+		`function copyOwnerUID(uid)`,
 		`api('/api/customer/agent/orders?'+q)`,
 		`/api/customer/agent/orders/${encodeURIComponent(orderID)}/download?format=sub2`,
 		`/api/customer/agent/orders/${encodeURIComponent(orderID)}/refund`,
+		`客户 UID`,
 		`下单邮箱`,
 		`下载 JSON`,
 		`退款`,
 		`<h5>售后查单</h5>`,
 		`仅站长默认可查全站`,
+		`卡片展示状态、客户 UID、下单邮箱、交付账号邮箱。`,
 		`已交付可下载 JSON；未交付锁款可退回下单人钱包。已交付账号不收回。`,
 	} {
 		if !strings.Contains(page, fragment) {

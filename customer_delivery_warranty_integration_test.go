@@ -905,8 +905,8 @@ func (hub *deliveryWarrantyIntegrationHub) handleImport(w http.ResponseWriter, r
 	hub.imports++
 	importNumber := hub.imports
 	hub.mu.Unlock()
-	if !payload.UpdateExisting {
-		hub.fail("import %d omitted update_existing=true", importNumber)
+	if payload.UpdateExisting {
+		hub.fail("import %d must force update_existing=false", importNumber)
 	}
 	if normalizedEmail(account.Email) != normalizedEmail(hub.email) {
 		hub.fail("import %d email=%q, want %q", importNumber, account.Email, hub.email)

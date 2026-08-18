@@ -211,9 +211,6 @@ func TestPickupPushGenerationBindsPayloadOptions(t *testing.T) {
 		"account_priority": func(config *CustomerHubAdapterConfig) {
 			config.AccountPriority = 9
 		},
-		"update_existing": func(config *CustomerHubAdapterConfig) {
-			config.UpdateExisting = false
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed := original

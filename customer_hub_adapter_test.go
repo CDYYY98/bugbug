@@ -129,6 +129,10 @@ func TestSub2HTTPAdapterImportsWhenMonitorGroupIsUnavailable(t *testing.T) {
 			if serveSub2MonitorGroupAPI(w, r) {
 				return
 			}
+			if strings.HasPrefix(r.URL.Path, sub2HealthPath+"/321") {
+				_, _ = w.Write([]byte(`{"data":{"id":321}}`))
+				return
+			}
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
 		}
 	}))

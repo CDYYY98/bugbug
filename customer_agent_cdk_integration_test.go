@@ -91,19 +91,23 @@ func TestAgent_R_CDK_08_highRateCodeConvertsDownward(t *testing.T) {
 	if posted != 857 {
 		t.Fatalf("recipient posted=%d want 857", posted)
 	}
-	var ledgerKind string
+	var ledgerKind, ledgerReason string
 	var ledgerAmount int64
 	var ledgerNote string
+	var counterparty *int64
 	if err := database.pool.QueryRow(ctx, `
-		SELECT kind, amount_fen, note
+		SELECT kind, reason, amount_fen, note, counterparty_uid
 		FROM customer_wallet_ledger
 		WHERE wallet_id=(SELECT id FROM customer_wallets WHERE organization_id=$1)
 		ORDER BY created_at DESC
-		LIMIT 1`, recipient.OrganizationID).Scan(&ledgerKind, &ledgerAmount, &ledgerNote); err != nil {
+		LIMIT 1`, recipient.OrganizationID).Scan(&ledgerKind, &ledgerReason, &ledgerAmount, &ledgerNote, &counterparty); err != nil {
 		t.Fatal(err)
 	}
-	if ledgerKind != "redeem" || ledgerAmount != 857 {
-		t.Fatalf("ledger kind=%s amount=%d want redeem/857", ledgerKind, ledgerAmount)
+	if ledgerKind != "redeem" || ledgerReason != walletLedgerReasonCDKRedeem || ledgerAmount != 857 {
+		t.Fatalf("ledger kind=%s reason=%s amount=%d want redeem/cdk_redeem/857", ledgerKind, ledgerReason, ledgerAmount)
+	}
+	if counterparty == nil || *counterparty != issuer.Uid {
+		t.Fatalf("counterparty=%v want issuer %d", counterparty, issuer.Uid)
 	}
 	if !strings.Contains(ledgerNote, "face=1000") || !strings.Contains(ledgerNote, "credit=857") {
 		t.Fatalf("ledger note=%q want face/credit", ledgerNote)

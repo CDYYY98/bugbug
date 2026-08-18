@@ -863,22 +863,18 @@ func (repository *CustomerRepository) finaliseParallelDelivery(ctx context.Conte
 		return CustomerPickupTakeResult{}, fmt.Errorf("capture parallel hold: %w", err)
 	}
 	if waveCharged > 0 {
-		ledgerID, idErr := newSupplyID()
-		if idErr != nil {
-			return CustomerPickupTakeResult{}, idErr
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,pickup_order_id,kind,amount_fen,note,created_at) VALUES($1,$2,$3,'capture',$4,'take_capture',$5)`,
-			ledgerID, walletID, batch.OrderID, -waveCharged, now); err != nil {
+		if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+			WalletID: walletID, PickupOrderID: batch.OrderID, Kind: "capture", Reason: walletLedgerReasonOrderCapture,
+			AmountFen: -waveCharged, Note: "take_capture", CreatedAt: now,
+		}); err != nil {
 			return CustomerPickupTakeResult{}, err
 		}
 	}
 	if finalRelease > 0 {
-		ledgerID, idErr := newSupplyID()
-		if idErr != nil {
-			return CustomerPickupTakeResult{}, idErr
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,pickup_order_id,kind,amount_fen,note,created_at) VALUES($1,$2,$3,'release',$4,'take_release_unused',$5)`,
-			ledgerID, walletID, batch.OrderID, finalRelease, now); err != nil {
+		if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+			WalletID: walletID, PickupOrderID: batch.OrderID, Kind: "release", Reason: walletLedgerReasonOrderRelease,
+			AmountFen: finalRelease, Note: "take_release_unused", CreatedAt: now,
+		}); err != nil {
 			return CustomerPickupTakeResult{}, err
 		}
 	}

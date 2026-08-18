@@ -78,13 +78,13 @@ func TestRedeemCodesPostgresLifecycleAndConcurrency(t *testing.T) {
 	if _, err := repository.RedeemCode(ctx, principal, generated.Codes[0], now.Add(2*time.Minute)); !errors.Is(err, ErrRedeemCodeUsed) {
 		t.Fatalf("second redeem error = %v, want used", err)
 	}
-	var ledgerKind string
+	var ledgerKind, ledgerReason string
 	var ledgerAmount int64
-	if err := database.pool.QueryRow(ctx, `SELECT kind, amount_fen FROM customer_wallet_ledger WHERE redeem_code_id IS NOT NULL`).Scan(&ledgerKind, &ledgerAmount); err != nil {
+	if err := database.pool.QueryRow(ctx, `SELECT kind, reason, amount_fen FROM customer_wallet_ledger WHERE redeem_code_id IS NOT NULL`).Scan(&ledgerKind, &ledgerReason, &ledgerAmount); err != nil {
 		t.Fatal(err)
 	}
-	if ledgerKind != "redeem" || ledgerAmount != 555 {
-		t.Fatalf("unexpected redeem ledger: %s %d", ledgerKind, ledgerAmount)
+	if ledgerKind != "redeem" || ledgerReason != walletLedgerReasonCDKRedeem || ledgerAmount != 555 {
+		t.Fatalf("unexpected redeem ledger: %s %s %d", ledgerKind, ledgerReason, ledgerAmount)
 	}
 	batches, err := repository.ListRedeemCodeBatches(ctx, admin, now.Add(2*time.Minute), 10)
 	if err != nil {

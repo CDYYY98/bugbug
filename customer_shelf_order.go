@@ -252,11 +252,10 @@ func (repository *CustomerRepository) CreatePickupOrderEx(ctx context.Context, p
 		source, priority, bucketArg, input.Quantity, catalogPrice, orgRate, now.UTC()); err != nil {
 		return CustomerPickupOrder{}, fmt.Errorf("create pickup order: %w", err)
 	}
-	ledgerID, err := newSupplyID()
-	if err != nil {
-		return CustomerPickupOrder{}, err
-	}
-	if _, err = tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,pickup_order_id,kind,amount_fen,created_at) VALUES($1,$2,$3,'hold',$4,$5)`, ledgerID, walletID, orderID, -total, now.UTC()); err != nil {
+	if err = insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: walletID, PickupOrderID: orderID, Kind: "hold", Reason: walletLedgerReasonOrderHold,
+		AmountFen: -total, CreatedAt: now.UTC(),
+	}); err != nil {
 		return CustomerPickupOrder{}, fmt.Errorf("write pickup ledger: %w", err)
 	}
 

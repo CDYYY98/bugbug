@@ -531,18 +531,21 @@ func (s *Server) customerListLedger(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit := 100
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil {
-			limit = parsed
-		}
-	}
-	page, err := s.customers.ListLedger(r.Context(), principal, limit, r.URL.Query().Get("cursor"))
+	query, err := parseCustomerLedgerListQuery(r)
 	if err != nil {
+		writeError(w, errors.New("分页或筛选参数无效"), http.StatusBadRequest)
+		return
+	}
+	page, err := s.customers.ListLedger(r.Context(), principal, query)
+	if err != nil {
+		if errors.Is(err, ErrWalletLedgerQueryInvalid) {
+			writeError(w, errors.New("分页或筛选参数无效"), http.StatusBadRequest)
+			return
+		}
 		writeError(w, errors.New("账本暂不可用"), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, map[string]any{"entries": page.Items, "next_cursor": page.NextCursor, "limit": page.Limit}, http.StatusOK)
+	writeJSON(w, page, http.StatusOK)
 }
 
 func (s *Server) adminListProducts(w http.ResponseWriter, r *http.Request) {

@@ -59,6 +59,16 @@ func TestAgentStrictRateMigrationsEmbedded(t *testing.T) {
 		"061_agent_order_lookup.sql": {
 			"ADD COLUMN IF NOT EXISTS allow_order_lookup BOOLEAN NOT NULL DEFAULT FALSE",
 		},
+		"067_wallet_ledger_reason.sql": {
+			"ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT 'legacy_unknown'",
+			"ADD COLUMN IF NOT EXISTS counterparty_uid BIGINT NULL",
+			"customer_wallet_ledger_reason_check",
+			"customer_wallet_ledger_wallet_reason_idx",
+			"SET reason = 'parent_topup' WHERE kind = 'agent_topup_credit'",
+			"agent_topup uid=",
+			"payer_uid=",
+			"open_child (cus_[A-Za-z0-9_-]+)",
+		},
 	}
 	seen := make(map[string]bool, len(required))
 	for _, migration := range migrations {

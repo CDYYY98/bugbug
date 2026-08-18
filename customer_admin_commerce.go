@@ -232,15 +232,14 @@ func (repository *CustomerRepository) AdminTopup(ctx context.Context, input Admi
 	if _, err := tx.Exec(ctx, `UPDATE customer_wallets SET posted_balance_fen = posted_balance_fen + $2, updated_at = $3, version = version + 1 WHERE id = $1`, walletID, input.AmountFen, now.UTC()); err != nil {
 		return CustomerWalletSummary{}, fmt.Errorf("credit wallet: %w", err)
 	}
-	ledgerID, err := newSupplyID()
-	if err != nil {
-		return CustomerWalletSummary{}, err
-	}
 	note := strings.TrimSpace(input.Note)
 	if note == "" {
 		note = "admin_topup"
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id, wallet_id, kind, amount_fen, note, created_at) VALUES ($1,$2,'adjustment',$3,$4,$5)`, ledgerID, walletID, input.AmountFen, note, now.UTC()); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: walletID, Kind: "adjustment", Reason: walletLedgerReasonAdminTopup,
+		AmountFen: input.AmountFen, Note: note, CreatedAt: now.UTC(),
+	}); err != nil {
 		return CustomerWalletSummary{}, fmt.Errorf("write topup ledger: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

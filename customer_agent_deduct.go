@@ -205,14 +205,6 @@ func (repository *CustomerRepository) agentDeduct(ctx context.Context, principal
 	if _, err := tx.Exec(ctx, `UPDATE customer_wallets SET posted_balance_fen = posted_balance_fen + $2, version = version + 1, updated_at=$3 WHERE id=$1`, parentWallet, refund, now); err != nil {
 		return AgentDeductResult{}, err
 	}
-	debitLedger, err := newSupplyID()
-	if err != nil {
-		return AgentDeductResult{}, err
-	}
-	creditLedger, err := newSupplyID()
-	if err != nil {
-		return AgentDeductResult{}, err
-	}
 	parentUID, _, _, err := loadPayerAgentFlags(ctx, tx, principal.OrganizationID)
 	if err != nil {
 		return AgentDeductResult{}, err
@@ -221,10 +213,16 @@ func (repository *CustomerRepository) agentDeduct(ctx context.Context, principal
 	if reason != "" {
 		note += " reason=" + reason
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_deduct_debit',$3,$4,$5)`, debitLedger, childWallet, -deductFen, note, now); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: childWallet, Kind: "agent_deduct_debit", Reason: walletLedgerReasonParentDeduct,
+		AmountFen: -deductFen, Note: note, CounterpartyUID: walletCounterpartyUID(parentUID), CreatedAt: now,
+	}); err != nil {
 		return AgentDeductResult{}, err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_deduct_credit',$3,$4,$5)`, creditLedger, parentWallet, refund, note, now); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: parentWallet, Kind: "agent_deduct_credit", Reason: walletLedgerReasonChildDeduct,
+		AmountFen: refund, Note: note, CounterpartyUID: walletCounterpartyUID(target.UID), CreatedAt: now,
+	}); err != nil {
 		return AgentDeductResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `

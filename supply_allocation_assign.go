@@ -481,14 +481,10 @@ func (repository *CustomerRepository) cancelExpiredAllocationOrders(ctx context.
 				WHERE id=$1`, item.holdID, releaseAmount, now.UTC()); err != nil {
 				return err
 			}
-			ledgerID, err := newSupplyID()
-			if err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO customer_wallet_ledger(id, wallet_id, pickup_order_id, kind, amount_fen, note, created_at)
-				VALUES ($1,$2,$3,'release',$4,'reservation_timeout',$5)`,
-				ledgerID, walletID, item.orderID, releaseAmount, now.UTC()); err != nil {
+			if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+				WalletID: walletID, PickupOrderID: item.orderID, Kind: "release", Reason: walletLedgerReasonOrderRelease,
+				AmountFen: releaseAmount, Note: "reservation_timeout", CreatedAt: now.UTC(),
+			}); err != nil {
 				return err
 			}
 		}

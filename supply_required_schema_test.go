@@ -326,6 +326,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"064_workspace_supply_suppression_trigger_repair.sql",
 		"065_supply_allocation_pool.sql",
 		"066_hub_openai_long_context_billing.sql",
+		"067_wallet_ledger_reason.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -436,6 +437,32 @@ func TestHubOpenAILongContextBillingMigrationContract(t *testing.T) {
 		if strings.Contains(source, forbidden) {
 			t.Fatalf("migration 066 must not take session advisory locks")
 		}
+	}
+}
+
+func TestWalletLedgerReasonMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/067_wallet_ledger_reason.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT 'legacy_unknown'",
+		"ADD COLUMN IF NOT EXISTS counterparty_uid BIGINT NULL",
+		"customer_wallet_ledger_reason_check",
+		"customer_wallet_ledger_wallet_reason_idx",
+		"SET reason = 'cdk_redeem' WHERE kind = 'redeem'",
+		"SET reason = 'parent_topup' WHERE kind = 'agent_topup_credit'",
+		"payer_uid=",
+		"agent_topup uid=",
+		"open_child (cus_",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 067 missing %q", required)
+		}
+	}
+	if strings.Contains(source, "pg_advisory_lock(") || strings.Contains(source, "pg_try_advisory_lock(") {
+		t.Fatal("migration 067 must not take session advisory locks")
 	}
 }
 

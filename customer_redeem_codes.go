@@ -302,13 +302,18 @@ func (repository *CustomerRepository) RedeemCode(ctx context.Context, principal 
 		WHERE id = $1`, walletID, creditFen, now); err != nil {
 		return CustomerRedeemResult{}, fmt.Errorf("credit redeemed balance: %w", err)
 	}
-	ledgerID, err := newSupplyID()
-	if err != nil {
-		return CustomerRedeemResult{}, err
+	var issuerUID *int64
+	if !platformCode {
+		var uid int64
+		if err := tx.QueryRow(ctx, `SELECT uid FROM customer_organizations WHERE id=$1`, issuerOrganizationID.String).Scan(&uid); err != nil {
+			return CustomerRedeemResult{}, fmt.Errorf("load redeem issuer uid: %w", err)
+		}
+		issuerUID = walletCounterpartyUID(uid)
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO customer_wallet_ledger(id, wallet_id, kind, amount_fen, note, redeem_code_id, created_at)
-		VALUES ($1,$2,'redeem',$3,$4,$5,$6)`, ledgerID, walletID, creditFen, ledgerNote, codeID, now); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: walletID, RedeemCodeID: codeID, Kind: "redeem", Reason: walletLedgerReasonCDKRedeem,
+		AmountFen: creditFen, Note: ledgerNote, CounterpartyUID: issuerUID, CreatedAt: now,
+	}); err != nil {
 		return CustomerRedeemResult{}, fmt.Errorf("write redeem ledger: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `

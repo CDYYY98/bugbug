@@ -11,15 +11,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type CustomerLedgerEntry struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"`
-	AmountFen int64     `json:"amount_fen"`
-	Note      string    `json:"note"`
-	OrderID   string    `json:"order_id,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
 type CustomerPickupTakeResult struct {
 	Order             CustomerPickupOrder `json:"order"`
 	Status            string              `json:"status"`
@@ -85,53 +76,6 @@ func (repository *CustomerRepository) ListPickupOrders(ctx context.Context, prin
 		last := orders[limit-1]
 		page.Items = orders[:limit]
 		page.NextCursor = formatCreatedCursor(last.CreatedAt, last.PublicID)
-	}
-	return page, nil
-}
-
-func (repository *CustomerRepository) ListLedger(ctx context.Context, principal CustomerPrincipal, limit int, cursor string) (CustomerPage[CustomerLedgerEntry], error) {
-	if repository == nil || repository.database == nil || repository.database.pool == nil || principal.OrganizationID == "" {
-		return CustomerPage[CustomerLedgerEntry]{}, errors.New("customer repository is not initialized")
-	}
-	if limit < 1 || limit > 200 {
-		limit = 100
-	}
-	cursorTime, cursorID, hasCursor := parseCreatedCursor(cursor)
-	args := []any{principal.OrganizationID, limit + 1}
-	query := `
-		SELECT ledger.id, ledger.kind, ledger.amount_fen, ledger.note, COALESCE(pickup.public_id, ''), ledger.created_at
-		FROM customer_wallet_ledger ledger
-		JOIN customer_wallets wallet ON wallet.id = ledger.wallet_id
-		LEFT JOIN customer_pickup_orders pickup ON pickup.id = ledger.pickup_order_id
-		WHERE wallet.organization_id = $1`
-	if hasCursor {
-		query += ` AND (ledger.created_at, ledger.id::text) < ($3, $4)`
-		args = append(args, cursorTime, cursorID)
-	}
-	query += `
-		ORDER BY ledger.created_at DESC, ledger.id DESC
-		LIMIT $2`
-	rows, err := repository.database.pool.Query(ctx, query, args...)
-	if err != nil {
-		return CustomerPage[CustomerLedgerEntry]{}, fmt.Errorf("list ledger: %w", err)
-	}
-	defer rows.Close()
-	entries := make([]CustomerLedgerEntry, 0)
-	for rows.Next() {
-		var entry CustomerLedgerEntry
-		if err := rows.Scan(&entry.ID, &entry.Kind, &entry.AmountFen, &entry.Note, &entry.OrderID, &entry.CreatedAt); err != nil {
-			return CustomerPage[CustomerLedgerEntry]{}, fmt.Errorf("scan ledger: %w", err)
-		}
-		entries = append(entries, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return CustomerPage[CustomerLedgerEntry]{}, err
-	}
-	page := CustomerPage[CustomerLedgerEntry]{Items: entries, Limit: limit}
-	if len(entries) > limit {
-		last := entries[limit-1]
-		page.Items = entries[:limit]
-		page.NextCursor = formatCreatedCursor(last.CreatedAt, last.ID)
 	}
 	return page, nil
 }
@@ -226,11 +170,10 @@ func (repository *CustomerRepository) CancelPickupOrder(ctx context.Context, pri
 		if _, err := tx.Exec(ctx, `UPDATE customer_wallet_holds SET released_fen = released_fen + $2, state = 'released', updated_at = $3 WHERE id = $1`, holdID, releaseAmount, now.UTC()); err != nil {
 			return CustomerPickupOrder{}, fmt.Errorf("release cancel hold: %w", err)
 		}
-		ledgerID, err := newSupplyID()
-		if err != nil {
-			return CustomerPickupOrder{}, err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id, wallet_id, pickup_order_id, kind, amount_fen, note, created_at) VALUES ($1,$2,$3,'release',$4,$5,$6)`, ledgerID, walletID, orderID, releaseAmount, "cancel_release", now.UTC()); err != nil {
+		if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+			WalletID: walletID, PickupOrderID: orderID, Kind: "release", Reason: walletLedgerReasonOrderRelease,
+			AmountFen: releaseAmount, Note: "cancel_release", CreatedAt: now.UTC(),
+		}); err != nil {
 			return CustomerPickupOrder{}, fmt.Errorf("write cancel ledger: %w", err)
 		}
 	}

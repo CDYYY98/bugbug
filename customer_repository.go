@@ -413,11 +413,7 @@ func (repository *CustomerRepository) Dashboard(ctx context.Context, principal C
 	if err != nil {
 		return CustomerDashboard{}, err
 	}
-	ledgerPage, err := repository.ListLedger(ctx, principal, 20, "")
-	if err != nil {
-		return CustomerDashboard{}, err
-	}
-	return CustomerDashboard{Customer: principal, Wallet: wallet, Products: products, AutoReplenish: settings, Orders: ordersPage.Items, Ledger: ledgerPage.Items}, nil
+	return CustomerDashboard{Customer: principal, Wallet: wallet, Products: products, AutoReplenish: settings, Orders: ordersPage.Items, Ledger: []CustomerLedgerEntry{}}, nil
 }
 
 func normalizeCustomerEmail(value string) (string, error) {

@@ -173,11 +173,10 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 			if _, err := tx.Exec(ctx, `UPDATE customer_wallet_holds SET released_fen = released_fen + $2, state = 'released', updated_at = $3 WHERE id = $1`, holdID, releaseAmount, now.UTC()); err != nil {
 				return CustomerPickupTakeResult{}, false, fmt.Errorf("release expired pickup hold: %w", err)
 			}
-			ledgerID, err := newSupplyID()
-			if err != nil {
-				return CustomerPickupTakeResult{}, false, err
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id, wallet_id, pickup_order_id, kind, amount_fen, note, created_at) VALUES ($1,$2,$3,'release',$4,'reservation_timeout',$5)`, ledgerID, walletID, orderID, releaseAmount, now.UTC()); err != nil {
+			if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+				WalletID: walletID, PickupOrderID: orderID, Kind: "release", Reason: walletLedgerReasonOrderRelease,
+				AmountFen: releaseAmount, Note: "reservation_timeout", CreatedAt: now.UTC(),
+			}); err != nil {
 				return CustomerPickupTakeResult{}, false, fmt.Errorf("write expired pickup release: %w", err)
 			}
 		}
@@ -401,20 +400,18 @@ func (repository *CustomerRepository) takePickupOrderTx(ctx context.Context, tx 
 		return CustomerPickupTakeResult{}, false, fmt.Errorf("update hold capture: %w", err)
 	}
 	if waveCharged > 0 {
-		ledgerID, err := newSupplyID()
-		if err != nil {
-			return CustomerPickupTakeResult{}, false, err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id, wallet_id, pickup_order_id, kind, amount_fen, note, created_at) VALUES ($1,$2,$3,'capture',$4,$5,$6)`, ledgerID, walletID, orderID, -waveCharged, "take_capture", now.UTC()); err != nil {
+		if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+			WalletID: walletID, PickupOrderID: orderID, Kind: "capture", Reason: walletLedgerReasonOrderCapture,
+			AmountFen: -waveCharged, Note: "take_capture", CreatedAt: now.UTC(),
+		}); err != nil {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("write capture ledger: %w", err)
 		}
 	}
 	if finalRelease > 0 {
-		ledgerID, err := newSupplyID()
-		if err != nil {
-			return CustomerPickupTakeResult{}, false, err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id, wallet_id, pickup_order_id, kind, amount_fen, note, created_at) VALUES ($1,$2,$3,'release',$4,$5,$6)`, ledgerID, walletID, orderID, finalRelease, "take_release_unused", now.UTC()); err != nil {
+		if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+			WalletID: walletID, PickupOrderID: orderID, Kind: "release", Reason: walletLedgerReasonOrderRelease,
+			AmountFen: finalRelease, Note: "take_release_unused", CreatedAt: now.UTC(),
+		}); err != nil {
 			return CustomerPickupTakeResult{}, false, fmt.Errorf("write release ledger: %w", err)
 		}
 	}

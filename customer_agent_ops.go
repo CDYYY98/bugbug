@@ -360,19 +360,17 @@ func (repository *CustomerRepository) agentTopup(ctx context.Context, principal 
 	if _, err := tx.Exec(ctx, `UPDATE customer_wallets SET posted_balance_fen = posted_balance_fen + $2, version = version + 1, updated_at=$3 WHERE id=$1`, childWallet, creditFen, now); err != nil {
 		return AgentTopupResult{}, err
 	}
-	debitLedger, err := newSupplyID()
-	if err != nil {
-		return AgentTopupResult{}, err
-	}
-	creditLedger, err := newSupplyID()
-	if err != nil {
-		return AgentTopupResult{}, err
-	}
 	note := fmt.Sprintf("agent_topup uid=%d payer_uid=%d child=%s credit=%d cross=%t", target.UID, payerUID, target.PublicID, creditFen, cross)
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_topup_debit',$3,$4,$5)`, debitLedger, parentWallet, -debit, note, now); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: parentWallet, Kind: "agent_topup_debit", Reason: walletLedgerReasonChildTopup,
+		AmountFen: -debit, Note: note, CounterpartyUID: walletCounterpartyUID(target.UID), CreatedAt: now,
+	}); err != nil {
 		return AgentTopupResult{}, err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_topup_credit',$3,$4,$5)`, creditLedger, childWallet, creditFen, note, now); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: childWallet, Kind: "agent_topup_credit", Reason: walletLedgerReasonParentTopup,
+		AmountFen: creditFen, Note: note, CounterpartyUID: walletCounterpartyUID(payerUID), CreatedAt: now,
+	}); err != nil {
 		return AgentTopupResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -511,12 +509,18 @@ func (repository *CustomerRepository) OpenAgentChild(ctx context.Context, princi
 	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallets(id, organization_id, currency, posted_balance_fen, created_at, updated_at) VALUES ($1,$2,'CNY',$3,$4,$4)`, walletID, organizationID, initialBalance, now); err != nil {
 		return CustomerPrincipal{}, err
 	}
+	var childUID int64
+	if err := tx.QueryRow(ctx, `SELECT uid FROM customer_organizations WHERE id=$1`, organizationID).Scan(&childUID); err != nil {
+		return CustomerPrincipal{}, err
+	}
 	if openFee > 0 {
 		if err := debitWalletPosted(ctx, tx, parentWallet, openFee, now); err != nil {
 			return CustomerPrincipal{}, err
 		}
-		ledgerID, _ := newSupplyID()
-		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_open_fee',$3,$4,$5)`, ledgerID, parentWallet, -openFee, "open_child "+publicID, now); err != nil {
+		if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+			WalletID: parentWallet, Kind: "agent_open_fee", Reason: walletLedgerReasonOpenFee,
+			AmountFen: -openFee, Note: "open_child " + publicID, CounterpartyUID: walletCounterpartyUID(childUID), CreatedAt: now,
+		}); err != nil {
 			return CustomerPrincipal{}, err
 		}
 	}
@@ -524,17 +528,21 @@ func (repository *CustomerRepository) OpenAgentChild(ctx context.Context, princi
 		if err := debitWalletPosted(ctx, tx, parentWallet, debit, now); err != nil {
 			return CustomerPrincipal{}, err
 		}
-		dLedger, _ := newSupplyID()
-		cLedger, _ := newSupplyID()
 		payerUID := principal.Uid
 		if payerUID < 1001 {
 			payerUID, _, _, _ = loadPayerAgentFlags(ctx, tx, principal.OrganizationID)
 		}
-		note := fmt.Sprintf("agent_topup uid=0 payer_uid=%d child=%s credit=%d cross=false", payerUID, publicID, input.InitialCreditFen)
-		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_topup_debit',$3,$4,$5)`, dLedger, parentWallet, -debit, note, now); err != nil {
+		note := fmt.Sprintf("agent_topup uid=%d payer_uid=%d child=%s credit=%d cross=false", childUID, payerUID, publicID, input.InitialCreditFen)
+		if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+			WalletID: parentWallet, Kind: "agent_topup_debit", Reason: walletLedgerReasonChildTopup,
+			AmountFen: -debit, Note: note, CounterpartyUID: walletCounterpartyUID(childUID), CreatedAt: now,
+		}); err != nil {
 			return CustomerPrincipal{}, err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_topup_credit',$3,$4,$5)`, cLedger, walletID, input.InitialCreditFen, note, now); err != nil {
+		if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+			WalletID: walletID, Kind: "agent_topup_credit", Reason: walletLedgerReasonParentTopup,
+			AmountFen: input.InitialCreditFen, Note: note, CounterpartyUID: walletCounterpartyUID(payerUID), CreatedAt: now,
+		}); err != nil {
 			return CustomerPrincipal{}, err
 		}
 	}
@@ -719,11 +727,10 @@ func (repository *CustomerRepository) MintAgentRedeemCodes(ctx context.Context, 
 	if err := debitWalletPosted(ctx, tx, walletID, total, now); err != nil {
 		return AdminRedeemCodeGeneration{}, err
 	}
-	ledgerID, err := newSupplyID()
-	if err != nil {
-		return AdminRedeemCodeGeneration{}, err
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_cdk_mint',$3,$4,$5)`, ledgerID, walletID, -total, "mint "+publicID, now); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: walletID, Kind: "agent_cdk_mint", Reason: walletLedgerReasonCDKMint,
+		AmountFen: -total, Note: "mint " + publicID, CreatedAt: now,
+	}); err != nil {
 		return AdminRedeemCodeGeneration{}, err
 	}
 	var expiresAt *time.Time
@@ -1148,15 +1155,11 @@ func (repository *CustomerRepository) CommitChildRateChange(ctx context.Context,
 			return AgentRateChangeResult{}, ErrAgentExpectedStateConflict
 		}
 		if state.preview.BurnedFen > 0 {
-			ledgerID, idErr := newSupplyID()
-			if idErr != nil {
-				return AgentRateChangeResult{}, idErr
-			}
 			note := fmt.Sprintf("agent_rate_revaluation %.1f->%.1f", state.preview.CurrentRate, input.NewRate)
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at)
-				VALUES ($1,$2,'agent_rate_revaluation_burn',$3,$4,$5)`,
-				ledgerID, state.walletID, -state.preview.BurnedFen, note, now); err != nil {
+			if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+				WalletID: state.walletID, Kind: "agent_rate_revaluation_burn", Reason: walletLedgerReasonRateBurn,
+				AmountFen: -state.preview.BurnedFen, Note: note, CreatedAt: now,
+			}); err != nil {
 				return AgentRateChangeResult{}, err
 			}
 		}
@@ -1332,11 +1335,10 @@ func (repository *CustomerRepository) RevokeAgentCDKBatch(ctx context.Context, p
 	if _, err := tx.Exec(ctx, `UPDATE customer_wallets SET posted_balance_fen = posted_balance_fen + $2, version=version+1, updated_at=$3 WHERE id=$1`, walletID, refund, now); err != nil {
 		return 0, 0, err
 	}
-	ledgerID, err := newSupplyID()
-	if err != nil {
-		return 0, 0, err
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO customer_wallet_ledger(id,wallet_id,kind,amount_fen,note,created_at) VALUES ($1,$2,'agent_cdk_mint_refund',$3,$4,$5)`, ledgerID, walletID, refund, "revoke "+batchPublicID, now); err != nil {
+	if err := insertWalletLedger(ctx, tx, walletLedgerWrite{
+		WalletID: walletID, Kind: "agent_cdk_mint_refund", Reason: walletLedgerReasonCDKMintRefund,
+		AmountFen: refund, Note: "revoke " + batchPublicID, CreatedAt: now,
+	}); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {

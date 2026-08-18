@@ -68,6 +68,7 @@ var requiredSupplyMigrations = []string{
 	"064_workspace_supply_suppression_trigger_repair.sql",
 	"065_supply_allocation_pool.sql",
 	"066_hub_openai_long_context_billing.sql",
+	"067_wallet_ledger_reason.sql",
 }
 
 type RequiredSupplySchemaError struct {
@@ -631,6 +632,36 @@ func validateRequiredSchema(ctx context.Context, queryer requiredSchemaQueryer) 
 				  AND constraint_record.conname='customer_wallet_ledger_kind_check'
 				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%agent_deduct_debit%'
 				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%agent_deduct_credit%'
+			)`,
+		},
+		{
+			label: "customer_wallet_ledger.reason",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_wallet_ledger' AND column_name='reason'
+			)`,
+		},
+		{
+			label: "customer_wallet_ledger.counterparty_uid",
+			query: `SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=current_schema()
+				  AND table_name='customer_wallet_ledger' AND column_name='counterparty_uid'
+			)`,
+		},
+		{
+			label: "customer_wallet_ledger reason check",
+			query: `SELECT EXISTS(
+				SELECT 1
+				FROM pg_constraint constraint_record
+				JOIN pg_class table_record ON table_record.oid=constraint_record.conrelid
+				JOIN pg_namespace namespace_record ON namespace_record.oid=table_record.relnamespace
+				WHERE namespace_record.nspname=current_schema()
+				  AND table_record.relname='customer_wallet_ledger'
+				  AND constraint_record.conname='customer_wallet_ledger_reason_check'
+				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%cdk_redeem%'
+				  AND pg_get_constraintdef(constraint_record.oid) LIKE '%legacy_unknown%'
 			)`,
 		},
 		{

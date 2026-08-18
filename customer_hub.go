@@ -72,7 +72,9 @@ type CustomerHubUpsertInput struct {
 	OpenAIPassthrough               *bool    `json:"openai_passthrough"`
 	OpenAILongContextBillingEnabled *bool    `json:"openai_long_context_billing_enabled"`
 	MonitorIntervalSeconds          *int     `json:"monitor_interval_seconds"`
-	UpdateExisting                  *bool    `json:"update_existing"`
+	// Deprecated: retained so older clients can keep sending the field. The
+	// server ignores it and always stores update_existing=false.
+	UpdateExisting *bool `json:"update_existing"`
 	// LivePushEnabled is a customer-level switch and still requires the global
 	// CODEXFLOW_HUB_LIVE_PUSH gate before it can be enabled.
 	LivePushEnabled *bool `json:"live_push_enabled"`
@@ -86,6 +88,7 @@ const (
 	maxCustomerHubMonitorIntervalSeconds     = 3600
 	maxCustomerHubImportModels               = 64
 	maxCustomerHubImportModelLength          = 128
+	customerHubUpdateExisting                = false
 )
 
 func customerHubLiveAllowed() bool {
@@ -127,6 +130,7 @@ func (repository *CustomerRepository) ListHubConnections(ctx context.Context, pr
 		); err != nil {
 			return nil, err
 		}
+		item.UpdateExisting = customerHubUpdateExisting
 		_ = json.Unmarshal(groupRaw, &item.GroupIDs)
 		if item.GroupIDs == nil {
 			item.GroupIDs = []int{}
@@ -186,10 +190,7 @@ func (repository *CustomerRepository) UpsertHubConnection(ctx context.Context, p
 		}
 		priority = input.AccountPriority
 	}
-	updateExisting := false
-	if input.UpdateExisting != nil {
-		updateExisting = *input.UpdateExisting
-	}
+	updateExisting := customerHubUpdateExisting
 	groupIDs := input.GroupIDs
 	if groupIDs == nil {
 		groupIDs = []int{}

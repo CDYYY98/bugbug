@@ -2057,6 +2057,9 @@ components:
           type: integer
         update_existing:
           type: boolean
+          readOnly: true
+          default: false
+          description: Deprecated compatibility field. The server always returns false and always imports with update_existing=false.
         live_push_enabled:
           type: boolean
           description: Selected as an automatic replenishment push target.
@@ -2517,6 +2520,9 @@ components:
           maximum: 3600
         update_existing:
           type: boolean
+          deprecated: true
+          default: false
+          description: Deprecated compatibility field. Accepted from older clients but ignored; the server always stores false.
         live_push_enabled:
           type: boolean
     AutoReplenishSettings:

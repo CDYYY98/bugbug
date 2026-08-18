@@ -316,10 +316,14 @@ body: {
   name: "<email-short-id>",
   group_ids: [...],
   concurrency: 20,
-  update_existing: true,
+  update_existing: false,
   confirm_mixed_channel_risk: true
 }
 ```
+
+平台侧固定发送 `update_existing: false`。该字段仅为兼容旧版 Hub 契约保留，
+客户不能通过 Hub 配置或 API 开启按邮箱覆盖；下载 JSON 后在客户自有 Sub2
+中的导入策略不受本平台控制。
 
 该静态实现每次把一个 `cpaJson` 放入 `content`。所以要严格区分：
 

@@ -327,6 +327,7 @@ func TestRequiredSupplyMigrationGateDefinition(t *testing.T) {
 		"065_supply_allocation_pool.sql",
 		"066_hub_openai_long_context_billing.sql",
 		"067_wallet_ledger_reason.sql",
+		"068_force_hub_update_existing_off.sql",
 	}
 	if len(requiredSupplyMigrations) != len(want) {
 		t.Fatalf("required migrations=%v want %v", requiredSupplyMigrations, want)
@@ -463,6 +464,25 @@ func TestWalletLedgerReasonMigrationContract(t *testing.T) {
 	}
 	if strings.Contains(source, "pg_advisory_lock(") || strings.Contains(source, "pg_try_advisory_lock(") {
 		t.Fatal("migration 067 must not take session advisory locks")
+	}
+}
+
+func TestForceHubUpdateExistingOffMigrationContract(t *testing.T) {
+	payload, err := os.ReadFile("migrations/068_force_hub_update_existing_off.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(payload)
+	for _, required := range []string{
+		"SET update_existing = FALSE",
+		"ALTER COLUMN update_existing SET DEFAULT FALSE",
+	} {
+		if !strings.Contains(source, required) {
+			t.Fatalf("migration 068 missing %q", required)
+		}
+	}
+	if strings.Contains(source, "pg_advisory_lock(") || strings.Contains(source, "pg_try_advisory_lock(") {
+		t.Fatal("migration 068 must not take session advisory locks")
 	}
 }
 

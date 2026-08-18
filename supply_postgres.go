@@ -69,6 +69,7 @@ var requiredSupplyMigrations = []string{
 	"065_supply_allocation_pool.sql",
 	"066_hub_openai_long_context_billing.sql",
 	"067_wallet_ledger_reason.sql",
+	"068_force_hub_update_existing_off.sql",
 }
 
 type RequiredSupplySchemaError struct {

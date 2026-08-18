@@ -152,10 +152,8 @@ func TestSub2Adapt_B_S2_01_04_05_06_09(t *testing.T) {
 	if strings.Contains(build, `"schedulable"`) {
 		t.Fatal("B-S2-06: import JSON must not send schedulable")
 	}
-
-	repush := readRepoFile(t, "customer_hub_credential_repush.go")
-	if strings.Contains(repush, "UpdateExisting = false") || strings.Contains(repush, "UpdateExisting: false") {
-		t.Fatal("B-S2-02: repush must keep update_existing=true")
+	if !strings.Contains(build, `"update_existing":            false,`) {
+		t.Fatal("B-S2-02: Sub2 import must force update_existing=false")
 	}
 
 	if got := hubPushWriteConcurrency("sub2api", 20, 100); got != 32 {

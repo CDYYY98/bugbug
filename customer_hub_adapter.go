@@ -920,7 +920,7 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 	}
 	payload := BuildSub2ImportPayloadWithHubSettings(
 		content, name, groupIDs,
-		adapter.config.AccountConcurrency, adapter.config.AccountPriority, adapter.config.UpdateExisting,
+		adapter.config.AccountConcurrency, adapter.config.AccountPriority, false,
 		adapter.config.AccountLoadFactor, adapter.config.ImportModels, adapter.config.OpenAIPassthrough,
 		adapter.config.OpenAILongContextBillingEnabled,
 		adapter.config.Sub2ProxyID,
@@ -953,10 +953,10 @@ func (adapter *CustomerHubHTTPAdapter) importSub2(ctx context.Context, operation
 		}
 		return SupplyImportReceipt{}, fmt.Errorf("%w: sub2 import omitted account_id", ErrSupplyOperationUncertain)
 	}
-	if outcome.Updated > 0 {
-		if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
-			log.Printf("customer hub sub2 rename skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
-		}
+	// Sub2 create often names the row from email and ignores import `name`.
+	// Always PUT the delivery name (product--remaining--wsShort) after import.
+	if err := adapter.updateSub2AccountName(ctx, outcome.AccountID, name); err != nil {
+		log.Printf("customer hub sub2 rename skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)
 	}
 	if err := adapter.healSub2AccountMonitorMembership(ctx, outcome.AccountID, name); err != nil {
 		log.Printf("customer hub sub2 monitor membership skipped hub_public_id=%s: %v", strings.TrimSpace(adapter.config.HubID), err)

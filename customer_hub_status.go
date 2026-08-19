@@ -26,7 +26,7 @@ const (
 	customerHubStatusRequestTimeout  = 15 * time.Second
 	customerHubStatusRoundTimeout    = 45 * time.Second
 	customerHubStatusRoundLimit      = 50
-	customerHubStatusMaxConcurrent   = 4
+	customerHubStatusMaxConcurrent   = 8
 	customerHubUsageSampleInterval   = time.Minute
 	customerHubUsageStaleAfter       = 3 * customerHubUsageSampleInterval
 	customerHubProjectionInterval    = time.Minute
@@ -266,7 +266,16 @@ func snapshotCustomerHubReadOnlyCapacity(ctx context.Context, adapter *CustomerH
 
 func customerHubStatusStaleAfter(intervalSeconds int) time.Duration {
 	intervalSeconds = normalizeCustomerHubMonitorInterval(intervalSeconds)
-	return time.Duration(customerHubStatusStaleMultiplier*intervalSeconds) * time.Second
+	configured := time.Duration(customerHubStatusStaleMultiplier*intervalSeconds) * time.Second
+	// Default monitor interval is 5s, so 3×interval is 15s. One global sampler
+	// lease is 45s and one Hub GET may take 15s. A successful sample must outlive
+	// that walk or the dashboard labels it 采样超时 while the worker is still
+	// draining the queue.
+	floor := customerHubStatusRoundTimeout + customerHubStatusRequestTimeout
+	if configured < floor {
+		return floor
+	}
+	return configured
 }
 
 // snapshotCustomerHubReadOnlyCapacityAtLead is the GET-only form used by
@@ -501,9 +510,10 @@ func (repository *CustomerRepository) sampleCustomerHubStatus(ctx context.Contex
 	if snapshot.Approximate {
 		sample.State = "degraded"
 	}
-	if !snapshot.ObservedAt.IsZero() {
-		sample.ObservedAt = snapshot.ObservedAt.UTC()
-	}
+	// Stamp freshness at completion. The round's start clock (and the snapshot
+	// ObservedAt copied from it) can already be older than the 15s stale window
+	// by the time a later Hub in the same lease finishes.
+	sample.ObservedAt = time.Now().UTC()
 	// Metrics use a separate, low-frequency read. A metrics endpoint failure
 	// is intentionally non-fatal: the capacity sample above remains healthy,
 	// and the last successful aggregate remains available until it is stale.
@@ -663,7 +673,7 @@ func (repository *CustomerRepository) saveCustomerHubStatus(ctx context.Context,
 		usageObservedAt, usageWindowStart, usageWindowEnd,
 		usageRequestCount, usageTokenConsumed,
 		usageJSON, supplyJSON,
-		sample.Approximate, sample.ErrorCode, now.UTC()); err != nil {
+		sample.Approximate, sample.ErrorCode, sample.ObservedAt.UTC()); err != nil {
 		return fmt.Errorf("save Hub status: %w", err)
 	}
 	return nil
@@ -791,6 +801,13 @@ enqueue:
 	resultProcessed, resultFailed := processed, failed
 	resultMu.Unlock()
 	if ctx.Err() != nil {
+		// A full queue that hits the round deadline is not a sampler outage.
+		// Tripping the breaker here paused all Hub reads for two minutes and
+		// turned every healthy sample into 采样超时.
+		if resultProcessed > 0 {
+			hubStatusBreaker.success()
+			return resultProcessed, nil
+		}
 		hubStatusBreaker.failure()
 		return resultProcessed, ctx.Err()
 	}

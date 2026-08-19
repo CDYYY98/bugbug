@@ -129,6 +129,7 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 		currentSet                bool
 		projectedSet              bool
 		limitingDecisionAvailable int
+		limitingCurrentAvailable  int
 		forecastTriggered         bool
 		utilizationPercent        *int
 	)
@@ -155,17 +156,25 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 			result.Reason = "hub_capacity_unavailable"
 			return result, nil
 		}
-		if customerHubCapacityRequiredForPolicy(settings) && customerHubCapacityDataIncomplete(snapshot) {
-			result.Reason = "hub_capacity_approximate"
-			return result, nil
-		}
-		currentAvailable := snapshot.Available
-		if snapshot.CurrentAvailable != nil {
-			currentAvailable = *snapshot.CurrentAvailable
-		}
+		currentAvailable := customerHubObservedAvailable(snapshot, 0)
 		if !currentSet || currentAvailable < result.HubSchedulable {
 			result.HubSchedulable = currentAvailable
 			currentSet = true
+		}
+		if customerHubCapacityRequiredForPolicy(settings) && customerHubCapacityDataIncomplete(snapshot) {
+			if !autoReplenishAllowsApproximateCapacity(settings) {
+				result.Reason = "hub_capacity_approximate"
+				return result, nil
+			}
+			if settings.UtilizationTriggerEnabled {
+				if concurrency, concurrencyErr := adapter.SnapshotConcurrency(ctx, now); concurrencyErr == nil {
+					percent := concurrency.UtilizationPercent
+					if utilizationPercent == nil || percent > *utilizationPercent {
+						utilizationPercent = &percent
+					}
+				}
+			}
+			continue
 		}
 		if snapshot.SupplyForecast != nil && snapshot.SupplyForecast.ProjectedSchedulableAtLead != nil {
 			projectedAvailable := *snapshot.SupplyForecast.ProjectedSchedulableAtLead
@@ -188,6 +197,7 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 			result.EffectiveAvailable = targetAvailable
 			result.PendingPushBacklog = pushBacklog
 			limitingDecisionAvailable = decisionAvailable
+			limitingCurrentAvailable = customerHubObservedAvailable(snapshot, pushBacklog)
 			effectiveSet = true
 		}
 		if settings.UtilizationTriggerEnabled {
@@ -214,7 +224,14 @@ func (repository *CustomerRepository) evaluateAutoReplenishPreviewWithSettings(c
 		result.Reason = "cooldown"
 		return result, nil
 	}
-	quantity, reason := calculateAutoReplenishQuantityWithUtilization(settings, result.EffectiveAvailable, now, utilizationPercent)
+	quantity, reason := calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings:             settings,
+		CurrentAvailable:     limitingCurrentAvailable,
+		DecisionAvailable:    result.EffectiveAvailable,
+		Now:                  now,
+		UtilizationPercent:   utilizationPercent,
+		InterruptionEligible: !settings.ProjectedInterruptionEnabled || effectiveSet,
+	})
 	if forecastTriggered && reason == "low_watermark" {
 		reason = "forecast_watermark"
 	}
@@ -340,6 +357,15 @@ type liveAutoReplenishPolicy struct {
 	LastExecutionAt              *time.Time
 }
 
+type autoReplenishQuantityInput struct {
+	Settings             CustomerAutoReplenishSettings
+	CurrentAvailable     int
+	DecisionAvailable    int
+	Now                  time.Time
+	UtilizationPercent   *int
+	InterruptionEligible bool
+}
+
 func calculateAutoReplenishQuantity(settings CustomerAutoReplenishSettings, available int, now time.Time) (int, string) {
 	return calculateAutoReplenishQuantityWithUtilization(settings, available, now, nil)
 }
@@ -350,13 +376,25 @@ func calculateAutoReplenishQuantity(settings CustomerAutoReplenishSettings, avai
 // safety horizon. The old watermark branch remains only for pre-050 callers
 // until their migration has backfilled the projected trigger.
 func calculateAutoReplenishQuantityWithUtilization(settings CustomerAutoReplenishSettings, available int, now time.Time, utilizationPercent *int) (int, string) {
-	projectedInterruptionTrigger := settings.ProjectedInterruptionEnabled && available == 0
-	legacyWatermarkTrigger := !settings.ProjectedInterruptionEnabled && settings.ReplenishOnETA && available <= settings.LowWatermark
-	utilizationTrigger := settings.UtilizationTriggerEnabled && utilizationPercent != nil && *utilizationPercent >= settings.UtilizationThresholdPercent
+	return calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings:             settings,
+		CurrentAvailable:     available,
+		DecisionAvailable:    available,
+		Now:                  now,
+		UtilizationPercent:   utilizationPercent,
+		InterruptionEligible: true,
+	})
+}
+
+func calculateAutoReplenishQuantityInput(input autoReplenishQuantityInput) (int, string) {
+	settings := input.Settings
+	projectedInterruptionTrigger := input.InterruptionEligible && settings.ProjectedInterruptionEnabled && input.DecisionAvailable == 0
+	legacyWatermarkTrigger := !settings.ProjectedInterruptionEnabled && settings.ReplenishOnETA && input.DecisionAvailable <= settings.LowWatermark
+	utilizationTrigger := settings.UtilizationTriggerEnabled && input.UtilizationPercent != nil && *input.UtilizationPercent >= settings.UtilizationThresholdPercent
 	scheduleTrigger := settings.ReplenishOnSchedule &&
-		(settings.ScheduleRemaining > 0 || settings.NextScheduleAt == nil || !now.Before(*settings.NextScheduleAt))
+		(settings.ScheduleRemaining > 0 || settings.NextScheduleAt == nil || !input.Now.Before(*settings.NextScheduleAt))
 	if !projectedInterruptionTrigger && !legacyWatermarkTrigger && !utilizationTrigger && !scheduleTrigger {
-		return 0, autoReplenishNoTriggerReason(settings, utilizationPercent)
+		return 0, autoReplenishNoTriggerReason(settings, input.UtilizationPercent, input.InterruptionEligible)
 	}
 	quantity := 0
 	reason := "scheduled"
@@ -368,17 +406,23 @@ func calculateAutoReplenishQuantityWithUtilization(settings CustomerAutoReplenis
 	}
 	if legacyWatermarkTrigger {
 		reason = "low_watermark"
-		if gap := settings.TargetWatermark - available; gap > quantity {
+		if gap := settings.TargetWatermark - input.DecisionAvailable; gap > quantity {
 			quantity = gap
 		}
 	}
 	if projectedInterruptionTrigger {
-		reason = "projected_interruption"
-		quantity = max(quantity, settings.ReplenishMinimum)
+		replace := interruptionReplenishQuantity(settings, input.CurrentAvailable)
+		if replace >= quantity {
+			quantity = replace
+			reason = "projected_interruption"
+		}
 	}
 	if utilizationTrigger {
-		reason = "utilization_threshold"
-		quantity = max(quantity, settings.ReplenishMinimum)
+		utilQuantity := utilizationReplenishQuantity(settings, *input.UtilizationPercent)
+		if utilQuantity > quantity {
+			quantity = utilQuantity
+			reason = "utilization_threshold"
+		}
 	}
 	if reason != "scheduled" {
 		quantity = max(quantity, settings.ReplenishMinimum)
@@ -390,14 +434,66 @@ func calculateAutoReplenishQuantityWithUtilization(settings CustomerAutoReplenis
 	return quantity, reason
 }
 
+func autoReplenishQuantityBounds(settings CustomerAutoReplenishSettings) (minQuantity, maxQuantity int) {
+	minQuantity = max(settings.ReplenishMinimum, 1)
+	maxQuantity = settings.ReplenishLimit
+	if maxQuantity < minQuantity {
+		maxQuantity = minQuantity
+	}
+	return minQuantity, min(maxQuantity, customerOrderQuantityMax)
+}
+
+func clampAutoReplenishQuantity(settings CustomerAutoReplenishSettings, quantity int) int {
+	minQuantity, maxQuantity := autoReplenishQuantityBounds(settings)
+	if quantity < minQuantity {
+		return minQuantity
+	}
+	if quantity > maxQuantity {
+		return maxQuantity
+	}
+	return quantity
+}
+
+// interruptionReplenishQuantity replaces seats that disappear inside the lead
+// window. A window that is already empty cannot infer a gap, so it buys the
+// configured minimum.
+func interruptionReplenishQuantity(settings CustomerAutoReplenishSettings, currentAvailable int) int {
+	if currentAvailable < 1 {
+		minQuantity, _ := autoReplenishQuantityBounds(settings)
+		return minQuantity
+	}
+	return clampAutoReplenishQuantity(settings, currentAvailable)
+}
+
+// utilizationReplenishQuantity uses coarse occupancy bands so one extra
+// concurrent seat cannot swing the order size. 80–89% buys the minimum,
+// 90–99% the midpoint, and 100% the limit.
+func utilizationReplenishQuantity(settings CustomerAutoReplenishSettings, percent int) int {
+	minQuantity, maxQuantity := autoReplenishQuantityBounds(settings)
+	if percent >= 100 {
+		return maxQuantity
+	}
+	if percent >= 90 {
+		return max(minQuantity, (minQuantity+maxQuantity)/2)
+	}
+	if percent >= settings.UtilizationThresholdPercent {
+		return minQuantity
+	}
+	return 0
+}
+
+func autoReplenishAllowsApproximateCapacity(settings CustomerAutoReplenishSettings) bool {
+	return settings.UtilizationTriggerEnabled || settings.ReplenishOnSchedule
+}
+
 // autoReplenishNoTriggerReason uses the customer-visible vocabulary for the
 // active trigger. "above_watermark" is retained only for pre-050 policies
 // that actually use the legacy watermark control.
-func autoReplenishNoTriggerReason(settings CustomerAutoReplenishSettings, utilizationPercent *int) string {
+func autoReplenishNoTriggerReason(settings CustomerAutoReplenishSettings, utilizationPercent *int, interruptionEligible bool) string {
 	if !settings.ProjectedInterruptionEnabled && settings.ReplenishOnETA {
 		return "above_watermark"
 	}
-	if settings.ProjectedInterruptionEnabled {
+	if settings.ProjectedInterruptionEnabled && interruptionEligible {
 		return "projected_capacity_available"
 	}
 	if settings.UtilizationTriggerEnabled {
@@ -405,6 +501,9 @@ func autoReplenishNoTriggerReason(settings CustomerAutoReplenishSettings, utiliz
 			return "utilization_unavailable"
 		}
 		return "utilization_below_threshold"
+	}
+	if settings.ProjectedInterruptionEnabled && !interruptionEligible {
+		return "hub_capacity_approximate"
 	}
 	if settings.ReplenishOnSchedule {
 		return "schedule_not_due"
@@ -877,6 +976,7 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 	forecastThreshold := customerHubForecastThreshold(settings)
 	available := 0
 	availableSet := false
+	currentAvailable := 0
 	capacityUnavailable := false
 	approximate := false
 	forecastTriggered := false
@@ -912,11 +1012,23 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 			}
 		}
 		if customerHubCapacityRequiredForPolicy(settings) && customerHubCapacityDataIncomplete(snapshot) {
-			repository.setAutoReplenishPolicyStatus(
-				ctx, policy, "blocked_hub", "hub_capacity_approximate",
-				"Hub 容量或账号有效期数据不完整，已暂停容量预测型补池", nil, now,
-			)
-			return false, nil
+			if !autoReplenishAllowsApproximateCapacity(settings) {
+				repository.setAutoReplenishPolicyStatus(
+					ctx, policy, "blocked_hub", "hub_capacity_approximate",
+					"Hub 容量或账号有效期数据不完整，已暂停容量预测型补池", nil, now,
+				)
+				return false, nil
+			}
+			approximate = true
+			if policy.UtilizationTriggerEnabled {
+				if concurrency, concurrencyErr := adapter.SnapshotConcurrency(ctx, now); concurrencyErr == nil {
+					percent := concurrency.UtilizationPercent
+					if utilizationPercent == nil || percent > *utilizationPercent {
+						utilizationPercent = &percent
+					}
+				}
+			}
+			continue
 		}
 		pushBacklog, backlogErr := repository.countAutoReplenishPushBacklog(ctx, policy.Principal.OrganizationID, config.HubID)
 		if backlogErr != nil {
@@ -928,8 +1040,10 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		)
 		forecastTriggered = forecastTriggered || hubForecastTriggered
 		targetAvailable := decisionAvailable
+		observedAvailable := customerHubObservedAvailable(snapshot, pushBacklog)
 		if !availableSet || targetAvailable < available {
 			available = targetAvailable
+			currentAvailable = observedAvailable
 			availableSet = true
 		}
 		approximate = approximate || snapshot.Approximate
@@ -947,7 +1061,14 @@ func (repository *CustomerRepository) evaluateLiveAutoReplenishPolicy(ctx contex
 		repository.setAutoReplenishPolicyStatus(ctx, policy, "cooldown", "cooldown_active", "", &available, now)
 		return false, nil
 	}
-	quantity, reason := calculateAutoReplenishQuantityWithUtilization(settings, available, now, utilizationPercent)
+	quantity, reason := calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings:             settings,
+		CurrentAvailable:     currentAvailable,
+		DecisionAvailable:    available,
+		Now:                  now,
+		UtilizationPercent:   utilizationPercent,
+		InterruptionEligible: !policy.ProjectedInterruptionEnabled || availableSet,
+	})
 	if forecastTriggered && reason == "low_watermark" {
 		reason = "forecast_watermark"
 	}

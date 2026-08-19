@@ -256,6 +256,14 @@ func TestApplyCustomerHubSupplyPolicyFailsClosedWhenForecastUnsupported(t *testi
 	if available != 0 || quantity != 0 || reason != "supply_forecast_unsupported" {
 		t.Fatalf("unsupported forecast available=%d quantity=%d reason=%q", available, quantity, reason)
 	}
+	settings.UtilizationTriggerEnabled = true
+	settings.UtilizationThresholdPercent = 80
+	full := 100
+	forecast = &CustomerHubSupplyForecast{State: "unsupported", AvailableNow: 0}
+	available, quantity, reason = applyCustomerHubSupplyPolicy(forecast, settings, 0, &full, now)
+	if available != 0 || quantity != 10 || reason != "utilization_threshold" {
+		t.Fatalf("unsupported forecast with utilization available=%d quantity=%d reason=%q", available, quantity, reason)
+	}
 }
 
 func TestApplyCustomerHubSupplyPolicyMatchesWatermarkQuantity(t *testing.T) {
@@ -329,6 +337,27 @@ func TestApplyCustomerHubSupplyPolicyUsesActiveForecastThreshold(t *testing.T) {
 	available, quantity, reason = applyCustomerHubSupplyPolicy(&forecast, projected, 1, nil, now)
 	if available != 7 || quantity != 0 || reason != "projected_capacity_available" || forecast.WatermarkAt != nil {
 		t.Fatalf("backlog policy available=%d quantity=%d reason=%q watermark=%v", available, quantity, reason, forecast.WatermarkAt)
+	}
+}
+
+func TestApplyCustomerHubSupplyPolicyReplacesLeadWindowSeats(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 12, 0, 0, 0, time.UTC)
+	forecast := buildCustomerHubSupplyForecast(now, 5*time.Minute, 7, []time.Time{
+		now.Add(1 * time.Minute),
+		now.Add(2 * time.Minute),
+		now.Add(3 * time.Minute),
+		now.Add(3*time.Minute + 30*time.Second),
+		now.Add(4 * time.Minute),
+		now.Add(4*time.Minute + 30*time.Second),
+		now.Add(5 * time.Minute),
+	}, true)
+	settings := CustomerAutoReplenishSettings{
+		Enabled: true, ProjectedInterruptionEnabled: true, InterruptionLeadMinutes: 5,
+		ReplenishMinimum: 3, ReplenishLimit: 10,
+	}
+	available, quantity, reason := applyCustomerHubSupplyPolicy(&forecast, settings, 0, nil, now)
+	if available != 0 || quantity != 7 || reason != "projected_interruption" {
+		t.Fatalf("lead-window policy available=%d quantity=%d reason=%q", available, quantity, reason)
 	}
 }
 

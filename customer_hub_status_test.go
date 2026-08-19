@@ -172,14 +172,15 @@ func TestCustomerHubCoverageFromExpiry(t *testing.T) {
 }
 
 func TestCustomerHubStatusStaleAfterHonorsConfiguredMonitorInterval(t *testing.T) {
-	if got, want := customerHubStatusStaleAfter(5), 15*time.Second; got != want {
-		t.Fatalf("five-second monitor stale delay=%s want %s", got, want)
+	floor := customerHubStatusRoundTimeout + customerHubStatusRequestTimeout
+	if got := customerHubStatusStaleAfter(5); got != floor {
+		t.Fatalf("five-second monitor stale delay=%s want floor %s", got, floor)
 	}
 	if got, want := customerHubStatusStaleAfter(60), 3*time.Minute; got != want {
 		t.Fatalf("minute monitor stale delay=%s want %s", got, want)
 	}
-	if got, want := customerHubStatusStaleAfter(0), 15*time.Second; got != want {
-		t.Fatalf("zero monitor interval must normalize to five seconds, got %s want %s", got, want)
+	if got := customerHubStatusStaleAfter(0); got != floor {
+		t.Fatalf("zero monitor interval must use the sampler floor, got %s want %s", got, floor)
 	}
 }
 

@@ -440,12 +440,16 @@ func customerHubCapacityRequiredForPolicy(settings CustomerAutoReplenishSettings
 // customerHubForecastDecision is shared by preview and the live worker. It
 // fails closed when the expiry curve is incomplete: only an exact ready curve
 // can replace the current normal-account count with its lead-time projection.
-func customerHubForecastDecision(snapshot CustomerHubCapacitySnapshot, backlog, threshold int, useWindowMinimum bool) (available int, forecastTrigger bool) {
+func customerHubObservedAvailable(snapshot CustomerHubCapacitySnapshot, backlog int) int {
 	current := snapshot.Available
 	if snapshot.CurrentAvailable != nil {
 		current = *snapshot.CurrentAvailable
 	}
-	current += max(backlog, 0)
+	return current + max(backlog, 0)
+}
+
+func customerHubForecastDecision(snapshot CustomerHubCapacitySnapshot, backlog, threshold int, useWindowMinimum bool) (available int, forecastTrigger bool) {
+	current := customerHubObservedAvailable(snapshot, backlog)
 	if current <= threshold {
 		return current, false
 	}
@@ -513,40 +517,45 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 		forecast.PushBacklog = &queued
 		if forecast.State != "ready" {
 			// Unknown expiry/schedulable data must not be interpreted as zero
-			// capacity. Keep the raw curve visible, but fail closed for the
-			// account-count purchase decision.
-			zero := 0
-			wouldTrigger := false
-			forecast.EffectiveAvailable = nil
-			forecast.WouldTrigger = &wouldTrigger
-			forecast.SuggestedQuantity = &zero
-			forecast.PolicyReason = "hub_capacity_approximate"
+			// capacity. Utilization and schedule can still fire; interruption
+			// stays off until a ready curve exists.
+			blockedReason := "hub_capacity_approximate"
 			if forecast.State == "unsupported" {
-				forecast.PolicyReason = "supply_forecast_unsupported"
+				blockedReason = "supply_forecast_unsupported"
 			}
-			return rawAvailable, 0, forecast.PolicyReason
+			if !autoReplenishAllowsApproximateCapacity(settings) {
+				zero := 0
+				wouldTrigger := false
+				forecast.EffectiveAvailable = nil
+				forecast.WouldTrigger = &wouldTrigger
+				forecast.SuggestedQuantity = &zero
+				forecast.PolicyReason = blockedReason
+				return rawAvailable, 0, forecast.PolicyReason
+			}
+			forecast.PolicyReason = blockedReason
+		} else {
+			for index := range forecast.Points {
+				effective := forecast.Points[index].SchedulableAccounts + queued
+				forecast.Points[index].EffectiveAvailable = &effective
+			}
+			forecast.WatermarkAt = customerHubSupplyWatermarkAt(forecast, queued, threshold)
+			if forecast.WatermarkAt != nil {
+				watermarkAt := forecast.WatermarkAt.UTC()
+				forecast.TriggerAt = &watermarkAt
+				forecast.ReplenishAt = customerHubSupplyReplenishAt(forecast.WatermarkAt, lead, now)
+			}
+			if projected, ok := customerHubSupplyAt(forecast, now.Add(lead)); ok {
+				forecast.ProjectedSchedulableAtLead = &projected
+			}
+			if minimum, ok := customerHubMinimumSupplyUntil(forecast, now.Add(lead)); ok {
+				forecast.MinimumSchedulableWithinLead = &minimum
+			}
+			snapshot := CustomerHubCapacitySnapshot{
+				Available: forecast.AvailableNow, CurrentAvailable: &forecast.AvailableNow, SupplyForecast: forecast,
+			}
+			available, forecastTriggered = customerHubForecastDecision(snapshot, queued, threshold, settings.ProjectedInterruptionEnabled)
+			forecast.EffectiveAvailable = &available
 		}
-		for index := range forecast.Points {
-			effective := forecast.Points[index].SchedulableAccounts + queued
-			forecast.Points[index].EffectiveAvailable = &effective
-		}
-		forecast.WatermarkAt = customerHubSupplyWatermarkAt(forecast, queued, threshold)
-		if forecast.WatermarkAt != nil {
-			watermarkAt := forecast.WatermarkAt.UTC()
-			forecast.TriggerAt = &watermarkAt
-			forecast.ReplenishAt = customerHubSupplyReplenishAt(forecast.WatermarkAt, lead, now)
-		}
-		if projected, ok := customerHubSupplyAt(forecast, now.Add(lead)); ok {
-			forecast.ProjectedSchedulableAtLead = &projected
-		}
-		if minimum, ok := customerHubMinimumSupplyUntil(forecast, now.Add(lead)); ok {
-			forecast.MinimumSchedulableWithinLead = &minimum
-		}
-		snapshot := CustomerHubCapacitySnapshot{
-			Available: forecast.AvailableNow, CurrentAvailable: &forecast.AvailableNow, SupplyForecast: forecast,
-		}
-		available, forecastTriggered = customerHubForecastDecision(snapshot, queued, threshold, settings.ProjectedInterruptionEnabled)
-		forecast.EffectiveAvailable = &available
 	}
 	scheduleCatchup := settings.ReplenishOnSchedule && settings.ScheduleRemaining > 0
 	if !scheduleCatchup && settings.LastExecutionAt != nil {
@@ -563,7 +572,14 @@ func applyCustomerHubSupplyPolicy(forecast *CustomerHubSupplyForecast, settings 
 			return available, 0, "cooldown_active"
 		}
 	}
-	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, available, now, utilizationPercent)
+	quantity, reason = calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings:             settings,
+		CurrentAvailable:     rawAvailable,
+		DecisionAvailable:    available,
+		Now:                  now,
+		UtilizationPercent:   utilizationPercent,
+		InterruptionEligible: !settings.ProjectedInterruptionEnabled || forecast.State == "ready",
+	})
 	if forecastTriggered && reason == "low_watermark" {
 		reason = "forecast_watermark"
 	}

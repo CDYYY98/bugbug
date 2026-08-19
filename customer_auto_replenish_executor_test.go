@@ -203,6 +203,74 @@ func TestCalculateAutoReplenishQuantityUsesRealUtilizationOnly(t *testing.T) {
 	if quantity != 4 || reason != "utilization_threshold" {
 		t.Fatalf("threshold utilization = %d/%q, want 4/utilization_threshold", quantity, reason)
 	}
+	high := 95
+	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, 8, now, &high)
+	if quantity != 12 || reason != "utilization_threshold" {
+		t.Fatalf("high utilization = %d/%q, want 12/utilization_threshold", quantity, reason)
+	}
+	full := 100
+	quantity, reason = calculateAutoReplenishQuantityWithUtilization(settings, 8, now, &full)
+	if quantity != 20 || reason != "utilization_threshold" {
+		t.Fatalf("full utilization = %d/%q, want 20/utilization_threshold", quantity, reason)
+	}
+}
+
+func TestCalculateAutoReplenishQuantityReplacesLeadWindowSeats(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 12, 0, 0, 0, time.UTC)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishLimit: 10, ReplenishMinimum: 3,
+		ProjectedInterruptionEnabled: true,
+	}
+	quantity, reason := calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings: settings, CurrentAvailable: 7, DecisionAvailable: 0, Now: now, InterruptionEligible: true,
+	})
+	if quantity != 7 || reason != "projected_interruption" {
+		t.Fatalf("lead-window replace = %d/%q, want 7/projected_interruption", quantity, reason)
+	}
+	quantity, reason = calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings: settings, CurrentAvailable: 0, DecisionAvailable: 0, Now: now, InterruptionEligible: true,
+	})
+	if quantity != 3 || reason != "projected_interruption" {
+		t.Fatalf("empty window = %d/%q, want 3/projected_interruption", quantity, reason)
+	}
+	quantity, reason = calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings: settings, CurrentAvailable: 20, DecisionAvailable: 0, Now: now, InterruptionEligible: true,
+	})
+	if quantity != 10 || reason != "projected_interruption" {
+		t.Fatalf("window above limit = %d/%q, want 10/projected_interruption", quantity, reason)
+	}
+}
+
+func TestCalculateAutoReplenishQuantityTakesMaxOfIndependentTriggers(t *testing.T) {
+	now := time.Date(2026, time.August, 19, 12, 0, 0, 0, time.UTC)
+	settings := CustomerAutoReplenishSettings{
+		ReplenishLimit: 10, ReplenishMinimum: 3,
+		ProjectedInterruptionEnabled: true,
+		UtilizationTriggerEnabled:    true,
+		UtilizationThresholdPercent:  80,
+	}
+	full := 100
+	quantity, reason := calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings: settings, CurrentAvailable: 4, DecisionAvailable: 0, Now: now,
+		UtilizationPercent: &full, InterruptionEligible: true,
+	})
+	if quantity != 10 || reason != "utilization_threshold" {
+		t.Fatalf("max of interruption and full utilization = %d/%q, want 10/utilization_threshold", quantity, reason)
+	}
+	quantity, reason = calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings: settings, CurrentAvailable: 0, DecisionAvailable: 0, Now: now,
+		InterruptionEligible: false, UtilizationPercent: &full,
+	})
+	if quantity != 10 || reason != "utilization_threshold" {
+		t.Fatalf("approximate curve still uses utilization = %d/%q, want 10/utilization_threshold", quantity, reason)
+	}
+	quantity, reason = calculateAutoReplenishQuantityInput(autoReplenishQuantityInput{
+		Settings: settings, CurrentAvailable: 0, DecisionAvailable: 0, Now: now,
+		InterruptionEligible: false,
+	})
+	if quantity != 0 || reason != "utilization_unavailable" {
+		t.Fatalf("approximate curve without utilization = %d/%q, want 0/utilization_unavailable", quantity, reason)
+	}
 }
 
 func TestCalculateAutoReplenishQuantityScheduleNotDueUsesNeutralReason(t *testing.T) {
